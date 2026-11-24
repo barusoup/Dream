@@ -1,9 +1,63 @@
 use super::main_pane::MainPanePage;
 use super::{App, Command, Key, PointerButton, ViewportDrag, chrome};
 use std::time::Instant;
+use winit::keyboard::KeyCode;
 
 impl App {
     // --- Input ---------------------------------------------------------------
+
+    pub fn viewport_can_capture(&self) -> bool {
+        !self.hidden
+            && self.main_pane_page == MainPanePage::Viewport
+            && !self.menu_open
+            && self.drag.is_none()
+            && self
+                .viewport_cursor
+                .is_some_and(|p| self.layout.viewport.contains(p))
+    }
+
+    pub fn viewport_flying(&self) -> bool {
+        self.fly_start_orbit.is_some()
+    }
+
+    pub fn begin_viewport_fly(&mut self) {
+        self.fly_start_orbit = Some(self.scene.orbit.clone());
+        self.scene.orbit.zoom_target = self.scene.orbit.distance;
+        self.scene.orbit.apply(&mut self.camera);
+        self.camera.clear_keys();
+        self.pointer_moved((-1.0, -1.0));
+    }
+
+    pub fn end_viewport_fly(&mut self) {
+        if let Some(before) = self.fly_start_orbit.take() {
+            self.camera.clear_keys();
+            if before != self.scene.orbit {
+                self.undo_stack.push(Command::Camera(before));
+                self.redo_stack.clear();
+            }
+            self.dirty = true;
+        }
+    }
+
+    pub fn viewport_fly_key(&mut self, code: KeyCode, pressed: bool) {
+        self.camera.set_key(code, pressed);
+        self.last_input = Instant::now();
+        self.dirty = true;
+    }
+
+    pub fn viewport_look(&mut self, delta: (f64, f64)) {
+        self.camera.mouse_motion(delta, true);
+        self.sync_viewport_fly_pose();
+        self.last_input = Instant::now();
+        self.dirty = true;
+    }
+
+    pub(crate) fn sync_viewport_fly_pose(&mut self) {
+        let orbit = &mut self.scene.orbit;
+        orbit.yaw = self.camera.yaw();
+        orbit.pitch = self.camera.pitch();
+        orbit.target += self.camera.position - orbit.position();
+    }
 
     pub fn pointer_moved(&mut self, position: (f32, f32)) {
         self.input.mouse = position;
@@ -176,8 +230,14 @@ impl App {
         match key {
             Key::Escape => {
                 // Settings is a dedicated page: Escape leaves it, unless a
-                // focused field takes the cancel for itself.
-                if self.main_pane_page == MainPanePage::Settings && self.ui.focus_id().is_none() {
+                // focused field takes the cancel for itself. The sprite
+                // studio is lighter, but Escape returns to the Scenes page
+                // for the same "get me out" muscle memory.
+                if self.main_pane_page == MainPanePage::Assets && self.ui.focus_id().is_none() {
+                    self.show_scene_manager();
+                } else if self.main_pane_page == MainPanePage::Settings
+                    && self.ui.focus_id().is_none()
+                {
                     self.close_settings();
                 }
             }

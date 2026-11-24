@@ -77,6 +77,7 @@ impl App {
     /// dedicated page, and [`Self::close_settings`] returns there.
     pub fn show_page(&mut self, page: MainPanePage) {
         if self.main_pane_page == MainPanePage::Viewport && page != MainPanePage::Viewport {
+            self.end_viewport_fly();
             self.note_viewport_exit();
             if self.pending_thumb_capture.is_none() {
                 self.pending_thumb_capture = self.scene_manager.active_scene_id;

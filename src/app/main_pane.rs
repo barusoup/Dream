@@ -5,13 +5,15 @@
 //! - [`MainPanePage::SceneManager`]: The boot and management page for creating,
 //!   managing, and selecting 3D scenes, as well as booting the debug scene.
 //! - [`MainPanePage::Viewport`]: The active 3D camera and geometry viewport.
+//! - [`MainPanePage::Assets`]: The local sprite studio (Tessera generation and
+//!   PNG export).
 //!
 //! [`MainPanePage::Settings`] is not a tab: it is a dedicated page that hides
 //! the tab strip and page system while open, returning to the page the user
 //! came from when closed.
 
-use super::App;
 use super::settings_page::draw_settings_page;
+use super::{App, style};
 use crate::texture::GpuTexture;
 use crate::ui::font::FontId;
 use crate::ui::icons::Icon;
@@ -37,6 +39,8 @@ pub enum MainPanePage {
     Viewport,
     /// The app's own preferences (theme and friends).
     Settings,
+    /// The Assets page: local sprite generation and export.
+    Assets,
 }
 
 /// Metadata and state for an existing scene in the studio.
@@ -56,7 +60,7 @@ pub struct ManagedScene {
 /// Square edge of a scene card preview, in pixels.
 pub const THUMB_SIZE: u32 = 224;
 
-/// Scene card preview height, in pixels; the strip below it holds the name.
+/// Scene card preview height, in pixels; the card's name sits on the preview.
 pub const CARD_H: f32 = 184.0;
 
 /// A real 3D capture of a scene: square sRGB RGBA8, [`THUMB_SIZE`] wide.
@@ -279,42 +283,36 @@ pub fn debug_button_rect(app: &App) -> Rect {
     app.scene_manager.boot_debug_rect
 }
 
-/// Draw the main pane: the top tab strip and the active page (Scenes or Viewport).
+/// Draw the main pane: the top tab strip and the active page.
 pub fn draw_main_pane(app: &mut App) {
     let main_pane = app.layout.main_pane;
     let theme = app.theme;
     let font = app.font();
     let m = theme.metrics;
 
-    // Settings is a dedicated page, not a tab: while it shows, the whole
-    // tab system is hidden and the page owns the full pane.
-    if app.main_pane_page == MainPanePage::Settings {
-        app.scene_manager.tab_manager_rect = Rect::default();
-        app.scene_manager.tab_viewport_rect = Rect::default();
-        app.scene_manager.tab_settings_rect = Rect::default();
-        draw_settings_page(app, main_pane);
-        return;
-    }
+    const TAB_BAR_H: f32 = style::TAB_BAR_H;
+    let bound = viewport_bound(app);
 
-    const TAB_BAR_H: f32 = 36.0;
-    let tab_bar_rect = Rect::new(main_pane.x, main_pane.y, main_pane.w, TAB_BAR_H);
-
-    // Tab strip background
-    app.ui.draw_list_mut().rect(tab_bar_rect, theme.g1);
-    app.ui.draw_list_mut().rect(
-        Rect::new(
-            tab_bar_rect.x,
-            tab_bar_rect.max().1 - m.border,
-            tab_bar_rect.w,
-            m.border,
-        ),
-        theme.border,
+    // Compact segmented tab strip hugging only the visible tabs.
+    let tab_w = 128.0;
+    let tab_h = 26.0;
+    let tab_pad = 4.0;
+    let tab_gap = 4.0;
+    let track_w: f32 = if bound {
+        tab_pad * 2.0 + tab_w * 2.0 + tab_gap
+    } else {
+        tab_pad * 2.0 + tab_w
+    };
+    let track = Rect::new(
+        main_pane.x,
+        main_pane.y,
+        track_w.min(main_pane.w.max(0.0)),
+        tab_h + tab_pad * 2.0,
     );
 
     // Tab 1: Scenes
-    let tab_h = 28.0;
-    let tab_y = tab_bar_rect.center().1 - tab_h * 0.5;
-    let tab1_rect = Rect::new(main_pane.x + m.pad, tab_y, 130.0, tab_h);
+    let tab_y = track.y + tab_pad;
+    let tab1_rect = Rect::new(track.x + tab_pad, tab_y, tab_w, tab_h);
     app.scene_manager.tab_manager_rect = tab1_rect;
     let is_mgr_active = app.main_pane_page == MainPanePage::SceneManager;
 
@@ -332,7 +330,7 @@ pub fn draw_main_pane(app: &mut App) {
         hover: theme.g3,
         pressed: theme.pressed,
         accent: theme.accent,
-        corner_radius: m.radius,
+        corner_radius: 7.0,
         disabled: false,
         on_icon: theme.accent_text,
         border: None,
@@ -345,10 +343,9 @@ pub fn draw_main_pane(app: &mut App) {
     // Tab 2: Viewport. A viewport only exists while it is bound to something
     // that uses it (the debug scene or an open managed scene), so the tab is
     // hidden whenever nothing is bound.
-    let bound = viewport_bound(app);
-    let next_tab_x = tab1_rect.max().0 + m.gap;
+    let next_tab_x = tab1_rect.max().0 + tab_gap;
     if bound {
-        let tab2_rect = Rect::new(next_tab_x, tab_y, 130.0, tab_h);
+        let tab2_rect = Rect::new(next_tab_x, tab_y, tab_w, tab_h);
         app.scene_manager.tab_viewport_rect = tab2_rect;
         let is_vp_active = app.main_pane_page == MainPanePage::Viewport;
 
@@ -382,7 +379,7 @@ pub fn draw_main_pane(app: &mut App) {
             hover: theme.g3,
             pressed: theme.pressed,
             accent: theme.accent,
-            corner_radius: m.radius,
+            corner_radius: 7.0,
             disabled: false,
             on_icon: theme.accent_text,
             border: None,
@@ -395,6 +392,7 @@ pub fn draw_main_pane(app: &mut App) {
     } else {
         app.scene_manager.tab_viewport_rect = Rect::default();
     }
+    let _ = m;
     // No Settings tab: Settings is a dedicated page that hides the tab
     // system while it is open (the toolbar gear opens it).
     app.scene_manager.tab_settings_rect = Rect::default();
@@ -417,11 +415,13 @@ pub fn draw_main_pane(app: &mut App) {
         MainPanePage::SceneManager => {
             draw_scene_manager_page(app, content_rect);
         }
-        MainPanePage::Viewport => {
-            draw_viewport_overlay(app, content_rect);
+        MainPanePage::Viewport => {}
+        MainPanePage::Settings => {
+            draw_settings_page(app, content_rect);
         }
-        // Settings returns early above: it replaces the tabbed pane.
-        MainPanePage::Settings => {}
+        MainPanePage::Assets => {
+            super::sprites::draw_assets_page(app, content_rect);
+        }
     }
 }
 
@@ -447,10 +447,12 @@ fn draw_scene_manager_page(app: &mut App, area: Rect) {
     let theme = app.theme;
     let font = app.font();
 
-    // Fill the background so 3D geometry underneath does not peek through
+    // Fill behind the rounded card so the 4 corners don't expose the
+    // unrendered scene clear colour.
     app.ui.draw_list_mut().rect(area, theme.bg);
+    style::panel(&mut app.ui, area, theme, style::CARD_RADIUS);
 
-    let content_h = 24.0 + LABEL_H + CARD + 28.0 + LABEL_H + CARD + 24.0;
+    let content_h = 24.0 + LABEL_H + CARD_H + 28.0 + LABEL_H + CARD_H + 24.0;
     let body = app.ui.scroll_begin("scene_manager_scroll", area, content_h);
 
     // Left-aligned rows: no centered container, so wide panes use the room
@@ -481,7 +483,7 @@ fn draw_scene_manager_page(app: &mut App, area: Rect) {
             .vcenter(true),
     );
     y += LABEL_H;
-    let strip = Rect::new(x, y, container_w, CARD);
+    let strip = Rect::new(x, y, container_w, CARD_H);
     let content_w = (1 + app.scene_manager.scenes.len()) as f32 * (CARD + GAP);
 
     let row_update = app
@@ -503,26 +505,22 @@ fn draw_scene_manager_page(app: &mut App, area: Rect) {
         let card = Rect::new(strip.x - offset, strip.y, CARD, CARD_H);
         app.scene_manager.create_scene_rect = card;
         app.ui.push_id("scenes_create");
-        let mut style = theme.button(font);
-        style.normal = theme.g1;
-        style.hover = theme.g2;
-        style.size = 13.0;
-        let clicked = app.ui.button("", card, style).clicked;
+        let mut button = theme.button(font);
+        button.normal = theme.g1;
+        button.hover = theme.g2;
+        button.corner_radius = style::CARD_RADIUS;
+        button.size = 13.0;
+        let clicked = app.ui.button("", card, button).clicked;
         app.ui.pop_id();
-        // Centred affordance: the name sits *below* the card like scene
-        // cards, so the icon owns the card's middle (muted, not fg — the
-        // card is an empty slot, not a label).
-        let icon_side = 28.0;
+        // A soft circular well holds the plus; the name sits on the card's
+        // lower edge like every other scene card.
+        let center = card.center();
+        app.ui.draw_list_mut().fill_circle(center, 22.0, theme.g2);
         app.ui.icon(
-            Rect::new(
-                card.center().0 - icon_side * 0.5,
-                card.center().1 - icon_side * 0.5,
-                icon_side,
-                icon_side,
-            ),
+            Rect::new(center.0 - 10.0, center.1 - 10.0, 20.0, 20.0),
             Icon::Plus,
             20,
-            theme.muted,
+            theme.accent,
         );
         draw_card_name(&mut app.ui, font, card, "New Scene");
         if clicked && !row_update.suppress_click {
@@ -544,11 +542,12 @@ fn draw_scene_manager_page(app: &mut App, area: Rect) {
         }
         app.ui.push_id("scenes_card");
         app.ui.push_id_num(scene.id);
-        let mut style = theme.button(font);
-        style.normal = theme.g1;
-        style.hover = theme.g2;
-        style.size = 13.0;
-        let response = app.ui.button("", card, style);
+        let mut button = theme.button(font);
+        button.normal = theme.g1;
+        button.hover = theme.g2;
+        button.corner_radius = style::CARD_RADIUS;
+        button.size = 13.0;
+        let response = app.ui.button("", card, button);
         // The capture covers the button's own fill, so the same hover the
         // button would show is carried out and painted over the preview.
         let hover = card_hover(&mut app.ui, "hover", response.hovered);
@@ -573,7 +572,7 @@ fn draw_scene_manager_page(app: &mut App, area: Rect) {
     }
 
     app.ui.draw_list_mut().pop_clip();
-    y += CARD + 28.0;
+    y += CARD_H + 28.0;
 
     // --- Row 2: Recent ---
     app.ui.label(
@@ -585,7 +584,7 @@ fn draw_scene_manager_page(app: &mut App, area: Rect) {
             .vcenter(true),
     );
     y += LABEL_H;
-    let recent_strip = Rect::new(x, y, container_w, CARD);
+    let recent_strip = Rect::new(x, y, container_w, CARD_H);
     let recent_count = app
         .scene_manager
         .recent_scene_ids
@@ -639,11 +638,12 @@ fn draw_scene_manager_page(app: &mut App, area: Rect) {
             i += 1;
             app.ui.push_id("recent_card");
             app.ui.push_id_num(scene.id);
-            let mut style = theme.button(font);
-            style.normal = theme.g1;
-            style.hover = theme.g2;
-            style.size = 13.0;
-            let response = app.ui.button("", card, style);
+            let mut button = theme.button(font);
+            button.normal = theme.g1;
+            button.hover = theme.g2;
+            button.corner_radius = style::CARD_RADIUS;
+            button.size = 13.0;
+            let response = app.ui.button("", card, button);
             let hover = card_hover(&mut app.ui, "hover", response.hovered);
             app.ui.pop_id();
             app.ui.pop_id();
@@ -677,10 +677,16 @@ fn draw_scene_manager_page(app: &mut App, area: Rect) {
     app.ui.scroll_end();
 }
 
-/// Name shared by New Scene and scene cards, drawn in the strip beneath the
-/// preview (`card` is the preview rect).
+/// Name shared by New Scene and scene cards. It sits on a soft scrim at the
+/// bottom of the preview so the card reads as one rounded object.
 fn draw_card_name(ui: &mut Ui, font: FontId, card: Rect, name: &str) {
-    let label_rect = Rect::new(card.x, card.max().1 + 10.0, card.w, 20.0);
+    let scrim = Rect::new(card.x + 1.0, card.max().1 - 42.0, card.w - 2.0, 41.0);
+    ui.draw_list_mut().round_rect_corners(
+        scrim,
+        [0.0, 0.0, style::CARD_RADIUS, style::CARD_RADIUS],
+        Color::BLACK.with_alpha(158),
+    );
+    let label_rect = Rect::new(card.x + 14.0, card.max().1 - 34.0, card.w - 28.0, 22.0);
     ui.label(
         label_rect,
         name,
@@ -704,9 +710,9 @@ fn card_hover(ui: &mut Ui, key: &str, hovered: bool) -> f32 {
     ui.anim_f32(key, target, duration, ease)
 }
 
-/// One scene card: a real 3D capture of the scene plus its name beneath.
-/// Exits capture the viewpoint left behind; scenes never opened get a hidden
-/// one-frame top-down shoot on the Scenes page.
+/// One scene card: a real 3D capture with the name on a scrim at its lower
+/// edge. Exits capture the viewpoint left behind; scenes never opened get a
+/// hidden one-frame top-down shoot on the Scenes page.
 ///
 /// `hover` is the card button's 0..1 fade. The capture covers the button's
 /// own fill, so the lift is painted over the preview instead of under it.
@@ -725,15 +731,15 @@ fn draw_scene_card(
     /// washing out — the preview's counterpart to the plain card's fill bump.
     const HOVER_LIFT: f32 = 0.14;
 
-    let m = theme.metrics;
-    draw_scene_preview(ui, m.radius, previews, card, scene.id);
+    let radius = style::CARD_RADIUS;
+    draw_scene_preview(ui, radius, previews, card, scene.id);
     ui.draw_list_mut()
-        .round_rect(card, m.radius, Color::BLACK.with_alpha(110));
+        .round_rect(card, radius, Color::BLACK.with_alpha(110));
     if hover > 0.0 {
         let lift = theme
             .fg
             .with_alpha((HOVER_LIFT * hover * 255.0).round() as u8);
-        ui.draw_list_mut().round_rect(card, m.radius, lift);
+        ui.draw_list_mut().round_rect(card, radius, lift);
     }
     draw_card_name(ui, font, card, &scene.name);
 }
@@ -749,7 +755,7 @@ fn draw_scene_preview(
 ) {
     // The strip already clips to its own rect; the card clip keeps a
     // half-scrolled preview out of the neighbouring cell.
-    ui.draw_list_mut().push_clip(card);
+    ui.draw_list_mut().push_clip_rounded(card, radius);
     if let Some(texture) = previews.get(&scene_id) {
         // The texture is already cropped to the card's aspect (see
         // `upload_thumbnail_pixels`), so its UVs span the card exactly and the
@@ -762,32 +768,4 @@ fn draw_scene_preview(
             .round_rect(card, radius, Color::rgb(0x1e, 0x1e, 0x1e));
     }
     ui.draw_list_mut().pop_clip();
-}
-
-/// Subtle overlay drawn over the viewport when it is active. Only reachable
-/// while the viewport is bound to a scene, so there is no empty state.
-fn draw_viewport_overlay(app: &mut App, area: Rect) {
-    let theme = app.theme;
-    let font = app.font();
-    let m = theme.metrics;
-
-    // Small HUD chip in top-left corner, only for the debug scene.
-    if app.scene.debug_loaded() {
-        let hud_rect = Rect::new(area.x + 12.0, area.y + 12.0, 200.0, 26.0);
-        app.ui
-            .draw_list_mut()
-            .round_rect(hud_rect, m.radius, theme.g1);
-        app.ui
-            .draw_list_mut()
-            .rounded_frame(hud_rect, m.radius, m.border, theme.g1, theme.border);
-
-        app.ui.label(
-            Rect::new(hud_rect.x + 8.0, hud_rect.y, hud_rect.w - 16.0, hud_rect.h),
-            "Debug Scene (4 Objects)",
-            LabelStyle::new(font)
-                .size(12.0)
-                .color(theme.muted)
-                .vcenter(true),
-        );
-    }
 }

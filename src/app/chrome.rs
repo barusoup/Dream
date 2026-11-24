@@ -1,50 +1,41 @@
-//! The app shell: custom window bar, toolbar, tool rail and viewport menu.
+//! The app shell: floating window bar, toolbar, navigation dock and menu.
 //!
-//! Surfaces are flat fills with hairline borders and text is sentence case
-//! throughout. Icon state is conveyed by tint colour only â€” never by weight or
-//! opacity â€” and controls sit on whole pixels so edges stay crisp.
+//! Chrome is built from rounded surfaces with soft shadows and generous
+//! spacing. Every interactive rect stays where the input and scripted
+//! self-check expect it; only the paint around it changed.
 
-use super::{App, ResizeEdge, WindowCommand, WindowCursor, main_pane};
+use super::{App, ResizeEdge, WindowCommand, WindowCursor, main_pane, style};
 use crate::ui::Rect;
 use crate::ui::icons::Icon;
-use crate::ui::widgets::{ButtonStyle, MenuItem};
+use crate::ui::widgets::{ButtonStyle, MenuItem, MenuStyle};
 
-/// Icon size inside a chrome button, in pixels (a pre-baked size).
+/// Icon size inside a toolbar button, in pixels (a pre-baked size).
 const ICON: u32 = 20;
-/// Caption glyph raster sizes, one per glyph.
-///
-/// Lucide's shapes have different extents inside its 24-unit box and the
-/// stroker adds one stroke width, so one shared raster size gives three
-/// different ink boxes. Measured on a rendered frame at 16px the rule lands
-/// 12x2, the square 14x14 and the cross 10x10 â€” the square read a step larger
-/// than the glyphs either side of it, so it is rasterized smaller to land the
-/// same 10x10 box as the cross. (`ink = (units + 2) * size / 24`: the square
-/// spans 18 units, the cross 12.)
-// Ink-fit icon drawing normalises the caption glyphs — one shared size
-// for all three (the old per-glyph sizes are gone).
-/// Shared caption glyph size (ink-fit normalises the three glyphs).
+/// Caption glyph raster size (ink-fit normalises the three glyphs).
 const CAPTION_ICON: u32 = 16;
-/// Width of a caption button in the custom window bar.
+/// Width of a caption slot in the custom window bar. Kept stable: the
+/// scripted glyph check samples these slots.
 pub const CAPTION_W: f32 = 46.0;
+/// Side of a rounded caption button inside its slot.
+const CAPTION_BUTTON: f32 = 34.0;
 
-/// Centre a square button of `size` vertically in `bar` at horizontal `x`.
-fn slot(bar: Rect, x: f32, size: f32) -> Rect {
-    Rect::new(x, bar.center().1 - size * 0.5, size, size)
-}
-
-/// The toolbar settings button's rect (the shortcut layer and the scripted
-/// selfcheck key off it).
+/// The rail settings button's rect (the scripted selfcheck keys off it).
 pub fn settings_button_rect(app: &App) -> Rect {
-    let bar = app.layout.toolbar;
-    let m = &app.theme.metrics;
-    let x = bar.max().0 - m.pad - m.button;
-    slot(bar, x, m.button)
+    rail_button_rect(app, 2)
 }
 
-/// The settings button's previous name: the theme button it used to name sat
-/// in exactly this slot.
-pub fn theme_button_rect(app: &App) -> Rect {
-    settings_button_rect(app)
+/// The rail Assets button's rect.
+pub fn assets_button_rect(app: &App) -> Rect {
+    rail_button_rect(app, 1)
+}
+
+/// One navigation slot in the left dock, top to bottom.
+fn rail_button_rect(app: &App, index: usize) -> Rect {
+    let rect = app.layout.rail;
+    let side = app.theme.metrics.button;
+    let x = rect.x + (rect.w - side) * 0.5;
+    let y = rect.y + 14.0 + index as f32 * (side + 10.0);
+    Rect::new(x, y, side, side)
 }
 
 /// The debug-scene boot button rect on the scene management page.
@@ -52,64 +43,90 @@ pub fn debug_button_rect(app: &App) -> Rect {
     main_pane::debug_button_rect(app)
 }
 
-/// Fill a bar surface with a single hairline border on the given edges.
-fn bar_surface(app: &mut App, rect: Rect, bottom: bool, left: bool, right: bool) {
-    let theme = app.theme;
-    app.ui.draw_list_mut().rect(rect, theme.g1);
-    let b = theme.metrics.border;
-    if bottom {
-        app.ui
-            .draw_list_mut()
-            .rect(Rect::new(rect.x, rect.max().1 - b, rect.w, b), theme.border);
-    }
-    if left {
-        app.ui
-            .draw_list_mut()
-            .rect(Rect::new(rect.x, rect.y, b, rect.h), theme.border);
-    }
-    if right {
-        app.ui
-            .draw_list_mut()
-            .rect(Rect::new(rect.max().0 - b, rect.y, b, rect.h), theme.border);
-    }
+/// A caption button's rounded rect, centred in its (stable) slot.
+fn caption_button_rect(bar: Rect, slot_x: f32) -> Rect {
+    Rect::new(
+        slot_x + (CAPTION_W - CAPTION_BUTTON) * 0.5,
+        bar.center().1 - CAPTION_BUTTON * 0.5,
+        CAPTION_BUTTON,
+        CAPTION_BUTTON,
+    )
 }
 
+/// The top bar: a floating drag-safe surface that hosts the window controls.
 pub fn toolbar(app: &mut App) {
     let rect = app.layout.toolbar;
-    bar_surface(app, rect, true, false, false);
+    let theme = app.theme;
+    style::panel(&mut app.ui, rect, theme, style::CARD_RADIUS);
+}
+
+/// The left dock: navigation buttons in a floating rail.
+pub fn rail(app: &mut App) {
+    let rect = app.layout.rail;
     let theme = app.theme;
     let font = app.font();
-    let m = theme.metrics;
-    let style = theme.icon_button(font);
+    style::panel(&mut app.ui, rect, theme, style::CARD_RADIUS);
 
-    // Right cluster: settings. The button latches while its page is showing.
-    let rx = rect.max().0 - m.pad - m.button;
-    let settings_on = app.main_pane_page == main_pane::MainPanePage::Settings;
+    let side = theme.metrics.button;
+    let x = rect.x + (rect.w - side) * 0.5;
+    let mut y = rect.y + 14.0;
+
+    let scenes = app.main_pane_page == main_pane::MainPanePage::SceneManager;
     if app
         .ui
         .icon_button(
-            "settings",
-            slot(rect, rx, m.button),
-            Icon::Settings,
-            style,
-            settings_on,
+            "nav-scenes",
+            Rect::new(x, y, side, side),
+            Icon::Grid,
+            style::nav_button(theme, font, scenes, false),
+            scenes,
             None,
             ICON,
         )
         .clicked
     {
-        // The gear latches while Settings is open: clicking again leaves.
-        if settings_on {
+        app.show_scene_manager();
+    }
+    y += side + 10.0;
+
+    let assets = app.main_pane_page == main_pane::MainPanePage::Assets;
+    if app
+        .ui
+        .icon_button(
+            "nav-assets",
+            Rect::new(x, y, side, side),
+            Icon::Image,
+            style::nav_button(theme, font, assets, false),
+            assets,
+            None,
+            ICON,
+        )
+        .clicked
+    {
+        app.show_assets();
+    }
+    y += side + 10.0;
+
+    let settings = app.main_pane_page == main_pane::MainPanePage::Settings;
+    if app
+        .ui
+        .icon_button(
+            "nav-settings",
+            Rect::new(x, y, side, side),
+            Icon::Settings,
+            style::nav_button(theme, font, settings, false),
+            settings,
+            None,
+            ICON,
+        )
+        .clicked
+    {
+        if settings {
             app.close_settings();
         } else {
             app.show_page(main_pane::MainPanePage::Settings);
         }
     }
-}
-
-pub fn rail(app: &mut App) {
-    let rect = app.layout.rail;
-    bar_surface(app, rect, false, false, true);
 }
 
 // --- Viewport context menu -------------------------------------------------
@@ -127,6 +144,14 @@ fn menu_items() -> &'static [MenuItem] {
     ITEMS.as_slice()
 }
 
+/// The menu surface: a rounded, shadowed card with no outline.
+fn menu_style(app: &App) -> MenuStyle {
+    MenuStyle {
+        border: crate::ui::Color::TRANSPARENT,
+        ..app.theme.menu(app.font())
+    }
+}
+
 /// The popup's rect for this frame, or `None` while it is closed. The app
 /// confines pointer input to this rect before drawing anything else, so
 /// nothing behind the menu can be clicked through it.
@@ -135,7 +160,7 @@ pub fn context_menu_rect(app: &App) -> Option<Rect> {
         return None;
     }
     let items = menu_items();
-    let style = app.theme.menu(app.font());
+    let style = menu_style(app);
     // A little slack for the popup's slide-in offset.
     Some(
         app.ui
@@ -157,7 +182,7 @@ pub fn context_menu(app: &mut App) {
         return;
     }
     let items = menu_items();
-    let style = app.theme.menu(app.font());
+    let style = menu_style(app);
     let at = app.menu_at;
     let mut open = app.menu_open;
     let mut focus = app.menu_focus;
@@ -180,34 +205,40 @@ pub fn context_menu(app: &mut App) {
 // --- Window bar ------------------------------------------------------------
 
 /// The custom window bar: drawn after the panels so it floats above them.
-/// Dragging it moves the window (borderless: there is no OS chrome), the right
-/// cluster holds the caption buttons, and a thin frame around the window edges
-/// resizes it.
-///
-/// It carries no title or app mark: the bar exists to be dragged and to hold
-/// the caption buttons.
+/// Dragging it moves the window (borderless: there is no OS chrome), and the
+/// right cluster holds three rounded caption buttons.
 pub fn window_bar(app: &mut App) {
     let rect = app.layout.titlebar;
-    bar_surface(app, rect, true, false, false);
     let theme = app.theme;
     let font = app.font();
 
-    // Caption buttons (right cluster): minimize, maximize/restore, close.
-    let close_rect = Rect::new(rect.max().0 - CAPTION_W, rect.y, CAPTION_W, rect.h);
-    let max_rect = Rect::new(close_rect.x - CAPTION_W, rect.y, CAPTION_W, rect.h);
-    let min_rect = Rect::new(max_rect.x - CAPTION_W, rect.y, CAPTION_W, rect.h);
-    let base = theme.icon_button(font);
-    let caption = ButtonStyle {
-        hover: theme.g3,
-        pressed: theme.pressed,
-        text: theme.muted,
-        text_hover: theme.fg,
-        corner_radius: 0.0,
-        ..base
-    };
+    // Caption slots, top to bottom: minimize, maximize/restore, close.
+    let close_slot = rect.max().0 - CAPTION_W;
+    let max_slot = close_slot - CAPTION_W;
+    let min_slot = max_slot - CAPTION_W;
+    let min_rect = caption_button_rect(rect, min_slot);
+    let max_rect = caption_button_rect(rect, max_slot);
+    let close_rect = caption_button_rect(rect, close_slot);
+
+    // A single soft pill anchors the cluster without spanning the window.
+    let cluster = Rect::new(
+        min_rect.x - 6.0,
+        rect.y + 4.0,
+        CAPTION_W * 3.0 - (CAPTION_W - CAPTION_BUTTON) + 12.0,
+        rect.h - 8.0,
+    );
+    app.ui.draw_list_mut().round_rect(cluster, 12.0, theme.g1);
+
+    let mut caption = style::nav_button(theme, font, false, false);
+    caption.hover = theme.g3;
+    caption.pressed = theme.pressed;
+    caption.text = theme.muted;
+    caption.text_hover = theme.fg;
+    caption.corner_radius = 10.0;
     let close_style = ButtonStyle {
         hover: theme.danger,
-        text_hover: crate::ui::Color::rgb(0xff, 0xff, 0xff),
+        pressed: theme.danger,
+        text_hover: crate::ui::Color::WHITE,
         ..caption
     };
 
@@ -290,7 +321,7 @@ fn cursor_for(app: &App) -> WindowCursor {
     let (x, y) = app.mouse;
     let left = x < frame;
     let right = x > w - frame;
-    let top = y < frame && app.mouse.1 > app.layout.titlebar.max().1;
+    let top = y < frame;
     let bottom = y > h - frame;
     match (left || right, top || bottom) {
         (true, true) => {
@@ -314,7 +345,7 @@ pub fn resize_edge_under(app: &App) -> Option<ResizeEdge> {
     let (x, y) = app.mouse;
     let left = x < frame;
     let right = x > w - frame;
-    let top = y < frame && y > app.layout.titlebar.max().1;
+    let top = y < frame;
     let bottom = y > h - frame;
     let near_corner = (x < corner || x > w - corner) && (y < corner || y > h - corner);
     if near_corner {

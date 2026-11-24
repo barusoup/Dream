@@ -1,2 +1,6 @@
 /target/
 
+# Optional local Tessera runtime (created by tools/tessera/setup.ps1).
+/tools/tessera/.venv/
+__pycache__/
+

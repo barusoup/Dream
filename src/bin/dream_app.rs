@@ -22,10 +22,12 @@ use dream::app::{App, Key, PointerButton, ResizeEdge, WindowCommand, WindowCurso
 use dream::settings::Settings;
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WinitKey, KeyCode, PhysicalKey};
-use winit::window::{CursorIcon, ResizeDirection, Theme, Window, WindowId};
+use winit::window::{CursorGrabMode, CursorIcon, ResizeDirection, Theme, Window, WindowId};
 
 struct Studio {
     app: Option<App>,
@@ -40,6 +42,7 @@ struct Studio {
     probe: Probe,
     last_cursor: (f32, f32),
     cursor_present: bool,
+    cursor_grabbed: bool,
     /// The platform says the window is fully covered by other windows
     /// (`WindowEvent::Occluded`; macOS and X11 report it). Folded into the
     /// app's hidden state together with minimisation.
@@ -51,6 +54,10 @@ struct Studio {
     /// Cached monitor refresh rate, so cursor-driven wake-ups do not query
     /// the display settings on every pass.
     monitor: MonitorRate,
+    /// Coalesced resize applied once before the next rendered frame.
+    pending_resize: Option<winit::dpi::PhysicalSize<u32>>,
+    /// Window move/resize drag deferred out of `RedrawRequested` (`WM_PAINT`).
+    pending_drag: Option<WindowCommand>,
 }
 
 /// Inter-frame interval and frame-cost samples from `--pace-probe`.
@@ -147,12 +154,15 @@ impl Studio {
             probe: Probe::default(),
             last_cursor: (0.0, 0.0),
             cursor_present: false,
+            cursor_grabbed: false,
             occluded: false,
             last_cursor_icon: None,
             last_ime_allowed: None,
             last_window_poll: None,
             wayland,
             monitor: MonitorRate::new(),
+            pending_resize: None,
+            pending_drag: None,
         }
     }
 }
@@ -227,6 +237,15 @@ impl ApplicationHandler for Studio {
         self.app = Some(app);
     }
 
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event
+            && let Some(app) = &mut self.app
+            && app.viewport_flying()
+        {
+            app.viewport_look(delta);
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(app) = self.app.as_mut() else {
             return;
@@ -238,14 +257,14 @@ impl ApplicationHandler for Studio {
                 app.set_system_dark(Some(theme == Theme::Dark));
             }
             WindowEvent::Resized(size) => {
-                app.renderer.resize(size);
-                // Layout and pointer space are logical: rebuild them from
-                // the new physical size at the current scale — and drop the
-                // remembered cursor so the next delta is not a size jump.
-                app.refresh_screen();
+                if size.width > 0 && size.height > 0 {
+                    self.pending_resize = Some(size);
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
                 app.dirty = true;
                 self.cursor_present = false;
-                self.monitor.invalidate();
                 self.last_window_poll = None;
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -258,6 +277,7 @@ impl ApplicationHandler for Studio {
                     && (size.width, size.height) != app.renderer.display_size()
                 {
                     app.renderer.resize(size);
+                    self.pending_resize = None;
                 }
                 app.refresh_screen();
                 app.dirty = true;
@@ -266,6 +286,9 @@ impl ApplicationHandler for Studio {
                 self.last_window_poll = None;
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if self.cursor_grabbed {
+                    return;
+                }
                 // Physical pixels -> logical, exactly once.
                 let position = position.to_logical::<f64>(app.scale as f64);
                 let cursor = (position.x as f32, position.y as f32);
@@ -283,6 +306,19 @@ impl ApplicationHandler for Studio {
                 app.pointer_moved((-1.0, -1.0));
             }
             WindowEvent::MouseInput { button, state, .. } => {
+                if self.cursor_grabbed {
+                    return;
+                }
+                if button == MouseButton::Left
+                    && state == ElementState::Pressed
+                    && !app.shift_held
+                    && app.viewport_can_capture()
+                    && self.window.as_deref().is_some_and(grab_viewport_cursor)
+                {
+                    self.cursor_grabbed = true;
+                    app.begin_viewport_fly();
+                    return;
+                }
                 let button = match button {
                     MouseButton::Left => PointerButton::Left,
                     MouseButton::Right => PointerButton::Right,
@@ -292,6 +328,9 @@ impl ApplicationHandler for Studio {
                 app.pointer_button(button, state == ElementState::Pressed);
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.cursor_grabbed {
+                    return;
+                }
                 // Positive scrolls up; the app's consumers each apply the
                 // standard convention (zoom in / scroll to earlier content).
                 // Pixel deltas are physical — converted to logical once.
@@ -350,8 +389,46 @@ impl ApplicationHandler for Studio {
                 }
                 _ => {}
             },
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
                 let pressed = event.state == ElementState::Pressed;
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if self.cursor_grabbed {
+                        match code {
+                            KeyCode::AltLeft | KeyCode::Escape
+                                if pressed && !event.repeat && !is_synthetic =>
+                            {
+                                app.end_viewport_fly();
+                            }
+                            KeyCode::KeyW
+                            | KeyCode::KeyA
+                            | KeyCode::KeyS
+                            | KeyCode::KeyD
+                            | KeyCode::ShiftLeft
+                            | KeyCode::ShiftRight
+                                if !is_synthetic =>
+                            {
+                                app.viewport_fly_key(code, pressed);
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                    if code == KeyCode::AltLeft
+                        && pressed
+                        && !event.repeat
+                        && !is_synthetic
+                        && app.viewport_can_capture()
+                        && self.window.as_deref().is_some_and(grab_viewport_cursor)
+                    {
+                        self.cursor_grabbed = true;
+                        app.begin_viewport_fly();
+                        return;
+                    }
+                }
                 // While a composition is in flight, character events belong
                 // to it — committing them too would double the text.
                 // The whole string commits (keyboard layouts produce
@@ -386,16 +463,29 @@ impl ApplicationHandler for Studio {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if let Some(size) = self.pending_resize.take() {
+                    app.renderer.resize(size);
+                    app.refresh_screen();
+                }
                 let now = std::time::Instant::now();
                 let started = std::time::Instant::now();
                 let rendered_before = app.frames_rendered;
                 app.tick(now);
+                // The Assets page's Browse button defers the modal shell
+                // dialog to the host, after the frame that drew it.
+                if app.take_folder_pick_request() {
+                    app.pick_export_folder();
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
                 drain_window_commands(
                     app,
                     self.window.as_ref(),
                     event_loop,
                     &mut self.last_cursor_icon,
                     &mut self.last_ime_allowed,
+                    &mut self.pending_drag,
                 );
                 if let (Some(seconds), true) =
                     (self.pace_probe, app.frames_rendered > rendered_before)
@@ -412,12 +502,25 @@ impl ApplicationHandler for Studio {
                     }
                 }
             }
-            WindowEvent::Moved(_) => self.monitor.invalidate(),
+            WindowEvent::Moved(_) => {}
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(cmd) = self.pending_drag.take()
+            && let Some(window) = &self.window
+        {
+            match cmd {
+                WindowCommand::Move => {
+                    let _ = window.drag_window();
+                }
+                WindowCommand::Resize(edge) => {
+                    let _ = window.drag_resize_window(resize_direction(edge));
+                }
+                _ => {}
+            }
+        }
         let Some(app) = self.app.as_mut() else {
             return;
         };
@@ -446,6 +549,21 @@ impl ApplicationHandler for Studio {
                 // X11 knows minimisation only from the throttled query, so keep
                 // the answer it last gave; occlusion still applies immediately.
                 app.set_hidden(self.occluded || app.hidden);
+            }
+            if self.cursor_grabbed && !app.viewport_flying() {
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                window.set_cursor_visible(true);
+                self.cursor_grabbed = false;
+                self.cursor_present = false;
+                if window.has_focus() && !app.hidden {
+                    let (x, y) = self.last_cursor;
+                    if window
+                        .set_cursor_position(winit::dpi::LogicalPosition::new(x, y))
+                        .is_ok()
+                    {
+                        app.pointer_moved((x, y));
+                    }
+                }
             }
             let display_hz = self.monitor.get(window, now).or(Some(60.0));
             app.pacing.set_display_hz(display_hz);
@@ -476,6 +594,16 @@ impl ApplicationHandler for Studio {
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
+}
+
+fn grab_viewport_cursor(window: &Window) -> bool {
+    if window.set_cursor_grab(CursorGrabMode::Locked).is_err()
+        && window.set_cursor_grab(CursorGrabMode::Confined).is_err()
+    {
+        return false;
+    }
+    window.set_cursor_visible(false);
+    true
 }
 
 /// The monitor refresh rate, re-read at most every `MonitorRate::MAX_AGE` or when invalidated (the window moved, resized or changed scale).
@@ -596,6 +724,19 @@ fn round_window_corners(_window: &Window) -> bool {
     false
 }
 
+fn resize_direction(edge: ResizeEdge) -> ResizeDirection {
+    match edge {
+        ResizeEdge::Left => ResizeDirection::West,
+        ResizeEdge::Right => ResizeDirection::East,
+        ResizeEdge::Top => ResizeDirection::North,
+        ResizeEdge::Bottom => ResizeDirection::South,
+        ResizeEdge::TopLeft => ResizeDirection::NorthWest,
+        ResizeEdge::TopRight => ResizeDirection::NorthEast,
+        ResizeEdge::BottomLeft => ResizeDirection::SouthWest,
+        ResizeEdge::BottomRight => ResizeDirection::SouthEast,
+    }
+}
+
 /// Apply the window commands the app queued while building its frame.
 fn drain_window_commands(
     app: &mut App,
@@ -603,6 +744,7 @@ fn drain_window_commands(
     event_loop: &ActiveEventLoop,
     last_cursor_icon: &mut Option<CursorIcon>,
     last_ime_allowed: &mut Option<bool>,
+    pending_drag: &mut Option<WindowCommand>,
 ) {
     let Some(window) = window else { return };
     // The IME candidate window rides on the focused text field, which the
@@ -622,24 +764,10 @@ fn drain_window_commands(
     }
     for command in app.window_commands.drain(..) {
         match command {
-            WindowCommand::Move => {
-                // Borderless move: the OS takes over the drag loop while
-                // the button is held. Errors here are non-fatal (a
-                // double-press between frames, say).
-                let _ = window.drag_window();
-            }
-            WindowCommand::Resize(edge) => {
-                let direction = match edge {
-                    ResizeEdge::Left => ResizeDirection::West,
-                    ResizeEdge::Right => ResizeDirection::East,
-                    ResizeEdge::Top => ResizeDirection::North,
-                    ResizeEdge::Bottom => ResizeDirection::South,
-                    ResizeEdge::TopLeft => ResizeDirection::NorthWest,
-                    ResizeEdge::TopRight => ResizeDirection::NorthEast,
-                    ResizeEdge::BottomLeft => ResizeDirection::SouthWest,
-                    ResizeEdge::BottomRight => ResizeDirection::SouthEast,
-                };
-                let _ = window.drag_resize_window(direction);
+            WindowCommand::Move | WindowCommand::Resize(_) => {
+                // Defer modal move/resize loops out of `RedrawRequested`
+                // (`WM_PAINT`) so Windows does not re-enter `WndProc`.
+                *pending_drag = Some(command);
             }
             WindowCommand::Minimize => window.set_minimized(true),
             WindowCommand::ToggleMaximize => window.set_maximized(!window.is_maximized()),

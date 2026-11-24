@@ -1,7 +1,7 @@
 use super::main_pane::{MainPanePage, SceneManagerState, draw_main_pane};
 use super::{
-    App, AppSettings, FramePacing, InspectorState, Layout, ThemeChoice, WindowCommand, chrome,
-    inspector, scene,
+    App, AppSettings, FramePacing, InspectorState, Layout, SpriteStudio, ThemeChoice,
+    WindowCommand, chrome, inspector, scene,
 };
 use crate::camera::Camera;
 use crate::gfx::Renderer;
@@ -10,7 +10,6 @@ use crate::ui::Rect;
 use crate::ui::draw::UiFrame;
 use crate::ui::font::Fonts;
 use crate::ui::icons::Icon;
-use crate::ui::theme::Theme;
 use crate::ui::widgets::{KeyFeed, Ui, UiInput};
 use std::time::Instant;
 
@@ -36,7 +35,7 @@ impl App {
         // Studio keeps the keyboard-nav focus ring; BedFrame's default is off.
         ui.set_focus_rings(true);
         ui.set_scale(scale);
-        let theme = Theme::dark_theme();
+        let theme = super::style::studio_theme(true);
         let screen = {
             let size = renderer.display_size();
             (size.0 as f32 / scale, size.1 as f32 / scale)
@@ -61,6 +60,7 @@ impl App {
             main_pane_page: MainPanePage::SceneManager,
             settings_return: MainPanePage::SceneManager,
             scene_manager,
+            sprites: SpriteStudio::new(),
             preview_pixels: std::collections::HashMap::new(),
             preview_textures: std::collections::HashMap::new(),
             retired_previews: Vec::new(),
@@ -90,6 +90,7 @@ impl App {
             drag: None,
             drag_start_orbit: None,
             viewport_cursor: None,
+            fly_start_orbit: None,
             fixed_dt: None,
             animating: false,
             pacing: FramePacing {
@@ -176,6 +177,7 @@ impl App {
         self.alt_held = false;
         self.ime_preedit = None;
         self.end_drag();
+        self.end_viewport_fly();
         self.ui.cancel_input();
         self.dirty = true;
     }
@@ -269,6 +271,7 @@ impl App {
         if !hidden {
             self.dirty = true;
         } else {
+            self.end_viewport_fly();
             // A hidden window renders nothing, so its cold pages go back to the
             // OS now. The warm-up restarts when the window shows again.
             // A hidden window shows nothing, so the scene's targets and upscaler
@@ -286,8 +289,15 @@ impl App {
         if self.settings.spin > 0.0 && self.scene.debug_loaded() {
             self.scene.advance(dt * self.settings.spin / 0.4);
         }
-        self.scene.orbit.ease_zoom(dt);
-        self.scene.orbit.apply(&mut self.camera);
+        if self.viewport_flying() {
+            if self.camera.fly_moving() {
+                self.camera.update_fly(dt);
+                self.sync_viewport_fly_pose();
+            }
+        } else {
+            self.scene.orbit.ease_zoom(dt);
+            self.scene.orbit.apply(&mut self.camera);
+        }
     }
 
     /// Whether anything is still moving on its own: tweens, popups, the
@@ -297,6 +307,7 @@ impl App {
     pub fn motion_in_flight(&self, now: Instant) -> bool {
         now.duration_since(self.last_input).as_secs_f32() < 0.35
             || self.animating
+            || (self.viewport_flying() && self.camera.fly_moving())
             || scene_motion_in_flight(
                 self.main_pane_page,
                 self.scene.orbit.zooming(),
@@ -441,6 +452,14 @@ impl App {
         // One palette for the whole frame: styled widgets get theirs from the
         // caller, the rest (sections, tooltips, scrollbars) from here.
         self.ui.set_theme(&self.theme);
+        // The shell backdrop stops at the viewport so the scene pass remains
+        // visible; the floating panels draw on top of it.
+        let opening = if self.main_pane_page == MainPanePage::Viewport {
+            self.layout.viewport
+        } else {
+            Rect::default()
+        };
+        super::style::shell_background(&mut self.ui, self.screen, opening, self.theme);
         // An open context menu owns the pointer: everything else still draws,
         // but nothing behind the popup can be clicked through it. The surface
         // is predeclared (layered, not modal) so coverage is live on the
@@ -472,11 +491,28 @@ impl App {
         // clocks measure real time — a tooltip woken after a 0 Hz park must
         // see the seconds that passed, or `next_wake_in` just reschedules.
         self.update(self.fixed_dt.unwrap_or(elapsed.min(0.1)));
+        // A finished Tessera batch must land in the frame that adopts it.
+        self.poll_sprite_worker();
         let frame = self.build_ui_frame(self.fixed_dt.unwrap_or(elapsed));
         self.animating = self.ui.animating();
         self.ui_wake = self.ui.next_wake_in().map(|wake| now + wake);
+        // Generation runs off-thread. Poll it on a short UI clock so results
+        // appear promptly without keeping the on-demand loop at 60 Hz for the
+        // whole decode (or for a multi-second first-run model download).
+        if self.sprites.wants_poll() {
+            let due = now + std::time::Duration::from_millis(80);
+            self.ui_wake = Some(self.ui_wake.map_or(due, |wake| wake.min(due)));
+        }
         self.queue_pending_thumbnail();
-        let viewport = self.physical_rect(self.layout.viewport);
+        // Give the upscaler a few source texels beyond the UI opening so its
+        // filter samples the canvas at the edge instead of the scene clear.
+        let display = self.renderer.display_size();
+        let render = self.renderer.render_size();
+        let source_pixel = (display.0 as f32 / render.0.max(1) as f32)
+            .max(display.1 as f32 / render.1.max(1) as f32);
+        let viewport = self
+            .physical_rect(self.layout.viewport)
+            .expand(4.0 * source_pixel);
         let need_scene = self.main_pane_page == MainPanePage::Viewport
             || self.thumb_warmup.is_some()
             || self.thumb_job.is_some()

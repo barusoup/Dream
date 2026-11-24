@@ -1,26 +1,20 @@
 //! The right-hand inspector: the editor's own render and AA settings.
 //!
-//! One column, generous spacing, hairline separators and sentence-case
-//! headings. Every row is on whole pixels and every label is centred with the
+//! One column of rounded control tiles inside a floating card. Groups are
+//! separated by space, not hairlines, and every label is centred with the
 //! font's real metrics rather than a hand-tuned offset.
-//!
-//! There is deliberately no scene section: the app boots with no scene
-//! loaded, and what sits in the viewport is the user's business, not the
-//! inspector's.
 
-use super::App;
+use super::{App, style};
 use crate::ui::Rect;
 use crate::ui::font::Align;
 use crate::ui::widgets::LabelStyle;
 
 /// Total scrollable inspector height.
-const CONTENT_H: f32 = 190.0;
+const CONTENT_H: f32 = 180.0;
 /// Height of the render section: header plus body.
-const RENDER_H: f32 = 176.0;
+const RENDER_H: f32 = 172.0;
 /// Height of a labelled row.
 const ROW_H: f32 = 28.0;
-/// Vertical gap between rows.
-const ROW_GAP: f32 = 8.0;
 
 /// Centre a single-line label in `rect`.
 fn row_label(app: &mut App, rect: Rect, text: &str, color: crate::ui::Color, size: f32) {
@@ -38,14 +32,11 @@ pub fn inspector(app: &mut App) {
     let panel = app.layout.inspector;
     let theme = app.theme;
     let m = theme.metrics;
-    app.ui.draw_list_mut().rect(panel, theme.g1);
-    app.ui
-        .draw_list_mut()
-        .rect(Rect::new(panel.x, panel.y, m.border, panel.h), theme.border);
+    style::panel(&mut app.ui, panel, theme, style::CARD_RADIUS);
 
     let x = panel.x + m.pad;
     let width = panel.w - 2.0 * m.pad;
-    let inner = Rect::new(x, panel.y + m.pad * 0.5, width, panel.h - m.pad);
+    let inner = Rect::new(x, panel.y + m.pad, width, panel.h - 2.0 * m.pad);
     let content = app.ui.scroll_begin("inspector", inner, CONTENT_H);
     let top = content.y;
 
@@ -65,15 +56,7 @@ fn section(app: &mut App, top: f32, height: f32, open: &mut bool, title: &str) -
     let x = panel.x + m.pad;
     let width = panel.w - 2.0 * m.pad;
     let rect = Rect::new(x, top, width, height);
-    let (body, clipped) = app.ui.collapsible(title, rect, open, app.font());
-    if clipped {
-        let theme = app.theme;
-        app.ui.draw_list_mut().rect(
-            Rect::new(x, top + 28.0, width, theme.metrics.border),
-            theme.border,
-        );
-    }
-    (body, clipped)
+    app.ui.collapsible(title, rect, open, app.font())
 }
 
 fn render_section(app: &mut App, x: f32, width: f32, top: f32, open: &mut bool) {
@@ -86,12 +69,14 @@ fn render_section(app: &mut App, x: f32, width: f32, top: f32, open: &mut bool) 
     let live = *open;
     let theme = app.theme;
     let font = app.font();
-    let mut y = body.y + 6.0;
+    let mut y = body.y + 2.0;
 
-    // Anti-aliasing (FSR 3.1) toggle.
+    // Anti-aliasing (FSR 3.1) toggle, on its own tile.
+    let aa_tile = Rect::new(x, y, width, 44.0);
+    style::tile(&mut app.ui, aa_tile, theme);
     row_label(
         app,
-        Rect::new(x, y, width * 0.6, ROW_H),
+        Rect::new(x + 12.0, y + 8.0, 104.0, ROW_H),
         "FSR 3.1",
         theme.fg,
         13.0,
@@ -101,7 +86,7 @@ fn render_section(app: &mut App, x: f32, width: f32, top: f32, open: &mut bool) 
         .ui
         .switch(
             "aa",
-            Rect::new(x + width * 0.5, y + 3.0, width * 0.5, 22.0),
+            Rect::new(aa_tile.max().0 - 68.0, y + 11.0, 56.0, 22.0),
             &mut aa,
             theme.button(font),
         )
@@ -109,37 +94,28 @@ fn render_section(app: &mut App, x: f32, width: f32, top: f32, open: &mut bool) 
     if toggled && live {
         app.toggle_antialias();
     }
-    y += ROW_H + ROW_GAP;
+    y += 54.0;
 
-    // Upscale preset is fixed at startup; shown as a read-only value.
+    // Sharpness: a taller tile with a caption, a value and the slider.
+    let sharp_tile = Rect::new(x, y, width, 70.0);
+    style::tile(&mut app.ui, sharp_tile, theme);
     row_label(
         app,
-        Rect::new(x, y, width * 0.5, ROW_H),
-        "Upscale",
-        theme.muted,
-        13.0,
-    );
-    app.ui.label(
-        Rect::new(x + width * 0.5, y, width * 0.5, ROW_H),
-        &format!("{:?}", app.settings.upscale),
-        LabelStyle::new(font)
-            .size(13.0)
-            .color(theme.fg)
-            .align(Align::Right)
-            .vcenter(true),
-    );
-    y += ROW_H + ROW_GAP;
-
-    // Sharpness: a label row, then the slider across the full column.
-    row_label(
-        app,
-        Rect::new(x, y, width, 16.0),
+        Rect::new(x + 12.0, y + 8.0, 112.0, 16.0),
         "Sharpness",
         theme.muted,
         12.0,
     );
-    y += 18.0;
-    let slider = Rect::new(x, y, width, 20.0);
+    app.ui.label(
+        Rect::new(sharp_tile.max().0 - 60.0, y + 8.0, 48.0, 16.0),
+        &format!("{:.0}%", app.settings.sharpness * 100.0),
+        LabelStyle::new(font)
+            .size(12.0)
+            .color(theme.fg)
+            .align(Align::Right)
+            .vcenter(true),
+    );
+    let slider = Rect::new(x + 12.0, y + 34.0, width - 24.0, 20.0);
     // Published so shortcuts and tests key off the real geometry.
     app.sharpness_rect = slider;
     let mut sharpness = app.settings.sharpness;
@@ -157,21 +133,5 @@ fn render_section(app: &mut App, x: f32, width: f32, top: f32, open: &mut bool) 
         app.settings.sharpness = sharpness;
         app.dirty = true;
     }
-    y += 20.0 + 6.0;
-
-    // Footer: the render size the engine is working at.
-    row_label(
-        app,
-        Rect::new(x, y, width, 16.0),
-        &format!(
-            "Display {} × {} · scale {:.2}",
-            app.screen.0 as u32,
-            app.screen.1 as u32,
-            app.engine_settings.render_scale()
-        ),
-        theme.faint,
-        12.0,
-    );
-
     app.ui.collapsible_end();
 }

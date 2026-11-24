@@ -20,3 +20,12 @@ original licenses:
 The FSR 3.1 upscaler port in src/fsr3*.rs reimplements shaders and host
 logic from AMD FidelityFX SDK 1.1.4, which is MIT licensed
 (copyright (c) AMD).
+
+- tools/tessera/ (inference code and the Dream Studio worker) and the
+  Tessera-small model weights downloaded at runtime
+  Tessera by Jagrat Patel (TheJagStudio) — CC BY-NC 4.0
+  https://huggingface.co/thejagstudio/tessera-small
+  Non-commercial use only: the model, its outputs and this integration may
+  not be used for commercial purposes without a separate license from the
+  author. The frozen CLIP ViT-B/32 text encoder is MIT licensed (OpenAI).
+  See tools/tessera/LICENSE for the full notice.

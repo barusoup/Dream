@@ -23,6 +23,22 @@ cargo run --release --bin dream_study            # headless integration check
 cargo test --all-targets
 ```
 
+## Sprite Studio (optional runtime)
+
+Dream Studio's **Assets → Sprite Studio** page generates 16×16 pixel-art
+sprites locally with [Tessera-small](https://huggingface.co/thejagstudio/tessera-small).
+The editor and a bare checkout work without it; install the Python sidecar once
+to enable generation:
+
+```
+pwsh -File tools\tessera\setup.ps1
+```
+
+The worker keeps the model loaded between prompts, uses the author's tuned
+sampler (16 steps, CFG 3.0) with no exposed knobs, and exports native 16×16
+RGBA PNGs to a folder of your choice. Tessera is CC BY-NC 4.0 — non-commercial
+use only. See [`tools/tessera/README.md`](tools/tessera/README.md).
+
 Contributor conventions: [`AGENTS.md`](AGENTS.md). BedFrame guide: [`docs/bedframe-cookbook.md`](docs/bedframe-cookbook.md). Runtime media (FFmpeg stills, video and audio) lives in the separate [`dream-media`](https://github.com/barusoup/dream-media) crate; Dream does not depend on it.
 
 ## License

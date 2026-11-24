@@ -167,6 +167,13 @@ impl Camera {
         self.position += self.velocity * dt;
     }
 
+    pub(crate) fn fly_moving(&self) -> bool {
+        [KeyCode::KeyW, KeyCode::KeyA, KeyCode::KeyS, KeyCode::KeyD]
+            .iter()
+            .any(|key| self.keys.contains(key))
+            || self.velocity.length_squared() > 0.0001
+    }
+
     pub fn clip_planes(&self) -> (f32, f32) {
         (
             0.1,

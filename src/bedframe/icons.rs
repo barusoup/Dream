@@ -42,6 +42,8 @@ pub enum Icon {
     Sun,
     /// `camera`
     Camera,
+    /// `image`
+    Image,
     /// `move`
     Move,
     /// `play`
@@ -78,12 +80,13 @@ pub enum Icon {
 
 impl Icon {
     /// Every icon; apps register the whole set once at startup.
-    pub const ALL: [Icon; 21] = [
+    pub const ALL: [Icon; 22] = [
         Icon::Undo,
         Icon::Redo,
         Icon::Box,
         Icon::Sun,
         Icon::Camera,
+        Icon::Image,
         Icon::Move,
         Icon::Play,
         Icon::Pause,
@@ -110,6 +113,7 @@ impl Icon {
             Icon::Box => "box",
             Icon::Sun => "sun",
             Icon::Camera => "camera",
+            Icon::Image => "image",
             Icon::Move => "move",
             Icon::Play => "play",
             Icon::Pause => "pause",
@@ -137,6 +141,7 @@ impl Icon {
             Icon::Box => "box",
             Icon::Sun => "sun",
             Icon::Camera => "camera",
+            Icon::Image => "image",
             Icon::Move => "move",
             Icon::Play => "play",
             Icon::Pause => "pause",
@@ -198,6 +203,21 @@ impl Icon {
                     cy: 13.0,
                     r: 3.0,
                 },
+            ],
+            Icon::Image => &[
+                El::Rect {
+                    x: 3.0,
+                    y: 3.0,
+                    w: 18.0,
+                    h: 18.0,
+                    rx: 2.0,
+                },
+                El::Circle {
+                    cx: 9.0,
+                    cy: 9.0,
+                    r: 2.0,
+                },
+                El::Path("m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"),
             ],
             Icon::Move => &[
                 El::Path("M12 2v20"),

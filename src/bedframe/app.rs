@@ -449,6 +449,8 @@ struct Runner<A> {
     hidden: bool,
     /// A frame must be built at the next opportunity.
     dirty: bool,
+    /// Coalesced resize applied once before the next rendered frame.
+    pending_resize: Option<winit::dpi::PhysicalSize<u32>>,
     /// When the last presented or evaluated frame finished (for `UiInput::dt`).
     last_frame: Option<Instant>,
     /// The last frame's animations are still moving.
@@ -495,6 +497,7 @@ impl<A: UiApp> Runner<A> {
                 gate: WakeGate::default(),
             },
             pending: UiInput::default(),
+            pending_resize: None,
             keys: KeyFeed::default(),
             mouse: (-1.0, -1.0),
             left_down: false,
@@ -610,6 +613,9 @@ impl<A: UiApp> Runner<A> {
         let Some(live) = self.live.as_mut() else {
             return;
         };
+        if let Some(size) = self.pending_resize.take() {
+            live.renderer.resize(size);
+        }
         let screen = logical_size(live.renderer.display_size(), scale);
         live.ui.begin(input, screen);
         live.ui.set_theme(&live.theme);
@@ -849,13 +855,14 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
         match event {
             WindowEvent::Resized(size) => {
                 // Minimising reports 0x0. Keep the last real size; the window
-                // comes back with a real one.
+                // comes back with a real one. Coalesce resizes until redraw
+                // so dragging a window edge does not stall on `quiesce_gpu`
+                // for every intermediate `WM_SIZE` event.
                 if size.width > 0 && size.height > 0 {
-                    if let Some(live) = self.live.as_mut() {
-                        live.renderer.resize(size);
+                    self.pending_resize = Some(size);
+                    if let Some(live) = self.live.as_ref() {
+                        live.window.request_redraw();
                     }
-                    self.refresh_cache = None;
-                    self.last_window_poll = None;
                     self.last_presented_sig = None;
                     self.dirty = true;
                 }
@@ -870,6 +877,7 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
                         && (size.width, size.height) != live.renderer.display_size()
                     {
                         live.renderer.resize(size);
+                        self.pending_resize = None;
                     }
                 }
                 self.refresh_cache = None;
@@ -877,10 +885,7 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
                 self.last_presented_sig = None;
                 self.dirty = true;
             }
-            WindowEvent::Moved(_) => {
-                self.refresh_cache = None;
-                self.last_window_poll = None;
-            }
+            WindowEvent::Moved(_) => {}
             WindowEvent::ThemeChanged(theme) => {
                 self.system_dark = theme == WinitTheme::Dark;
                 if matches!(self.options.theme, ThemeMode::System) {

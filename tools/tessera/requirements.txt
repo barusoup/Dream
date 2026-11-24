@@ -1,0 +1,4 @@
+transformers>=4.40
+numpy
+pillow
+huggingface_hub

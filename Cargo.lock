@@ -517,6 +517,7 @@ dependencies = [
  "image",
  "naga",
  "raw-window-handle",
+ "serde_json",
  "symphonia",
  "ttf-parser 0.20.0",
  "unicode-segmentation",

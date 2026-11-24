@@ -30,6 +30,9 @@ pub mod chrome;
 pub mod inspector;
 pub mod main_pane;
 pub mod scene;
+mod sprites;
+
+pub use sprites::SpriteStudio;
 
 use crate::camera::Camera;
 use crate::gfx::Renderer;
@@ -48,6 +51,7 @@ mod input;
 mod lifecycle;
 mod pacing;
 mod settings_page;
+pub(crate) mod style;
 
 use main_pane::{MainPanePage, PreviewImage, SceneManagerState, ThumbWarmup};
 pub use settings_page::ThemeChoice;
@@ -123,27 +127,40 @@ pub struct Layout {
 
 impl Layout {
     pub fn compute(screen: (f32, f32), metrics: &theme::Metrics) -> Self {
-        let titlebar = Rect::new(0.0, 0.0, screen.0, metrics.titlebar_h);
-        let toolbar = Rect::new(0.0, titlebar.max().1, screen.0, metrics.toolbar_h);
-        let rail = Rect::new(
-            0.0,
-            toolbar.max().1,
-            metrics.rail_w,
-            screen.1 - toolbar.max().1,
+        use crate::app::style::{PANEL_GAP, SHELL_MARGIN, TAB_BAR_H};
+
+        // The top bar is a floating panel that also serves as the window
+        // drag strip and holds the caption buttons.
+        let toolbar = Rect::new(
+            SHELL_MARGIN,
+            SHELL_MARGIN,
+            (screen.0 - 2.0 * SHELL_MARGIN).max(0.0),
+            metrics.toolbar_h,
         );
+        let titlebar = toolbar;
+        let top = toolbar.max().1 + PANEL_GAP;
+        let rail_h = (screen.1 - top - SHELL_MARGIN).max(0.0);
+        let rail = Rect::new(SHELL_MARGIN, top, metrics.rail_w, rail_h);
         let inspector = Rect::new(
-            screen.0 - metrics.inspector_w,
-            toolbar.max().1,
+            (screen.0 - SHELL_MARGIN - metrics.inspector_w).max(rail.max().0 + PANEL_GAP),
+            top,
             metrics.inspector_w,
-            rail.h,
+            rail_h,
         );
+        let main_x = rail.max().0 + PANEL_GAP;
         let main_pane = Rect::new(
-            rail.max().0,
-            toolbar.max().1,
-            (screen.0 - rail.w - metrics.inspector_w).max(0.0),
-            rail.h,
+            main_x,
+            top,
+            (inspector.x - PANEL_GAP - main_x).max(0.0),
+            rail_h,
         );
-        let viewport = main_pane;
+        // The scene pass is clipped directly to the main pane's content area.
+        let viewport = Rect::new(
+            main_pane.x,
+            main_pane.y + TAB_BAR_H,
+            main_pane.w.max(0.0),
+            (main_pane.h - TAB_BAR_H).max(0.0),
+        );
         Self {
             titlebar,
             toolbar,
@@ -275,6 +292,7 @@ pub enum SelfCheckShot {
     Inspector,
     Menu,
     Settings,
+    Assets,
 }
 
 pub struct App {
@@ -302,6 +320,8 @@ pub struct App {
     pub settings_return: MainPanePage,
     /// State for the scene manager page.
     pub scene_manager: SceneManagerState,
+    /// State for the Assets page's sprite studio.
+    pub sprites: SpriteStudio,
     /// Real 3D captures per scene (square sRGB RGBA8), by scene id.
     pub preview_pixels: HashMap<u64, PreviewImage>,
     /// Uploaded card previews, by scene id.
@@ -366,6 +386,7 @@ pub struct App {
     drag_start_orbit: Option<scene::OrbitCamera>,
     /// Cursor hidden over the viewport (napxl crosshair stage).
     pub viewport_cursor: Option<(f32, f32)>,
+    fly_start_orbit: Option<scene::OrbitCamera>,
     /// Fixed frame time for scripted runs (selfcheck determinism).
     pub fixed_dt: Option<f32>,
     /// Live UI animation state from the last built frame.
@@ -444,7 +465,7 @@ impl App {
         std::fs::create_dir_all(dir).expect("create selfcheck dir");
         // The run reads composed frames back, so keep them.
         self.renderer.set_frame_capture(true);
-        let states: [(SelfCheckShot, &str); 7] = [
+        let states: [(SelfCheckShot, &str); 8] = [
             (SelfCheckShot::Default, "default"),
             (SelfCheckShot::Dark, "dark"),
             (SelfCheckShot::Light, "light"),
@@ -452,6 +473,7 @@ impl App {
             (SelfCheckShot::Inspector, "inspector"),
             (SelfCheckShot::Menu, "menu"),
             (SelfCheckShot::Settings, "settings"),
+            (SelfCheckShot::Assets, "assets"),
         ];
         // The scene renders only into the viewport's own region: with no UI
         // drawn over it, the viewport holds the scene's canvas while the rest
@@ -630,7 +652,11 @@ impl App {
         println!("[selfcheck] hidden proof: showing the window rendered a frame at once");
 
         let original_page = self.main_pane_page;
-        for page in [MainPanePage::SceneManager, MainPanePage::Settings] {
+        for page in [
+            MainPanePage::SceneManager,
+            MainPanePage::Settings,
+            MainPanePage::Assets,
+        ] {
             self.main_pane_page = page;
             let frame = self.build_ui_frame(1.0 / 60.0);
             let viewport = self.physical_rect(self.layout.viewport);
@@ -808,6 +834,90 @@ impl App {
             &mut failures,
         );
 
+        // 1a. The Assets rail button opens the sprite studio. The page exposes
+        // only a prompt and a 1..4 batch picker; the sampler has no knobs.
+        self.click(chrome::assets_button_rect(self));
+        check(
+            self.main_pane_page == MainPanePage::Assets,
+            "the Assets button opens the sprite studio",
+            &mut failures,
+        );
+        check(
+            self.sprites.rects.prompt.w > 1.0 && self.sprites.rects.generate.w > 1.0,
+            "the Assets page publishes its prompt and Generate button",
+            &mut failures,
+        );
+        check(
+            (1..=4).contains(&self.sprites.batch),
+            "the sprite studio starts with a valid batch size",
+            &mut failures,
+        );
+        let batch = self.sprites.rects.batch;
+        self.click(Rect::new(
+            batch.x + batch.w * 0.125,
+            batch.center().1,
+            2.0,
+            2.0,
+        ));
+        check(
+            self.sprites.batch == 1,
+            "the batch selector picks one sprite",
+            &mut failures,
+        );
+        self.click(Rect::new(
+            batch.x + batch.w * 0.875,
+            batch.center().1,
+            2.0,
+            2.0,
+        ));
+        check(
+            self.sprites.batch == 4,
+            "the batch selector picks all four sprites",
+            &mut failures,
+        );
+
+        self.sprites.prompt.clear();
+        self.click(self.sprites.rects.prompt);
+        self.text_input("golden crown");
+        self.tick(std::time::Instant::now());
+        check(
+            self.sprites.prompt == "golden crown",
+            "typing reaches the sprite prompt field",
+            &mut failures,
+        );
+
+        // The model sidecar is optional in a bare checkout. Scripted sprites
+        // exercise the same texture upload and export path the worker feeds.
+        self.install_scripted_sprites("golden crown");
+        let export_dir = std::env::temp_dir().join(format!("dream-sprites-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&export_dir);
+        self.sprites.export_folder = export_dir.display().to_string();
+        self.click(self.sprites.rects.export);
+        let written: Vec<_> = std::fs::read_dir(&export_dir)
+            .map(|dir| {
+                dir.filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .collect()
+            })
+            .unwrap_or_default();
+        check(
+            written.len() == 4,
+            "export writes one PNG per sprite",
+            &mut failures,
+        );
+        if let Some(path) = written.first() {
+            let decoded = std::fs::read(path)
+                .ok()
+                .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                .map(|image| image.to_rgba8());
+            check(
+                decoded.is_some_and(|image| image.dimensions() == (16, 16)),
+                "exported sprites are native 16x16 RGBA images",
+                &mut failures,
+            );
+        }
+        let _ = std::fs::remove_dir_all(&export_dir);
+
         self.show_scene_manager();
         self.set_theme_choice(ThemeChoice::Dark);
 
@@ -926,6 +1036,70 @@ impl App {
         check(
             self.main_pane_page == MainPanePage::Viewport,
             "creating a scene opens the viewport",
+            &mut failures,
+        );
+
+        let initial_pose = self.scene.orbit.clone();
+        self.pointer_moved(self.layout.viewport.center());
+        check(
+            self.viewport_can_capture(),
+            "the cursor can capture inside the active viewport",
+            &mut failures,
+        );
+        self.begin_viewport_fly();
+        self.viewport_look((60.0, -30.0));
+        check(
+            self.camera.yaw() > initial_pose.yaw
+                && self.camera.pitch() > initial_pose.pitch
+                && self
+                    .scene
+                    .orbit
+                    .position()
+                    .distance(initial_pose.position())
+                    < 0.001,
+            "mouse right and up turns the camera in place",
+            &mut failures,
+        );
+        let forward = self
+            .camera
+            .view()
+            .inverse()
+            .transform_vector3(-glam::Vec3::Z);
+        self.viewport_fly_key(winit::keyboard::KeyCode::KeyW, true);
+        self.update(0.1);
+        check(
+            (self.camera.position - initial_pose.position()).dot(forward) > 1.0,
+            "W moves along the camera's view direction",
+            &mut failures,
+        );
+        self.cancel_input();
+        let stopped_at = self.camera.position;
+        self.update(0.1);
+        check(
+            !self.viewport_flying() && self.camera.position.distance(stopped_at) < 0.001,
+            "losing focus releases fly mode and stops movement",
+            &mut failures,
+        );
+        self.undo();
+
+        self.render(Instant::now());
+        let (pixels, width, _) = self.renderer.capture_rgba8();
+        let rect = self.physical_rect(self.layout.viewport);
+        let (cx, cy) = rect.center();
+        let canvas = rgba_at(&pixels, width, (cx, cy));
+        check(
+            [
+                (rect.x.ceil(), cy),
+                (rect.max().0.floor() - 1.0, cy),
+                (cx, rect.y.ceil()),
+                (cx, rect.max().1.floor() - 1.0),
+            ]
+            .into_iter()
+            .all(|p| {
+                let (r, g, b) = rgba_at(&pixels, width, p);
+                r.abs_diff(canvas.0) <= 2 && g.abs_diff(canvas.1) <= 2 && b.abs_diff(canvas.2) <= 2
+            }),
+            "the canvas reaches all four viewport edges",
             &mut failures,
         );
 
@@ -1368,6 +1542,15 @@ impl App {
                     self.toggle_debug();
                 }
                 self.main_pane_page = MainPanePage::Settings;
+                self.pointer_moved((2000.0, 1000.0));
+            }
+            SelfCheckShot::Assets => {
+                self.set_theme_choice(ThemeChoice::Dark);
+                if self.scene.debug_loaded() {
+                    self.toggle_debug();
+                }
+                self.main_pane_page = MainPanePage::Assets;
+                self.install_scripted_sprites("golden crown with blue gems");
                 self.pointer_moved((2000.0, 1000.0));
             }
             SelfCheckShot::Menu => {
