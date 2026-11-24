@@ -1,6 +1,7 @@
 //! The app's viewport: a flat neutral canvas, an orbit camera, and — only
 //! once the user asks for it — a small debug scene (checkered floor, boxes,
-//! spinning hero).
+//! spinning hero) under a physically based sky with volumetric clouds and
+//! height fog, so the 3D pipeline has a default look to judge it by.
 //!
 //! Booting into a debug scene is opt-in: the app boots into the scene manager page
 //! in the main pane. The debug scene is booted on demand from the scene manager
@@ -14,7 +15,12 @@
 
 use crate::camera::Camera;
 use crate::gfx::DynamicBuffers;
-use crate::gfx::{ColorVertex, DrawCtx, Renderer};
+use crate::gfx::{ColorVertex, DrawCtx, Renderer, ScenePass};
+use crate::lighting::LightingEnv;
+use crate::render::{
+    AtmosphereSettings, CloudQuality, CloudSettings, FogResolution, FogSettings, RenderSettings,
+    ShadowSettings, Tonemap,
+};
 use crate::ui::Color;
 use glam::Vec3;
 use std::f32::consts::TAU;
@@ -40,8 +46,50 @@ const SHELL_COLOR: Color = Color::rgb(0x43, 0xc7, 0x5a);
 const SLAB_COLOR: Color = Color::rgb(0xff, 0x9f, 0x1c);
 const HERO_COLOR: Color = Color::rgb(0x9b, 0x6b, 0xd6);
 
+/// Render settings for the debug scene: the feature showcase.
+///
+/// The debug geometry is unlit vertex colour (`surface` is zero in
+/// `scene.wgsl`), so surface-space effects (AO, GI, reflections, sun shadows on
+/// materials) would have nothing to shade. What this scene is for is the
+/// environment: a physically based sky, volumetric clouds, height fog and the
+/// ACES curve, at settings that look good and still run comfortably.
+pub fn debug_scene_settings() -> RenderSettings {
+    let mut atmosphere = AtmosphereSettings::earth();
+    // The default artistic lift blows the horizon out once the clouds join it.
+    atmosphere.sky_intensity = 0.9;
+    let mut clouds = CloudSettings::fair_weather();
+    clouds.coverage = 0.6;
+    clouds.density = 1.1;
+    clouds.base_altitude = 1_800.0;
+    clouds.thickness = 2_400.0;
+    clouds.shadow_strength = 0.9;
+    clouds.quality = CloudQuality::High;
+    let mut fog = FogSettings::light_haze();
+    fog.density = 0.003;
+    fog.resolution = FogResolution::Medium;
+    RenderSettings {
+        // Kept on so the shadow map and cascade maths run (the cloud layer
+        // needs the sun), even though the flat vertex colours do not sample it.
+        shadows: Some(ShadowSettings::high()),
+        atmosphere: Some(atmosphere),
+        clouds: Some(clouds),
+        fog: Some(fog),
+        tonemap: Tonemap::Aces,
+        exposure: 0.95,
+        dither: true,
+        ..RenderSettings::default()
+    }
+}
+
+/// Sun and sky the debug scene asks for. The atmosphere drives the visible sky
+/// and the lighting from `sun_direction`, so one warm late-afternoon sun gives
+/// both the sky gradient and the cloud shading.
+pub fn debug_scene_env() -> LightingEnv {
+    LightingEnv::with_sun(3.9, 0.72, 3.2)
+}
+
 /// The manually-loaded debug scene: a checker floor, three boxes and a
-/// spinning hero cube.
+/// spinning hero cube, lit by the environment in [`debug_scene_env`].
 pub struct DebugScene {
     /// Floor and static boxes.
     statics: DynamicBuffers,
@@ -80,7 +128,9 @@ impl Default for OrbitCamera {
             distance: 18.0,
             zoom_target: 18.0,
             yaw: -std::f32::consts::FRAC_PI_2,
-            pitch: -0.32,
+            // A little above the floor so the sky and its clouds fill the top
+            // half of the viewport, not just a strip.
+            pitch: -0.22,
         }
     }
 }
@@ -274,15 +324,23 @@ impl Scene {
         }
     }
 
-    /// Draw the viewport: canvas, then the debug scene when it is loaded.
-    pub fn draw(&mut self, draw: &mut DrawCtx<'_>) {
+    /// Draw the viewport: the flat canvas when `canvas` is set, then the debug
+    /// scene when it is loaded.
+    ///
+    /// Frames drawn through [`Renderer::render_scene`] pass `false`, so the
+    /// procedural sky and clouds show behind the geometry instead of the flat
+    /// editor backdrop. The canvas is skipped in shadow passes either way: it
+    /// is a screen-space quad and would cover every cascade.
+    pub fn draw(&mut self, draw: &mut DrawCtx<'_>, canvas: bool) {
         self.draws = 0;
         self.quads = 0;
-        draw.bind_vertex_buffer(self.canvas.vertices());
-        draw.bind_index_buffer(self.canvas.indices());
-        draw.draw_indexed(6);
-        self.draws += 1;
-        self.quads += 1;
+        if canvas && matches!(draw.pass(), ScenePass::Main) {
+            draw.bind_vertex_buffer(self.canvas.vertices());
+            draw.bind_index_buffer(self.canvas.indices());
+            draw.draw_indexed(6);
+            self.draws += 1;
+            self.quads += 1;
+        }
         if let Some(debug) = self.debug.as_mut() {
             draw.bind_vertex_buffer(debug.statics.vertices());
             draw.bind_index_buffer(debug.statics.indices());
@@ -366,21 +424,26 @@ fn canvas_geometry() -> (Vec<ColorVertex>, Vec<u32>) {
 pub fn debug_static_geometry() -> (Vec<ColorVertex>, Vec<u32>) {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    let half = 16i32;
+    // The floor reaches most of the way to the horizon so the sky's ground
+    // haze does not show as a band between the checkerboard and the clouds.
+    let square = 2.0f32;
+    let half = 48i32;
     let light = FLOOR_LIGHT;
     let dark = FLOOR_DARK;
     for z in -half..half {
         for x in -half..half {
             let checker = ((x + z).rem_euclid(2) == 0) as usize;
             let color = [light, dark][checker];
+            let x0 = x as f32 * square;
+            let z0 = z as f32 * square;
             quad(
                 &mut vertices,
                 &mut indices,
                 [
-                    [x as f32, 0.0, z as f32 + 1.0],
-                    [x as f32 + 1.0, 0.0, z as f32 + 1.0],
-                    [x as f32 + 1.0, 0.0, z as f32],
-                    [x as f32, 0.0, z as f32],
+                    [x0, 0.0, z0 + square],
+                    [x0 + square, 0.0, z0 + square],
+                    [x0 + square, 0.0, z0],
+                    [x0, 0.0, z0],
                 ],
                 color.to_array(),
             );
@@ -510,6 +573,31 @@ fn box_geometry_into(
             });
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_scene_showcase_keeps_sky_clouds_and_light() {
+        let settings = debug_scene_settings().sanitised();
+        assert!(settings.atmosphere.is_some(), "the sky drives the lighting");
+        assert!(settings.clouds.is_some(), "volumetric clouds are the point");
+        assert!(
+            settings.shadows.is_some(),
+            "cascades and the cloud shadow map"
+        );
+        assert_eq!(settings.tonemap, Tonemap::Aces);
+        // Sanitising must leave the tuned values untouched.
+        assert_eq!(settings, debug_scene_settings());
+    }
+
+    #[test]
+    fn debug_scene_uses_a_sun_above_the_horizon() {
+        let env = debug_scene_env();
+        assert!(env.sun_direction[1] > 0.0);
     }
 }
 
