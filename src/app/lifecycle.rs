@@ -43,6 +43,7 @@ impl App {
         let layout = Layout::compute(screen, &theme.metrics);
         let scene_manager = SceneManagerState::new(layout.main_pane);
         let scene = scene::Scene::new(&renderer);
+        let lighting = crate::lighting::Lighting::new(renderer.context());
         let mut camera = Camera::default();
         camera.set_aspect(screen.0 / screen.1.max(1.0));
         scene.orbit.apply(&mut camera);
@@ -52,6 +53,8 @@ impl App {
             camera,
             theme,
             scene,
+            lighting,
+            env: scene::debug_scene_env(),
             settings: AppSettings::default(),
             theme_choice: ThemeChoice::default(),
             system_dark: true,
@@ -517,24 +520,53 @@ impl App {
             || self.thumb_warmup.is_some()
             || self.thumb_job.is_some()
             || self.pending_thumb_capture.is_some();
+        // The debug scene runs the full chain (sky, volumetric clouds, fog) with
+        // the showcase settings. The bare viewport keeps the cheap canvas path,
+        // and leaving the debug scene frees the heavy resources again.
+        let want = if self.scene.debug_loaded() {
+            scene::debug_scene_settings()
+        } else {
+            crate::render::RenderSettings::default()
+        };
+        if self.renderer.render_settings() != &want {
+            self.renderer.set_render_settings(want);
+        }
         let App {
             renderer,
             scene,
             camera,
+            lighting,
+            env,
             ..
         } = self;
         let presented = if need_scene {
-            renderer
-                .render_ui(
-                    camera,
-                    Some(viewport),
-                    |draw| {
-                        scene.draw(draw);
+            if scene.debug_loaded() {
+                let scene_frame = crate::gfx::SceneFrame {
+                    camera: &*camera,
+                    lighting: &*lighting,
+                    env: *env,
+                    scene_rect: Some(viewport),
+                    ui: Some(&frame),
+                };
+                renderer
+                    .render_scene(&scene_frame, |draw| {
+                        scene.draw(draw, false);
                         1
-                    },
-                    Some(&frame),
-                )
-                .map(|_| ())
+                    })
+                    .map(|_| ())
+            } else {
+                renderer
+                    .render_ui(
+                        camera,
+                        Some(viewport),
+                        |draw| {
+                            scene.draw(draw, true);
+                            1
+                        },
+                        Some(&frame),
+                    )
+                    .map(|_| ())
+            }
         } else {
             renderer.render_ui_only(Some(&frame))
         };

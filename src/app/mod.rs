@@ -301,6 +301,10 @@ pub struct App {
     pub camera: Camera,
     pub theme: Theme,
     pub scene: scene::Scene,
+    /// Lighting block the debug scene's shadowed passes bind.
+    pub lighting: crate::lighting::Lighting,
+    /// Sun and sky the debug scene renders with (see `scene::debug_scene_env`).
+    pub env: crate::lighting::LightingEnv,
     pub settings: AppSettings,
     /// Which palette the app uses (the Settings page's Theme row).
     pub theme_choice: ThemeChoice,
@@ -497,7 +501,7 @@ impl App {
                     camera,
                     Some(pv),
                     |draw| {
-                        scene.draw(draw);
+                        scene.draw(draw, true);
                         1
                     },
                     None,
@@ -675,7 +679,7 @@ impl App {
                         camera,
                         Some(viewport),
                         |draw| {
-                            scene.draw(draw);
+                            scene.draw(draw, true);
                             1
                         },
                         Some(&frame),

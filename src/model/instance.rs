@@ -30,6 +30,12 @@ impl ModelInstance {
         &mut self.player
     }
 
+    /// Whether a clip is attached to this instance's player (see
+    /// [`Player::is_playing`]).
+    pub fn is_animating(&self) -> bool {
+        self.player.is_playing()
+    }
+
     /// Place the instance. The previous transform is captured at the next
     /// [`Self::update`], which is what motion vectors need.
     pub fn set_transform(&mut self, transform: Mat4) {
@@ -45,10 +51,18 @@ impl ModelInstance {
     /// globals are latched here, so draws after this call see correct
     /// (current, previous) motion pairs.
     pub fn update(&mut self, dt: f32) {
+        let moving = self.transform != self.last_transform;
+        let was_moving = self.last_transform != self.prev_transform;
         self.prev_transform = self.last_transform;
         self.last_transform = self.transform;
-        self.player
-            .update(dt, self.model.nodes.len(), &mut self.pose);
+        let animating = self.player.is_playing();
+        if !animating && !moving && !was_moving && self.prev_globals == self.globals {
+            return;
+        }
+        if animating {
+            self.player
+                .update(dt, self.model.nodes.len(), &mut self.pose);
+        }
         std::mem::swap(&mut self.prev_globals, &mut self.globals);
         compute_globals_into(
             &self.model,

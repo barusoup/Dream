@@ -11,6 +11,7 @@
 
 pub mod anim;
 pub mod render;
+pub mod shapes;
 
 pub use anim::{AnimClip, Channel, Interpolation, Key, NodePose, PlayMode, Player, Target};
 

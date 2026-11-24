@@ -13,6 +13,9 @@ fn fnv1a_64_normalized(bytes: &[u8]) -> (u64, usize) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Track directory membership as well as current shader files so newly
+    // added WGSL passes are validated on the next build.
+    println!("cargo:rerun-if-changed=src");
     let mut failed = false;
     let entries = wgsl_files("src");
 
@@ -26,6 +29,13 @@ fn main() {
     // PBR shaders get the shared lighting module prepended at load; validate
     // them the same way here.
     let lighting = std::fs::read_to_string("src/lighting/lighting.wgsl").unwrap_or_default();
+    // Atmosphere and fog passes (`atmo_*`, `fog_*`) each get their family's
+    // common maths prepended, at load and here.
+    let atmo_common = std::fs::read_to_string("src/gfx/atmo_common.wgsl").unwrap_or_default();
+    let fog_common = std::fs::read_to_string("src/gfx/fog_common.wgsl").unwrap_or_default();
+    // Cloud passes (`cloud_*`) get the atmosphere and cloud maths; the sky
+    // environment map also composites the cloud panorama, so it takes them too.
+    let cloud_common = std::fs::read_to_string("src/gfx/cloud_common.wgsl").unwrap_or_default();
     let spv_options = naga::back::spv::Options {
         flags: naga::back::spv::Options::default()
             .flags
@@ -43,21 +53,83 @@ fn main() {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let prelude_only = name == "fsr3_common.wgsl" || name == "lighting.wgsl";
-        let mut source = raw_source;
-        if name.starts_with("fsr3_") && name != "fsr3_common.wgsl" {
-            source = format!("{prelude}\n{source}");
+        let mut variants = Vec::new();
+        for (p_pre, l_pre, src_var) in [
+            (prelude.as_str(), lighting.as_str(), raw_source.as_str()),
+            (
+                &prelude.replace(
+                    "
+
+", "
+",
+                ),
+                &lighting.replace(
+                    "
+
+", "
+",
+                ),
+                &raw_source.replace(
+                    "
+
+", "
+",
+                ),
+            ),
+        ] {
+            let mut s = src_var.to_string();
+            if name.starts_with("fsr3_") && name != "fsr3_common.wgsl" {
+                s = format!(
+                    "{p_pre}
+{s}"
+                );
+            }
+            if name.starts_with("atmo_") && name != "atmo_common.wgsl" {
+                s = format!(
+                    "{atmo_common}
+{s}"
+                );
+            }
+            if name.starts_with("fog_") && name != "fog_common.wgsl" {
+                s = format!(
+                    "{fog_common}
+{s}"
+                );
+            }
+            if name.starts_with("cloud_") && name != "cloud_common.wgsl" {
+                s = format!(
+                    "{atmo_common}
+{cloud_common}
+{s}"
+                );
+            }
+            // The cloud march core uses the atmosphere's types and transmittance.
+            if name == "cloud_common.wgsl" {
+                s = format!(
+                    "{atmo_common}
+{s}"
+                );
+            }
+            if name == "atmo_envmap.wgsl" {
+                s = format!(
+                    "{cloud_common}
+{s}"
+                );
+            }
+            if s.contains("lighting_eval") && name != "lighting.wgsl" {
+                // Runtime callers concatenate `crate::lighting::SHADER` with no separator.
+                s = format!("{l_pre}{s}");
+            }
+            variants.push(s);
         }
-        if source.contains("lighting_eval") && name != "lighting.wgsl" {
-            // Runtime callers concatenate `crate::lighting::SHADER` with no separator.
-            source = format!("{lighting}{source}");
-        }
-        let module = match naga::front::wgsl::parse_str(&source) {
+        let source = &variants[0];
+        let module = match naga::front::wgsl::parse_str(source) {
             Ok(module) => module,
             Err(error) => {
                 eprintln!(
                     "WGSL parse error in {}:\n{}",
                     path.display(),
-                    error.emit_to_string(&source)
+                    error.emit_to_string(source)
                 );
                 failed = true;
                 continue;
@@ -80,9 +152,11 @@ fn main() {
         }
         match naga::back::spv::write_vec(&module, &info, &spv_options, None) {
             Ok(words) => {
-                let (h, len) = fnv1a_64_normalized(source.as_bytes());
-                if seen_keys.insert((h, len)) {
-                    compiled_entries.push((h, len, words));
+                for variant in &variants {
+                    let (h, len) = fnv1a_64_normalized(variant.as_bytes());
+                    if seen_keys.insert((h, len)) {
+                        compiled_entries.push((h, len, words.clone()));
+                    }
                 }
             }
             Err(error) => {
