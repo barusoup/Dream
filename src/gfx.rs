@@ -11,21 +11,42 @@
 //! which we preserve in Vulkan by using a negative viewport height.
 
 mod acquire;
+mod atmosphere;
+mod cloud_shadow;
+mod cloud_view;
+mod clouds;
 mod draw;
+mod fog;
 mod frame;
+mod hiz;
+mod indirect;
+mod linear_depth;
+mod pass_timer;
 mod pipeline;
+mod post;
 pub mod present;
 mod readback;
+mod reflection;
 pub(crate) mod renderer;
+mod rt;
 mod shader;
+mod shadow;
+mod sky_frame;
+mod taa;
 mod thumbnail;
 mod timing;
 pub mod vulkan;
 
+pub(crate) use pipeline::{create_shadow_pipeline, create_shadow_pipeline_cull};
 pub use present::{GpuPreference, PresentMode};
+pub use rt::{RayTracingScene, RtInstance, RtMaterial, RtMeshHandle};
 pub use vulkan::{DynamicBuffers, GpuBuffer, GpuContext, GpuImage, PulledMesh};
 
+use crate::camera::Camera;
 use crate::fsr3::{Fsr3, JitterSequence};
+use crate::lighting::{Lighting, LightingEnv};
+use crate::render::RenderSettings;
+use crate::settings::AaMode;
 use ash::vk;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +54,19 @@ use std::time::{Duration, Instant};
 pub const SCENE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 pub const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 pub const VELOCITY_FORMAT: vk::Format = vk::Format::R16G16_SFLOAT;
+/// Per-pixel surface data for later lighting passes (AO, GI, reflections).
+///
+/// Encoding, written by the scene fragment shaders:
+/// - `rg`: octahedral-encoded world-space unit normal, remapped to 0..1.
+/// - `b`: perceptual roughness.
+/// - `a`: surface class. 0 = no surface data (sky, unlit debug geometry);
+///   1 = dielectric surface; 2/3 = metallic surface (metallic > 0.5).
+///
+/// Cleared to all zero at the start of each scene pass.
+pub const SURFACE_FORMAT: vk::Format = vk::Format::A2B10G10R10_UNORM_PACK32;
+/// Colour attachment formats of the scene pass, in attachment order:
+/// scene colour, motion vectors, surface data (see [`SURFACE_FORMAT`]).
+pub const SCENE_COLOR_FORMATS: [vk::Format; 3] = [SCENE_FORMAT, VELOCITY_FORMAT, SURFACE_FORMAT];
 
 /// Diagnostic counts of the shared texture objects of one [`GpuContext`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -153,7 +187,42 @@ pub struct FramePhases {
 struct SceneTargets {
     color: GpuImage,
     velocity: GpuImage,
+    surface: GpuImage,
     depth: GpuImage,
+}
+
+/// Which pass a [`DrawCtx`] records. A scene is drawn once per shadow cascade
+/// that is updated this frame, then once for the main pass, then once more
+/// for the transparent pass after the sky and fog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScenePass {
+    /// The lit colour pass (colour, motion vectors and surface data).
+    Main,
+    /// A depth-only pass into one cascade of the sun shadow map.
+    Shadow {
+        /// Index of the cascade being rendered, `0..cascades`.
+        cascade: u32,
+    },
+    /// Alpha-blended geometry, composited over the sky and fog. It loads the
+    /// scene colour, motion vectors and surface data and writes only colour;
+    /// depth is tested but not written.
+    Transparent,
+}
+
+/// Inputs of one frame drawn through [`Renderer::render_scene`].
+pub struct SceneFrame<'a> {
+    /// Camera. Its unjittered matrices fit the shadow cascades.
+    pub camera: &'a Camera,
+    /// Lighting set this frame's shaders read. Keep using the same `Lighting`
+    /// with `render_scene` (the shadow map is bound into it on first use; a
+    /// plain `render` with it afterwards may see a freed map).
+    pub lighting: &'a Lighting,
+    /// Sun and sky. The renderer fills `cam_pos` from `camera`.
+    pub env: LightingEnv,
+    /// Screen rectangle the scene occupies (see [`Renderer::render_ui`]).
+    pub scene_rect: Option<crate::ui::Rect>,
+    /// UI drawn over the composed frame.
+    pub ui: Option<&'a crate::ui::draw::UiFrame>,
 }
 
 /// Draw commands handed to the game for the scene pass.
@@ -167,6 +236,14 @@ pub struct DrawCtx<'a> {
     frame_slot: usize,
     frame_id: u64,
     starter: std::cell::RefCell<Option<&'a mut dyn FnMut()>>,
+    pass: ScenePass,
+    /// The matrix geometry is transformed by in this pass.
+    view_proj: glam::Mat4,
+    /// The occlusion grid the main pass may test against. `None` in shadow passes.
+    occlusion: Option<&'a crate::cull::OcclusionBuffer>,
+    /// Whether a transparent pass follows the main pass in this frame. True
+    /// for [`Renderer::render_scene`](crate::gfx::Renderer::render_scene) only.
+    has_transparent: bool,
 }
 
 pub struct Renderer {
@@ -190,7 +267,9 @@ pub struct Renderer {
     /// Per frame slot: slot N's set/uniform are only touched after its
     /// fence recycled, so a submitted frame never sees them mutate.
     scene_sets: Vec<vk::DescriptorSet>,
-    blit_set: vk::DescriptorSet,
+    /// Per frame slot, like `scene_sets`: rewritten each frame with the image
+    /// the blit samples (scene colour, FSR output or TAA output).
+    blit_sets: Vec<vk::DescriptorSet>,
 
     sampler: vk::Sampler,
     scene_uniforms: Vec<GpuBuffer>,
@@ -213,13 +292,27 @@ pub struct Renderer {
     /// after a submission succeeds, so a failed frame does not retire slot
     /// resources it never used.
     frame_id: u64,
-    /// Per-slot timestamp query pair bracketing the scene pass (0 = before
-    /// begin_rendering, 1 = after end_rendering). `scene_ms[slot]` holds the
-    /// measured GPU time of the last completed frame on that slot.
+    /// Per-slot timestamps: a pair bracketing the scene pass (0 = before
+    /// begin_rendering, 1 = after end_rendering) and a pair bracketing the post
+    /// work (2 = at the scene's end, 3 = before the blit). `scene_ms[slot]` and
+    /// `post_ms[slot]` hold the measured GPU times of the last completed frame.
     gpu_pool: vk::QueryPool,
+    /// Per-pass GPU timestamps of the scene and post work (see `pass_gpu_ms`).
+    pass_timer: pass_timer::PassTimer,
     scene_ms: Vec<f32>,
+    post_ms: Vec<f32>,
+    shadow_ms: Vec<f32>,
     scene_sample: Option<(u64, f32)>,
     scene_recorded: Vec<bool>,
+    /// Hi-Z occlusion pass, present while `RenderSettings::occlusion` is set.
+    occlusion: Option<hiz::HiZ>,
+    /// The latest occlusion grid read back from the GPU.
+    occlusion_data: Option<Arc<crate::cull::OcclusionBuffer>>,
+    /// Per frame slot: the grid recorded into that slot, with the generation it
+    /// belongs to and what it was rendered with.
+    occlusion_pending: Vec<Option<(u64, crate::cull::OcclusionMeta)>>,
+    /// Bumped whenever occlusion history is dropped, so stale grids are ignored.
+    occlusion_generation: u64,
 
     targets: SceneTargets,
     targets_ready: bool,
@@ -227,6 +320,41 @@ pub struct Renderer {
     thumb: Option<thumbnail::ThumbnailPass>,
     fsr: Option<Fsr3>,
     fsr_enabled: bool,
+    /// Anti-aliasing mode the renderer was asked for (see `set_aa_mode`).
+    aa_mode: AaMode,
+    /// Native-resolution TAA passes, present while `aa_mode` is `Taa` and the
+    /// scene targets exist.
+    taa: Option<taa::Taa>,
+    /// Shared linear depth, present while any screen-space chain is enabled.
+    linear_depth: Option<linear_depth::LinearDepth>,
+    /// Screen-space AO and GI chain, present while either is enabled.
+    indirect: Option<indirect::Indirect>,
+    /// Screen-space reflection chain, present while reflections are enabled.
+    reflection: Option<reflection::Reflection>,
+    /// Physically based sky, present while the atmosphere setting is on.
+    atmosphere: Option<atmosphere::Atmosphere>,
+    /// Volumetric fog, present while the fog setting is on.
+    fog: Option<fog::Fog>,
+    /// Volumetric clouds and their sky panorama, present while the clouds setting is on.
+    clouds: Option<clouds::Clouds>,
+    /// Optional hardware ray-tracing scene. Created only after explicit access
+    /// on a supporting device; UI-only renderers never allocate RT resources.
+    rt_scene: Option<rt::RayTracingScene>,
+    /// CPU atmosphere and the lighting it drives (see `atmosphere::SkyCpu`).
+    sky_cpu: sky_frame::SkyCpu,
+    /// Scene time in seconds: drives the fog noise. Advanced by the frame delta times the scale.
+    scene_time: f64,
+    /// Multiplier on the frame delta that advances [`Self::scene_time`].
+    scene_time_scale: f32,
+    /// Previous frame's rotation-only view-projection, for the sky's velocity.
+    prev_sky_view_proj: glam::Mat4,
+    /// Bumped whenever a screen-space chain is rebuilt; keys the lighting bindings.
+    screen_generation: u64,
+    /// Render scale of the FSR preset, restored when `aa_mode` returns to FSR.
+    fsr_render_scale: f32,
+    /// A swapchain image the acquire worker had already reserved when the GPU
+    /// was quiesced. The next frame presents it instead of acquiring again.
+    parked_token: Option<acquire::Token>,
     /// Composed display image (swapchain format, screen-row order), used only
     /// by frames that cannot be composed straight into the swapchain: a
     /// crosshair, frame capture, or a colour-space change. There the blit
@@ -274,4 +402,18 @@ pub struct Renderer {
     /// default -- waits as long as the presentation engine needs, capped at
     /// the liveness bound (`acquire::UNBUDGETED_WAIT_CAP`).
     frame_wait_budget: Option<Duration>,
+    /// Requested render settings; see [`Renderer::set_render_settings`].
+    render_settings: RenderSettings,
+    /// Sun shadow map, present only while shadows are on and it has been built.
+    shadows: Option<shadow::ShadowMap>,
+    /// Bumped whenever the shadow map is created or dropped, so each `Lighting`
+    /// knows to rebind its shadow binding (see `Lighting::bind_shadow_map`).
+    shadow_generation: u64,
+    /// Set when every cascade must render this frame (first use, settings
+    /// change, resize, history reset); cleared once a frame renders them all.
+    shadow_all_dirty: bool,
+    /// Depth-only variants of the scene pipeline, and of the pulling pipeline
+    /// when one exists.
+    shadow_scene_pipeline: Option<vk::Pipeline>,
+    shadow_pulling_pipeline: Option<vk::Pipeline>,
 }
