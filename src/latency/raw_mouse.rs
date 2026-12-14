@@ -218,9 +218,8 @@ mod imp {
         lpsz_class_name: *const u16,
         h_icon_sm: *mut c_void,
     }
-
-    /// SDK `RAWINPUTHEADER`. On 64-bit targets this is 32 bytes:
-    /// `dwType` + `dwSize` (4 each), then pointer-sized `hDevice`, `wParam`
+    /// SDK `RAWINPUTHEADER`: `dwType` and `dwSize` (4 bytes each), then the
+    /// pointer-sized `hDevice` and `wParam` (24 bytes on 64-bit targets).
     /// and `lParam`.
     #[repr(C)]
     pub(super) struct RAWINPUTHEADER {
@@ -228,7 +227,6 @@ mod imp {
         dw_size: u32,
         h_device: *mut c_void,
         w_param: WPARAM,
-        l_param: LPARAM,
     }
 
     /// SDK `RAWMOUSE`. `usFlags` is followed by two bytes of padding so the
@@ -523,15 +521,13 @@ mod tests {
     fn raw_mouse_struct_layouts_match_sdk() {
         use std::mem::{offset_of, size_of};
 
-        // 64-bit: two DWORDs plus three pointer-sized fields. 32-bit: five
-        // DWORDs. (The task brief said 24 on 64-bit; the SDK layout with
-        // `wParam`/`lParam` included is 32.)
+        // dwType, dwSize, then the pointer-sized hDevice and wParam.
         assert_eq!(
             size_of::<imp::RAWINPUTHEADER>(),
             if cfg!(target_pointer_width = "64") {
-                32
+                24
             } else {
-                20
+                16
             }
         );
         // usFlags u16, two pad bytes, then the 4-aligned button union,
