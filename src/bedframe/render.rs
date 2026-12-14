@@ -234,6 +234,7 @@ impl UiRenderer {
         );
         unsafe { self.ctx.device().destroy_shader_module(shader, None) };
         self.pipeline = Some(p);
+        crate::startup_trace::mark("ui pipeline");
         p
     }
 
@@ -258,6 +259,7 @@ impl UiRenderer {
         );
         unsafe { self.ctx.device().destroy_shader_module(shader, None) };
         self.backdrop_pipeline = Some(p);
+        crate::startup_trace::mark("ui backdrop pipeline");
         p
     }
 
@@ -282,6 +284,7 @@ impl UiRenderer {
         );
         unsafe { self.ctx.device().destroy_shader_module(shader, None) };
         self.backdrop_instance_pipeline = Some(p);
+        crate::startup_trace::mark("ui backdrop instance pipeline");
         p
     }
 

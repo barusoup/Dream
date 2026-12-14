@@ -163,6 +163,7 @@ impl Renderer {
             vk::SwapchainKHR::null(),
             swapchain_options(present_mode, ui_blend),
         );
+        crate::startup_trace::mark("swapchain");
         // The surface may clamp the requested extent — derive display
         // size from the swapchain that was actually created.
         let display_size = (
@@ -325,6 +326,7 @@ impl Renderer {
             crate::ui::atlas::AtlasConfig::default().page_size,
             ui_blend,
         );
+        crate::startup_trace::mark("ui renderer");
 
         let pass_timer = super::pass_timer::PassTimer::new(&ctx, max_frames);
         let gpu_pool = unsafe {
@@ -426,6 +428,7 @@ impl Renderer {
             shadow_pulling_pipeline: shadow_pulling,
         };
         renderer.write_sets();
+        crate::startup_trace::mark("renderer new");
         renderer
     }
 
@@ -525,6 +528,7 @@ impl Renderer {
         );
         unsafe { self.ctx.device().destroy_shader_module(blit_shader, None) };
         self.blit_pipeline = Some(pipeline);
+        crate::startup_trace::mark("blit pipeline");
         pipeline
     }
 
@@ -551,6 +555,7 @@ impl Renderer {
                 .destroy_shader_module(present_shader, None)
         };
         self.present_pipeline = Some(pipeline);
+        crate::startup_trace::mark("present pipeline");
         pipeline
     }
 
