@@ -65,20 +65,23 @@
 //! ```
 
 mod cache;
+mod draw;
 mod lod;
+mod rt_instances;
+mod visibility;
 
 pub use lod::{ImpostorSource, LodModel, LodModelBuilder};
 
 use crate::camera::Camera;
-use crate::cull::{Bounds, Frustum};
+use crate::cull::Bounds;
 use crate::gfx::{
     DEPTH_FORMAT, DrawCtx, Renderer, RtInstance, RtMeshHandle, SCENE_COLOR_FORMATS, SceneFrame,
-    ScenePass, SurfaceError,
+    SurfaceError,
 };
 use crate::impostor::{
-    AssetDebug, BakeSettings, FallbackReason, ImpostorAsset, ImpostorAssetError,
-    ImpostorAssetLimits, ImpostorBaker, ImpostorBounds, ImpostorInstance, ImpostorRenderer,
-    LodChoice, LodPolicy, static_capture_supported,
+    BakeSettings, FallbackReason, ImpostorAsset, ImpostorAssetError, ImpostorAssetLimits,
+    ImpostorBaker, ImpostorBounds, ImpostorInstance, ImpostorRenderer, LodChoice, LodPolicy,
+    static_capture_supported,
 };
 use crate::lighting::{Lighting, LightingEnv};
 use crate::model::render::{InstanceTransform, ModelGpu, ModelRenderer};
@@ -88,7 +91,7 @@ use crate::ui::draw::UiFrame;
 use glam::{Mat4, Vec3};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use visibility::CullView;
 
 /// Handle of a model added with [`World::add_model`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -206,25 +209,6 @@ impl std::fmt::Display for WorldError {
 
 impl std::error::Error for WorldError {}
 
-/// Camera data culling and LOD use: the unjittered matrix, position and the
-/// vertical half field-of-view tangent of the camera.
-#[derive(Clone, Copy, Debug)]
-struct CullView {
-    vp: Mat4,
-    position: Vec3,
-    half_fov_tan: f32,
-}
-
-impl CullView {
-    fn of(camera: &Camera) -> Self {
-        Self {
-            vp: camera.view_projection(),
-            position: camera.position,
-            half_fov_tan: (camera.fov_y() * 0.5).tan(),
-        }
-    }
-}
-
 /// One mesh level of a model on the GPU.
 struct LevelGpu {
     model: Arc<Model>,
@@ -316,6 +300,34 @@ pub struct World {
     impostor_scratch: Vec<ImpostorInstance>,
     rt_scratch: Vec<RtInstance>,
     rt_scene_id: u64,
+}
+
+/// Per-frame scratch and state shared by the render stages (`visibility`,
+/// `rt_instances`, `draw`): the world's reused scratch buffers, borrowed
+/// disjointly so the frame path does not allocate, plus this frame's
+/// settings snapshot, culling view and accumulated culling time.
+struct Frame<'a> {
+    models: &'a mut Vec<ModelSlot>,
+    slots: &'a mut Vec<Slot>,
+    active: &'a mut Vec<u32>,
+    spheres: &'a mut Vec<[f32; 4]>,
+    visible: &'a mut Vec<u32>,
+    shadow_visible: &'a mut Vec<u32>,
+    jobs: &'a mut Vec<u64>,
+    transforms: &'a mut Vec<InstanceTransform>,
+    impostor_scratch: &'a mut Vec<ImpostorInstance>,
+    rt_scratch: &'a mut Vec<RtInstance>,
+    rt_scene_id: &'a mut u64,
+    model_renderer: &'a mut ModelRenderer,
+    impostor_renderer: &'a mut ImpostorRenderer,
+    lighting: &'a Lighting,
+    stats: &'a mut WorldStats,
+    settings: WorldSettings,
+    cull: CullView,
+    lod_bias: f32,
+    screen_px: f32,
+    /// CPU time of this frame's culling work (pre-pass plus occlusion test).
+    cull_us: f32,
 }
 
 impl World {
@@ -669,566 +681,42 @@ impl World {
             ..
         } = self;
 
-        // --- Pre-pass: bounds, frustum, LOD, then one update per instance ---
-        let cull_start = Instant::now();
-        *stats = WorldStats::default();
-        active.clear();
-        spheres.clear();
-        for (index, slot) in slots.iter_mut().enumerate() {
-            let Some(inst) = slot.instance.as_mut() else {
-                continue;
-            };
-            let model = &models[inst.model as usize];
-            if !inst.bounds_valid || inst.bounds_for != inst.transform {
-                inst.bounds = Bounds::from_local(model.local.min, model.local.max, inst.transform);
-                inst.bounds_for = inst.transform;
-                inst.bounds_valid = true;
-                inst.impostor_capable = model.impostor.is_some()
-                    && ImpostorInstance::try_new(inst.transform, inst.transform, 1.0).is_ok();
-            }
-            let c = inst.bounds.centre;
-            spheres.push([c.x, c.y, c.z, inst.bounds.radius]);
-            active.push(index as u32);
-            inst.main_visible = false;
-            inst.occluded = false;
-            inst.distance_culled = false;
-        }
-        stats.instances = active.len() as u32;
-
-        let frustum = Frustum::from_view_projection(cull.vp);
-        visible.clear();
-        if settings.frustum_culling {
-            frustum.cull_spheres(spheres, visible);
-        } else {
-            visible.extend(0..active.len() as u32);
-        }
-        stats.frustum_culled = active.len() as u32 - visible.len() as u32;
-        for &a in visible.iter() {
-            let slot = active[a as usize] as usize;
-            if let Some(inst) = slots[slot].instance.as_mut() {
-                inst.main_visible = true;
-            }
-        }
-
-        for &s in active.iter() {
-            let Some(inst) = slots[s as usize].instance.as_mut() else {
-                continue;
-            };
-            let model = &models[inst.model as usize];
-            let bounds = inst.bounds;
-            let distance = (bounds.centre - cull.position).length();
-            if !inst.main_visible {
-                inst.occ_streak = 0;
-            }
-            if model
-                .max_distance
-                .is_some_and(|limit| distance - bounds.radius > limit)
-            {
-                inst.distance_culled = true;
-                inst.occ_streak = 0;
-                stats.distance_culled += 1;
-                inst.choice = LodChoice::Mesh;
-                inst.settled = LodChoice::Mesh;
-                inst.mesh_weight = None;
-                continue;
-            }
-            let coverage =
-                LodPolicy::screen_coverage_fov(bounds.radius, distance, cull.half_fov_tan)
-                    * lod_bias;
-            let inside = ImpostorBounds {
-                min: bounds.aabb_min,
-                max: bounds.aabb_max,
-            }
-            .contains(cull.position);
-
-            // Impostor state. The hand-over is the policy's hysteresis, with
-            // its max-distance rule applied as `LodPolicy::select` applies it.
-            // That decides the settled representation; the mesh weight then
-            // moves to it over `CROSSFADE_SECONDS`, so a crossfade is a timed
-            // transition and a still camera draws one representation.
-            let capable = inst.impostor_capable;
-            if capable && !inside {
-                let policy = model.policy;
-                let synthetic = (policy.impostor_below as f64 * policy.max_distance as f64
-                    / distance.max(1e-3) as f64) as f32;
-                // `fade: 0` makes the coverage decision a pure hand-over.
-                inst.settled = LodPolicy {
-                    fade: 0.0,
-                    ..policy
-                }
-                .select_coverage(coverage.min(synthetic.max(0.0)), inst.settled);
-                inst.choice = lod::timed_choice(&mut inst.mesh_weight, inst.settled, dt);
-            } else {
-                inst.settled = LodChoice::Mesh;
-                inst.mesh_weight = Some(1.0);
-                inst.choice = LodChoice::Mesh;
-            }
-
-            let level = lod::pick_level(&model.belows, inst.mesh_level as usize, coverage);
-            inst.mesh_level = level as u8;
-            let last = model.levels.len() - 1;
-            let shadow_level =
-                model
-                    .shadow_lod
-                    .map(|l| l.min(last))
-                    .unwrap_or(if inst.choice.draws_mesh() {
-                        level
-                    } else {
-                        last
-                    });
-            inst.shadow_level = shadow_level as u8;
-        }
-
-        // Create the animated instances this frame needs, then update each
-        // exactly once (new ones were initialised at level zero time).
-        for &s in active.iter() {
-            let Some(inst) = slots[s as usize].instance.as_mut() else {
-                continue;
-            };
-            if inst.distance_culled {
-                continue;
-            }
-            let model = &models[inst.model as usize];
-            let mut wanted = [usize::MAX; 2];
-            if inst.choice.draws_mesh() {
-                wanted[0] = inst.mesh_level as usize;
-            }
-            if model.cast_shadows {
-                wanted[1] = inst.shadow_level as usize;
-            }
-            for level in wanted.into_iter().filter(|&l| l != usize::MAX) {
-                if inst.levels[level].is_none() {
-                    let mut created = ModelInstance::new(Arc::clone(&model.levels[level].model));
-                    created.set_transform(inst.transform);
-                    created.update(0.0);
-                    inst.levels[level] = Some(created);
-                }
-            }
-        }
-        for &s in active.iter() {
-            let Some(inst) = slots[s as usize].instance.as_mut() else {
-                continue;
-            };
-            inst.prev_transform = inst.last_transform;
-            inst.last_transform = inst.transform;
-            for level in inst.levels.iter_mut().flatten() {
-                level.set_transform(inst.transform);
-                level.update(dt);
-            }
-        }
-        let mut cull_us = cull_start.elapsed().as_secs_f32() * 1e6;
-
-        // Build a distance-limited RT instance list from all live world
-        // objects, including those outside the camera frustum or occluded in
-        // screen space. Keep the mesh LOD chosen above; impostors never enter
-        // the TLAS. Only static opaque geometry has a supported BLAS.
-        let render_settings = renderer.render_settings();
-        let rt_active = render_settings.ray_tracing.filter(|rt| {
-            (rt.reflections && render_settings.reflections.is_some())
-                || (rt.ambient && (render_settings.ao.is_some() || render_settings.gi.is_some()))
-        });
-        if let Some(rt_settings) = rt_active
-            && let Some(rt_scene) = renderer.ray_tracing_scene_mut()
-        {
-            if *rt_scene_id != rt_scene.id() {
-                for model in models.iter_mut() {
-                    for level in &mut model.levels {
-                        level.rt_meshes = None;
-                    }
-                }
-                *rt_scene_id = rt_scene.id();
-            }
-            rt_scratch.clear();
-            let max_distance = rt_settings.distance.clamp(10.0, 2000.0);
-            for &slot_index in active.iter() {
-                let Some(inst) = slots[slot_index as usize].instance.as_ref() else {
-                    continue;
-                };
-                if inst.distance_culled {
-                    continue;
-                }
-                let model = &models[inst.model as usize];
-                let distance = (inst.bounds.centre - cull.position).length();
-                if !distance.is_finite() || distance - inst.bounds.radius > max_distance {
-                    continue;
-                }
-                let level_index = (inst.mesh_level as usize).min(model.levels.len() - 1);
-                let level = &mut models[inst.model as usize].levels[level_index];
-                if level.rt_meshes.is_none() {
-                    level.rt_meshes = Some(level.gpu.register_rt_meshes(rt_scene));
-                }
-                let Some(handles) = level.rt_meshes.as_ref() else {
-                    continue;
-                };
-                for (mesh_index, handle) in handles.iter().enumerate() {
-                    let Some(mesh) = handle else { continue };
-                    let node = level.model.mesh_node_transform(mesh_index);
-                    rt_scratch.push(RtInstance {
-                        mesh: *mesh,
-                        transform: inst.transform * node,
-                    });
-                }
-            }
-            rt_scene.set_instances(rt_scratch);
-        }
-
-        let lighting: &Lighting = lighting;
-        let frame = SceneFrame {
-            camera,
+        let mut frame = Frame {
+            models,
+            slots,
+            active,
+            spheres,
+            visible,
+            shadow_visible,
+            jobs,
+            transforms,
+            impostor_scratch,
+            rt_scratch,
+            rt_scene_id,
+            model_renderer,
+            impostor_renderer,
             lighting,
+            stats,
+            settings,
+            cull,
+            lod_bias,
+            screen_px,
+            cull_us: 0.0,
+        };
+
+        visibility::prepare(&mut frame, dt);
+        rt_instances::build(&mut frame, renderer);
+        let scene = SceneFrame {
+            camera,
+            lighting: frame.lighting,
             env,
             scene_rect,
             ui,
         };
-        let result = renderer.render_scene(&frame, |ctx: &mut DrawCtx<'_>| {
-            if ctx.is_shadow_pass() {
-                // --- Shadow cascade: every caster in this cascade, no occlusion ---
-                let cascade = Frustum::from_view_projection(ctx.view_projection());
-                shadow_visible.clear();
-                if settings.frustum_culling {
-                    cascade.cull_spheres(spheres, shadow_visible);
-                } else {
-                    shadow_visible.extend(0..active.len() as u32);
-                }
-                jobs.clear();
-                for &a in shadow_visible.iter() {
-                    let s = active[a as usize] as usize;
-                    let Some(inst) = slots[s].instance.as_ref() else {
-                        continue;
-                    };
-                    if inst.distance_culled || !models[inst.model as usize].cast_shadows {
-                        continue;
-                    }
-                    let level = inst.shadow_level as u64;
-                    jobs.push(((inst.model as u64) << 40) | (level << 32) | s as u64);
-                }
-                jobs.sort_unstable();
-                let calls_before = model_renderer.draw_calls();
-                for_each_group(&jobs[..], |group| {
-                    let level = group_level(group);
-                    let model = group_model(group);
-                    let placed = draw_mesh_group(
-                        model_renderer,
-                        ctx,
-                        &mut models[model].levels[level].gpu,
-                        lighting,
-                        group,
-                        slots,
-                        transforms,
-                        settings.instancing,
-                        true,
-                    );
-                    stats.shadow_draws += placed.drawn;
-                });
-                stats.shadow_draw_calls += (model_renderer.draw_calls() - calls_before) as u32;
-                extra(ctx);
-                return 0;
-            }
-
-            // --- Transparent pass: after the sky and fog, the placements of
-            // models whose materials alpha-blend, at full mesh weight. Their
-            // per-frame state (LOD, occlusion, instance transforms) was decided
-            // by the main pass; nothing here updates it again. Crossfades are
-            // opaque and dithered in the main pass instead. ---
-            if ctx.pass() == ScenePass::Transparent {
-                jobs.clear();
-                for &a in visible.iter() {
-                    let s = active[a as usize] as usize;
-                    let Some(inst) = slots[s].instance.as_ref() else {
-                        continue;
-                    };
-                    if inst.distance_culled
-                        || inst.occluded
-                        || !inst.choice.draws_mesh()
-                        || inst.choice.mesh_weight() < 1.0
-                    {
-                        continue;
-                    }
-                    if models[inst.model as usize].has_blend {
-                        let level = inst.mesh_level as u64;
-                        jobs.push(((inst.model as u64) << 40) | (level << 32) | s as u64);
-                    }
-                }
-                jobs.sort_unstable();
-                let mut placed = 0u32;
-                for_each_group(&jobs[..], |group| {
-                    let level = group_level(group);
-                    let model = group_model(group);
-                    for &key in group {
-                        let inst = job_instance(slots, key);
-                        let mi = inst.levels[level].as_ref().expect("main level created");
-                        model_renderer.draw_pbr_with_opacity(
-                            ctx,
-                            &mut models[model].levels[level].gpu,
-                            mi,
-                            lighting,
-                            1.0,
-                        );
-                        placed += 1;
-                    }
-                });
-                stats.transparent_draws = placed;
-                return placed as usize;
-            }
-
-            // --- Main pass ---
-            // Occlusion: the grid is last frames' depth, tested from where the
-            // camera was. Two consecutive hidden results are needed to cull.
-            let occlusion_start = Instant::now();
-            let grid = if settings.occlusion_culling {
-                ctx.occlusion()
-            } else {
-                None
-            };
-            if let Some(grid) = grid {
-                let motion = grid.camera_motion(cull.position);
-                for &a in visible.iter() {
-                    let s = active[a as usize] as usize;
-                    let Some(inst) = slots[s].instance.as_mut() else {
-                        continue;
-                    };
-                    if inst.distance_culled {
-                        continue;
-                    }
-                    // Camera motion since the grid, times three, plus a quarter of
-                    // the radius. Nearer occluders shift more than the tested box
-                    // does, so motion alone leaves slivers at silhouettes: with 1x
-                    // the world_check culling diff reached 0.109% strong pixels
-                    // (limit 0.05%), 2x 0.041%, 3x 0.024%.
-                    let extra_size = 3.0 * motion + 0.25 * inst.bounds.radius;
-                    let hidden = grid.is_occluded_inflated(&inst.bounds, extra_size);
-                    inst.occ_streak = if hidden {
-                        inst.occ_streak.saturating_add(1)
-                    } else {
-                        0
-                    };
-                    inst.occluded = hidden && inst.occ_streak >= 2;
-                }
-            }
-            cull_us += occlusion_start.elapsed().as_secs_f32() * 1e6;
-
-            let mut drawn = 0u32;
-            jobs.clear();
-            for &a in visible.iter() {
-                let s = active[a as usize] as usize;
-                let Some(inst) = slots[s].instance.as_ref() else {
-                    continue;
-                };
-                if inst.distance_culled || inst.occluded {
-                    continue;
-                }
-                // Blended models at full weight draw in the transparent pass.
-                // Crossfades of any model are dithered opaque here.
-                let crossfade = inst.choice.mesh_weight() < 1.0;
-                let blended = models[inst.model as usize].has_blend;
-                if inst.choice.draws_mesh() && (crossfade || !blended) {
-                    let level = inst.mesh_level as u64;
-                    jobs.push(((inst.model as u64) << 40) | (level << 32) | s as u64);
-                }
-            }
-            if grid.is_some() {
-                stats.occlusion_culled = visible
-                    .iter()
-                    .filter(|&&a| {
-                        slots[active[a as usize] as usize]
-                            .instance
-                            .as_ref()
-                            .is_some_and(|i| i.occluded)
-                    })
-                    .count() as u32;
-            }
-            jobs.sort_unstable();
-            let calls_before = model_renderer.draw_calls();
-            for_each_group(&jobs[..], |group| {
-                let level = group_level(group);
-                let model = group_model(group);
-                let placed = draw_mesh_group(
-                    model_renderer,
-                    ctx,
-                    &mut models[model].levels[level].gpu,
-                    lighting,
-                    group,
-                    slots,
-                    transforms,
-                    settings.instancing,
-                    false,
-                );
-                stats.mesh_draws[level.min(3)] += placed.drawn;
-                // Mesh and impostor both drawn this frame: a crossfade.
-                stats.crossfading += placed.crossfading;
-                drawn += placed.drawn;
-            });
-            stats.draw_calls = (model_renderer.draw_calls() - calls_before) as u32;
-
-            // Impostors: one draw per asset, with every instance using it.
-            jobs.clear();
-            for &a in visible.iter() {
-                let s = active[a as usize] as usize;
-                let Some(inst) = slots[s].instance.as_ref() else {
-                    continue;
-                };
-                if inst.distance_culled || inst.occluded || !inst.choice.draws_impostor() {
-                    continue;
-                }
-                if models[inst.model as usize].impostor.is_some() {
-                    jobs.push(((inst.model as u64) << 32) | s as u64);
-                }
-            }
-            jobs.sort_unstable();
-            let mut i = 0;
-            while i < jobs.len() {
-                let model = (jobs[i] >> 32) as usize;
-                let mut end = i;
-                impostor_scratch.clear();
-                while end < jobs.len() && (jobs[end] >> 32) as usize == model {
-                    let slot = (jobs[end] & 0xffff_ffff) as usize;
-                    let inst = slots[slot].instance.as_ref().expect("job is live");
-                    let alpha = inst.choice.impostor_weight();
-                    if let Ok(instance) =
-                        ImpostorInstance::try_new(inst.last_transform, inst.prev_transform, alpha)
-                    {
-                        impostor_scratch.push(instance);
-                        stats.impostor_draws += 1;
-                        drawn += 1;
-                    }
-                    end += 1;
-                }
-                if !impostor_scratch.is_empty()
-                    && let Some(asset) = models[model].impostor.as_mut()
-                {
-                    impostor_renderer.far_px = settings.impostor_far_px;
-                    impostor_renderer.draw(
-                        ctx,
-                        asset,
-                        impostor_scratch,
-                        lighting,
-                        screen_px,
-                        cull.half_fov_tan,
-                        AssetDebug::Final,
-                    );
-                }
-                i = end;
-            }
-
-            extra(ctx);
-            drawn as usize
+        let result = renderer.render_scene(&scene, |ctx: &mut DrawCtx<'_>| {
+            draw::record(&mut frame, ctx, &mut extra)
         });
-        stats.cull_us = cull_us;
-        result.map(|_| *stats)
+        frame.stats.cull_us = frame.cull_us;
+        result.map(|_| *frame.stats)
     }
-}
-
-/// Result of [`draw_mesh_group`].
-#[derive(Clone, Copy, Debug, Default)]
-struct GroupDraw {
-    /// Placements drawn, instanced or not (zero-opacity ones count too, as the
-    /// per-instance statistics always did).
-    drawn: u32,
-    /// Placements drawn as a mesh and an impostor at once.
-    crossfading: u32,
-}
-
-/// Job key layout: `model << 40 | level << 32 | slot`. Jobs sorted by key come
-/// out grouped by model and level.
-fn group_model(group: &[u64]) -> usize {
-    (group[0] >> 40) as usize
-}
-
-fn group_level(group: &[u64]) -> usize {
-    ((group[0] >> 32) & 0xff) as usize
-}
-
-/// Calls `f` once per run of keys sharing a model and level.
-fn for_each_group(keys: &[u64], mut f: impl FnMut(&[u64])) {
-    let mut start = 0;
-    while start < keys.len() {
-        let group = keys[start] >> 32;
-        let len = keys[start..]
-            .iter()
-            .take_while(|&&key| key >> 32 == group)
-            .count();
-        f(&keys[start..start + len]);
-        start += len;
-    }
-}
-
-/// The placed level instance of a job key, which must be live.
-fn job_instance(slots: &[Slot], key: u64) -> &Instance {
-    let slot = (key & 0xffff_ffff) as usize;
-    slots[slot].instance.as_ref().expect("job is live")
-}
-
-/// Whether a placement's level may join an instanced draw: opaque (the mesh
-/// weight is one, always in shadow passes) and not animated.
-fn instanceable(inst: &Instance, level: usize, shadow: bool) -> bool {
-    let opaque = shadow || inst.choice.mesh_weight() >= 1.0;
-    let animated = inst.levels[level]
-        .as_ref()
-        .is_some_and(|mi| mi.is_animating());
-    opaque && !animated
-}
-
-/// Draw one (model, level) group of placements. Two or more instanceable
-/// placements go out as one instanced draw; everything else is drawn one by
-/// one, as before instancing existed.
-#[allow(clippy::too_many_arguments)]
-fn draw_mesh_group(
-    renderer: &mut ModelRenderer,
-    ctx: &mut DrawCtx<'_>,
-    gpu: &mut ModelGpu,
-    lighting: &Lighting,
-    group: &[u64],
-    slots: &[Slot],
-    scratch: &mut Vec<InstanceTransform>,
-    instancing: bool,
-    shadow: bool,
-) -> GroupDraw {
-    let level = group_level(group);
-    let mut out = GroupDraw::default();
-    let instanceable_count = if instancing {
-        group
-            .iter()
-            .filter(|&&key| instanceable(job_instance(slots, key), level, shadow))
-            .count()
-    } else {
-        0
-    };
-    let use_instanced = instanceable_count >= 2;
-    if use_instanced {
-        scratch.clear();
-        for &key in group {
-            let inst = job_instance(slots, key);
-            if !instanceable(inst, level, shadow) {
-                continue;
-            }
-            let mi = inst.levels[level].as_ref().expect("level created");
-            let (model, prev_model) = mi.motion_matrices();
-            scratch.push(InstanceTransform {
-                model: model.to_cols_array_2d(),
-                prev_model: prev_model.to_cols_array_2d(),
-            });
-        }
-        renderer.draw_pbr_instanced(ctx, gpu, scratch, lighting);
-        out.drawn += instanceable_count as u32;
-    }
-    for &key in group {
-        let inst = job_instance(slots, key);
-        if use_instanced && instanceable(inst, level, shadow) {
-            continue;
-        }
-        let mi = inst.levels[level].as_ref().expect("level created");
-        // Shadow passes always cast the full mesh. A crossfade in the main pass
-        // is the mesh's dithered share of the pixels; the impostor takes the rest.
-        let weight = inst.choice.mesh_weight();
-        if shadow || weight >= 1.0 {
-            renderer.draw_pbr_with_opacity(ctx, gpu, mi, lighting, 1.0);
-        } else {
-            renderer.draw_pbr_dithered(ctx, gpu, mi, lighting, weight);
-        }
-        out.drawn += 1;
-        if !shadow && inst.choice.draws_impostor() {
-            out.crossfading += 1;
-        }
-    }
-    out
 }
