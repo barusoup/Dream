@@ -103,7 +103,7 @@ impl PostPass {
             .layout(layout)];
         let pipeline = unsafe {
             ctx.device()
-                .create_compute_pipelines(vk::PipelineCache::null(), &info, None)
+                .create_compute_pipelines(ctx.pipeline_cache(), &info, None)
         }
         .unwrap_or_else(|(_, err)| panic!("{label}: compute pipeline: {err:?}"))[0];
         unsafe { ctx.device().destroy_shader_module(module, None) };
@@ -202,7 +202,7 @@ impl PostPass {
             .layout(layout)
             .push_next(&mut rendering)];
         let pipeline =
-            unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) }
+            unsafe { device.create_graphics_pipelines(ctx.pipeline_cache(), &info, None) }
                 .unwrap_or_else(|(_, err)| panic!("{label}: graphics pipeline: {err:?}"))[0];
         unsafe { device.destroy_shader_module(module, None) };
         Self::finish(

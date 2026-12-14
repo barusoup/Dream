@@ -156,22 +156,31 @@ impl Renderer {
         let fsr_render_scale = settings.render_scale().clamp(0.1, 1.0);
         let render_scale = if temporal { fsr_render_scale } else { 1.0 };
         let present_mode = vulkan::PresentMode::default();
-        let swapchain = vulkan::Swapchain::new_with(
+        // `vkCreateSwapchainKHR` spends most of its time waiting inside
+        // the driver, so run it on a side thread while this thread builds
+        // everything that needs only the planned format and extent: the
+        // layouts, pools, display image and the UI renderer below. The
+        // plan's format and extent are exactly what the created swapchain
+        // carries, so nothing downstream can tell the difference.
+        let plan = vulkan::Swapchain::plan(
             &ctx,
             display_size.0,
             display_size.1,
-            vk::SwapchainKHR::null(),
             swapchain_options(present_mode, ui_blend),
         );
-        crate::startup_trace::mark("swapchain");
+        let planned_extent = plan.extent;
+        let planned_format = plan.format.format;
+        let swapchain_thread = {
+            let thread_ctx = Arc::clone(&ctx);
+            std::thread::spawn(move || {
+                vulkan::Swapchain::create(&thread_ctx, plan, vk::SwapchainKHR::null())
+            })
+        };
         // The surface may clamp the requested extent — derive display
-        // size from the swapchain that was actually created.
-        let display_size = (
-            swapchain.extent.width.max(1),
-            swapchain.extent.height.max(1),
-        );
+        // size from the planned (== created) swapchain extent.
+        let display_size = (planned_extent.width.max(1), planned_extent.height.max(1));
         let render_size = scaled_size(display_size, render_scale);
-        let display_fmt = display_format(swapchain.format, ui_blend);
+        let display_fmt = display_format(planned_format, ui_blend);
         let gamma = ui_blend == UiBlend::Gamma;
         let sampler = ctx.create_sampler("scene sampler");
         let max_frames_init = ctx.max_frames_in_flight();
@@ -290,7 +299,8 @@ impl Renderer {
         }
         .expect("allocate frame command buffers");
         let image_available = (0..max_frames).map(|_| new_semaphore(&ctx)).collect();
-        let render_finished = new_render_finished(&ctx, swapchain.images.len());
+        // `render_finished` is created after the swapchain thread joins:
+        // it is sized by the created swapchain's image count.
         let in_flight = (0..max_frames).map(|_| new_fence(&ctx)).collect();
 
         // Allocate a 1x1 placeholder until a frame actually records 3D scene
@@ -306,7 +316,7 @@ impl Renderer {
         // A fresh renderer has no crosshair and no capture, so the full-size
         // image is needed only when the colour spaces differ (gamma blend on
         // an sRGB surface that offers no UNORM format).
-        let display_live = !composes_direct(false, false, swapchain.format, ui_blend);
+        let display_live = !composes_direct(false, false, planned_format, ui_blend);
         let display = build_display(
             &ctx,
             if display_live { display_size } else { (1, 1) },
@@ -327,6 +337,12 @@ impl Renderer {
             ui_blend,
         );
         crate::startup_trace::mark("ui renderer");
+
+        // Everything that does not need the swapchain object exists now;
+        // collect it and finish the pieces sized by its image count.
+        let swapchain = swapchain_thread.join().expect("swapchain creation thread");
+        crate::startup_trace::mark("swapchain");
+        let render_finished = new_render_finished(&ctx, swapchain.images.len());
 
         let pass_timer = super::pass_timer::PassTimer::new(&ctx, max_frames);
         let gpu_pool = unsafe {

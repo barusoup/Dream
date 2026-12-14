@@ -187,6 +187,79 @@ struct AsyncRing {
 unsafe impl Send for GpuContext {}
 unsafe impl Sync for GpuContext {}
 
+/// A built Vulkan instance and device with no surface yet: everything
+/// [`GpuContext::build_device_parts`] creates before [`GpuContext::finish`]
+/// attaches the surface, loaders and allocator. The prewarm thread builds
+/// one of these while the window is created.
+struct DeviceParts {
+    entry: Entry,
+    instance: Instance,
+    physical_device: vk::PhysicalDevice,
+    device: ash::Device,
+    queue: vk::Queue,
+    queue_family: u32,
+    transient_pool: vk::CommandPool,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
+    depth_clamp: bool,
+    shadow_depth_format: vk::Format,
+    queue_flags: vk::QueueFlags,
+    timestamp_valid_bits: u32,
+    timestamp_period: f32,
+    max_storage_buffer_range: u32,
+    pipeline_cache: vk::PipelineCache,
+    pipeline_cache_path: Option<std::path::PathBuf>,
+    pipeline_cache_seed_len: usize,
+    rt: Option<RtDevice>,
+}
+
+impl DeviceParts {
+    /// Destroy a prewarmed device nobody claimed (wrong preference, or the
+    /// queue family could not present to the real surface), in the same
+    /// order `GpuContext::drop` destroys a live context's device objects:
+    /// pool and pipeline cache first, then the device, then the instance.
+    /// The prewarm thread built no allocator, so none is dropped here.
+    fn teardown(self) {
+        let DeviceParts {
+            entry,
+            instance,
+            device,
+            transient_pool,
+            pipeline_cache,
+            pipeline_cache_path,
+            pipeline_cache_seed_len,
+            ..
+        } = self;
+        unsafe {
+            let _ = device.device_wait_idle();
+            device.destroy_command_pool(transient_pool, None);
+            if pipeline_cache != vk::PipelineCache::null() {
+                if let Some(path) = &pipeline_cache_path
+                    && let Ok(data) = device.get_pipeline_cache_data(pipeline_cache)
+                    && !data.is_empty()
+                    && (data.len() != pipeline_cache_seed_len || !path.exists())
+                {
+                    persist_pipeline_cache(path, &data);
+                }
+                device.destroy_pipeline_cache(pipeline_cache, None);
+            }
+            device.destroy_device(None);
+            instance.destroy_instance(None);
+        }
+        // The loader stays loaded until the instance is gone.
+        drop(entry);
+    }
+}
+
+/// A device being built on the prewarm thread, with the preference it was
+/// built for. [`GpuContext::prewarm`] fills the slot; the next context
+/// creation claims it through [`GpuContext::take_prewarmed`].
+static PREWARM: Mutex<Option<Prewarm>> = Mutex::new(None);
+
+struct Prewarm {
+    preference: GpuPreference,
+    handle: std::thread::JoinHandle<Option<DeviceParts>>,
+}
+
 impl GpuContext {
     /// Create a context on `window`. The caller must keep the window alive
     /// until this context and every resource it owns (buffers, images,
@@ -217,6 +290,34 @@ impl GpuContext {
     }
 
     unsafe fn new_unchecked(window: &Window, preference: GpuPreference) -> Arc<Self> {
+        // A device prewarmed on a background thread (see [`Self::prewarm`])
+        // only needs its surface created and verified here; anything else
+        // falls through to the full initialisation below.
+        if let Some(parts) = Self::take_prewarmed(preference) {
+            let surface = unsafe { create_window_surface(&parts.entry, &parts.instance, window) };
+            crate::startup_trace::mark("vk surface");
+            let surface_loader = khr::surface::Instance::new(&parts.entry, &parts.instance);
+            let present_ok = unsafe {
+                surface_loader.get_physical_device_surface_support(
+                    parts.physical_device,
+                    parts.queue_family,
+                    surface,
+                )
+            }
+            .unwrap_or(false);
+            if present_ok {
+                return Self::finish(parts, surface, surface_loader);
+            }
+            // The prewarmed queue family cannot present to this surface (the
+            // Win32 presentation check disagreed): tear the prewarmed device
+            // down and initialise from scratch against the surface.
+            eprintln!(
+                "Vulkan: prewarmed device cannot present to the window surface; reinitialising"
+            );
+            unsafe { surface_loader.destroy_surface(surface, None) };
+            parts.teardown();
+        }
+
         let (entry, loader_note) = load_vulkan_entry();
         eprintln!("Vulkan loader: {loader_note}");
         crate::startup_trace::mark("vk loader");
@@ -224,57 +325,43 @@ impl GpuContext {
         let surface_exts =
             ash_window::enumerate_required_extensions(window.display_handle().unwrap().as_raw())
                 .expect("query required surface extensions");
-        let mut ext_ptrs: Vec<*const c_char> = surface_exts.to_vec();
+        let instance = create_vulkan_instance(&entry, surface_exts);
 
-        // MoltenVK on macOS enumerates through portability mode: ask for it
-        // only when the loader advertises the extension, so other loaders
-        // are unaffected.
-        let mut instance_flags = vk::InstanceCreateFlags::empty();
-        let instance_exts =
-            unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
-        let portability = instance_exts.iter().any(|ext| {
-            ext.extension_name_as_c_str()
-                .map(|name| name == c"VK_KHR_portability_enumeration")
-                .unwrap_or(false)
-        });
-        if portability {
-            ext_ptrs.push(c"VK_KHR_portability_enumeration".as_ptr());
-            instance_flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
-            eprintln!("Vulkan: VK_KHR_portability_enumeration enabled");
-        }
-
-        let app_name = c"Dream";
-        let engine_name = c"Dream Engine";
-        let app_info = vk::ApplicationInfo::default()
-            .application_name(app_name)
-            .engine_name(engine_name)
-            .api_version(vk::make_api_version(0, 1, 3, 0));
-        let instance_info = vk::InstanceCreateInfo::default()
-            .flags(instance_flags)
-            .application_info(&app_info)
-            .enabled_extension_names(&ext_ptrs);
-        let instance =
-            unsafe { entry.create_instance(&instance_info, None) }.expect("create Vulkan instance");
-        crate::startup_trace::mark("vk instance");
-
-        let surface = unsafe {
-            ash_window::create_surface(
-                &entry,
-                &instance,
-                window.display_handle().unwrap().as_raw(),
-                window.window_handle().unwrap().as_raw(),
-                None,
-            )
-        }
-        .expect("create window surface");
+        let surface = unsafe { create_window_surface(&entry, &instance, window) };
         crate::startup_trace::mark("vk surface");
 
         let surface_loader = khr::surface::Instance::new(&entry, &instance);
 
-        let (physical_device, queue_family, portability_subset) =
-            unsafe { pick_physical_device(&instance, &surface_loader, surface, preference) };
+        let (physical_device, queue_family, portability_subset) = unsafe {
+            pick_physical_device(&instance, preference, &mut |device, family| {
+                surface_loader
+                    .get_physical_device_surface_support(device, family, surface)
+                    .unwrap_or(false)
+            })
+        };
         crate::startup_trace::mark("vk physical device");
 
+        let parts = Self::build_device_parts(
+            entry,
+            instance,
+            physical_device,
+            queue_family,
+            portability_subset,
+        );
+        Self::finish(parts, surface, surface_loader)
+    }
+
+    /// Everything after physical-device selection that does not need the
+    /// window surface: logical device, queue, transient pool and pipeline
+    /// cache. Shared by the full initialisation in [`Self::new_unchecked`]
+    /// and the background prewarm in [`Self::prewarm`].
+    fn build_device_parts(
+        entry: Entry,
+        instance: Instance,
+        physical_device: vk::PhysicalDevice,
+        queue_family: u32,
+        portability_subset: bool,
+    ) -> DeviceParts {
         let mut device_ext_names = vec![c"VK_KHR_swapchain".as_ptr()];
         // Required on MoltenVK: the subset extension gates the non-portable
         // features we use. It is only ever enabled when the device lists it.
@@ -283,6 +370,7 @@ impl GpuContext {
         }
         // The ray-tracing tier is enabled only when the adapter has all of it.
         let rt_available = ray_tracing_available(&instance, physical_device);
+        crate::startup_trace::mark("vk rt query");
         if rt_available {
             device_ext_names.extend(RT_DEVICE_EXTENSIONS.iter().map(|name| name.as_ptr()));
         }
@@ -295,6 +383,7 @@ impl GpuContext {
         // feature only when the adapter supports it so those samplers are
         // valid to create.
         let supported_features = unsafe { instance.get_physical_device_features(physical_device) };
+        crate::startup_trace::mark("vk features query");
         let base_features = vk::PhysicalDeviceFeatures::default()
             .sampler_anisotropy(supported_features.sampler_anisotropy == vk::TRUE)
             // The scene pass blends colour attachment 0 while leaving the
@@ -335,6 +424,7 @@ impl GpuContext {
         crate::startup_trace::mark("vk device");
         let device_depth_clamp = supported_features.depth_clamp == vk::TRUE;
         let shadow_format = pick_shadow_format(&instance, physical_device);
+        crate::startup_trace::mark("vk shadow format");
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
 
         let memory_properties =
@@ -360,16 +450,8 @@ impl GpuContext {
             }
         );
 
-        let allocator = Allocator::new(&AllocatorCreateDesc {
-            instance: instance.clone(),
-            device: device.clone(),
-            physical_device,
-            debug_settings: Default::default(),
-            // Acceleration-structure inputs and storage need device addresses.
-            buffer_device_address: rt_available,
-            allocation_sizes: gpu_allocator::AllocationSizes::new(4 * 1024 * 1024, 1024 * 1024),
-        })
-        .expect("create GPU allocator");
+        // The allocator is created in `finish`, on the thread that owns the
+        // context: it stays off the prewarm thread's transfer path.
 
         // RESET_COMMAND_BUFFER is required because submit_async resets buffers allocated here.
         let transient_pool = unsafe {
@@ -384,8 +466,7 @@ impl GpuContext {
             )
         }
         .expect("create transient command pool");
-
-        let swapchain_loader = khr::swapchain::Device::new(&instance, &device);
+        crate::startup_trace::mark("vk transient pool");
 
         let family_props =
             unsafe { instance.get_physical_device_queue_family_properties(physical_device) }
@@ -398,9 +479,72 @@ impl GpuContext {
             .and_then(read_pipeline_cache_seed)
             .unwrap_or_default();
         let pipeline_cache_seed_len = seed_bytes.len();
+        crate::startup_trace::mark("vk cache seed read");
         let pipeline_cache = create_device_pipeline_cache(&device, &seed_bytes);
         crate::startup_trace::mark("vk pipeline cache");
 
+        DeviceParts {
+            entry,
+            instance,
+            physical_device,
+            device,
+            queue,
+            queue_family,
+            transient_pool,
+            memory_properties,
+            depth_clamp: device_depth_clamp,
+            shadow_depth_format: shadow_format,
+            queue_flags: family_props.queue_flags,
+            timestamp_valid_bits: family_props.timestamp_valid_bits,
+            timestamp_period: limits.timestamp_period,
+            max_storage_buffer_range: limits.max_storage_buffer_range,
+            pipeline_cache,
+            pipeline_cache_path,
+            pipeline_cache_seed_len,
+            rt,
+        }
+    }
+
+    /// Assemble the context around built device parts and a verified
+    /// surface: the surface loaders, the allocator, and the fresh locks and
+    /// counters. The last step of both initialisation paths.
+    fn finish(
+        parts: DeviceParts,
+        surface: vk::SurfaceKHR,
+        surface_loader: khr::surface::Instance,
+    ) -> Arc<Self> {
+        let DeviceParts {
+            entry,
+            instance,
+            physical_device,
+            device,
+            queue,
+            queue_family,
+            transient_pool,
+            memory_properties,
+            depth_clamp: device_depth_clamp,
+            shadow_depth_format,
+            queue_flags,
+            timestamp_valid_bits,
+            timestamp_period,
+            max_storage_buffer_range,
+            pipeline_cache,
+            pipeline_cache_path,
+            pipeline_cache_seed_len,
+            rt,
+        } = parts;
+        let allocator = Allocator::new(&AllocatorCreateDesc {
+            instance: instance.clone(),
+            device: device.clone(),
+            physical_device,
+            debug_settings: Default::default(),
+            // Acceleration-structure inputs and storage need device addresses.
+            buffer_device_address: rt.is_some(),
+            allocation_sizes: gpu_allocator::AllocationSizes::new(4 * 1024 * 1024, 1024 * 1024),
+        })
+        .expect("create GPU allocator");
+        crate::startup_trace::mark("vk allocator");
+        let swapchain_loader = khr::swapchain::Device::new(&instance, &device);
         let ctx = Arc::new(Self {
             _entry: entry,
             _window: None,
@@ -422,13 +566,13 @@ impl GpuContext {
             blocking_submissions: AtomicU64::new(0),
             queue_lock: Mutex::new(()),
             depth_clamp: device_depth_clamp,
-            shadow_depth_format: shadow_format,
+            shadow_depth_format,
             transient_lock: Mutex::new(()),
             async_ring: Mutex::new(AsyncRing::default()),
-            queue_flags: family_props.queue_flags,
-            timestamp_valid_bits: family_props.timestamp_valid_bits,
-            timestamp_period: limits.timestamp_period,
-            max_storage_buffer_range: limits.max_storage_buffer_range,
+            queue_flags,
+            timestamp_valid_bits,
+            timestamp_period,
+            max_storage_buffer_range,
             pipeline_cache,
             pipeline_cache_path,
             pipeline_cache_seed_len,
@@ -439,6 +583,85 @@ impl GpuContext {
         ctx.print_adapter();
         crate::startup_trace::mark("gpu context");
         ctx
+    }
+
+    /// Start building the Vulkan instance and logical device on a
+    /// background thread, so the loader, instance and device creation
+    /// (together the slowest part of start-up) overlap the event loop and
+    /// window creation on the calling thread. Windows only: the surface
+    /// extensions are known statically there, and queue-family present
+    /// support can be checked without a surface
+    /// (`vkGetPhysicalDeviceWin32PresentationSupportKHR`). The next
+    /// context created with the same [`GpuPreference`] claims the result
+    /// (after verifying present support against its real surface) in
+    /// [`Self::new_unchecked`]; on any other platform, or when no context
+    /// follows, this does nothing and creation runs in full as before.
+    pub(crate) fn prewarm(preference: GpuPreference) {
+        #[cfg(not(windows))]
+        {
+            let _ = preference;
+        }
+        #[cfg(windows)]
+        {
+            let mut pending = PREWARM.lock().unwrap();
+            if pending.is_some() {
+                return;
+            }
+            let spawned = std::thread::Builder::new()
+                .name("dream-vulkan-prewarm".to_string())
+                .spawn(move || Self::prewarm_device(preference));
+            if let Ok(handle) = spawned {
+                *pending = Some(Prewarm { preference, handle });
+            }
+        }
+    }
+
+    /// The prewarm thread's work: instance and device with no surface.
+    #[cfg(windows)]
+    fn prewarm_device(preference: GpuPreference) -> Option<DeviceParts> {
+        let (entry, loader_note) = load_vulkan_entry();
+        eprintln!("Vulkan loader: {loader_note}");
+        crate::startup_trace::mark("vk loader");
+        // The Win32 surface extensions, exactly what
+        // `ash_window::enumerate_required_extensions` returns for a
+        // Windows display handle, known before any window exists.
+        let exts: [*const c_char; 2] = [
+            khr::surface::NAME.as_ptr(),
+            khr::win32_surface::NAME.as_ptr(),
+        ];
+        let instance = create_vulkan_instance(&entry, &exts);
+        let win32 = khr::win32_surface::Instance::new(&entry, &instance);
+        let (physical_device, queue_family, portability_subset) = unsafe {
+            pick_physical_device(&instance, preference, &mut |device, family| {
+                win32.get_physical_device_win32_presentation_support(device, family)
+            })
+        };
+        crate::startup_trace::mark("vk physical device");
+        Some(Self::build_device_parts(
+            entry,
+            instance,
+            physical_device,
+            queue_family,
+            portability_subset,
+        ))
+    }
+
+    /// Claim the prewarmed device built for `preference`, waiting for the
+    /// prewarm thread to finish. A device built for another preference is
+    /// torn down and reported as absent, as is a panicked thread: the
+    /// caller then runs the full initialisation (which panics with the
+    /// original error if the failure was real, like no GPU at all).
+    fn take_prewarmed(preference: GpuPreference) -> Option<DeviceParts> {
+        let pending = PREWARM.lock().unwrap().take()?;
+        let parts = pending.handle.join().ok().flatten();
+        match parts {
+            Some(parts) if pending.preference == preference => Some(parts),
+            Some(parts) => {
+                parts.teardown();
+                None
+            }
+            None => None,
+        }
     }
 
     fn print_adapter(&self) {
@@ -712,6 +935,66 @@ fn persist_pipeline_cache(path: &std::path::Path, data: &[u8]) {
     }
 }
 
+/// Create the Vulkan instance with `surface_exts` enabled, enabling
+/// portability enumeration when the loader advertises it (MoltenVK).
+/// Shared by the full initialisation and the prewarm thread, which passes
+/// the statically known Windows surface extensions.
+fn create_vulkan_instance(entry: &Entry, surface_exts: &[*const c_char]) -> Instance {
+    crate::startup_trace::mark("vk surface exts");
+    let mut ext_ptrs: Vec<*const c_char> = surface_exts.to_vec();
+
+    // MoltenVK on macOS enumerates through portability mode: ask for it
+    // only when the loader advertises the extension, so other loaders
+    // are unaffected.
+    let mut instance_flags = vk::InstanceCreateFlags::empty();
+    let instance_exts =
+        unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+    let portability = instance_exts.iter().any(|ext| {
+        ext.extension_name_as_c_str()
+            .map(|name| name == c"VK_KHR_portability_enumeration")
+            .unwrap_or(false)
+    });
+    if portability {
+        ext_ptrs.push(c"VK_KHR_portability_enumeration".as_ptr());
+        instance_flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+        eprintln!("Vulkan: VK_KHR_portability_enumeration enabled");
+    }
+
+    crate::startup_trace::mark("vk ext query");
+    let app_name = c"Dream";
+    let engine_name = c"Dream Engine";
+    let app_info = vk::ApplicationInfo::default()
+        .application_name(app_name)
+        .engine_name(engine_name)
+        .api_version(vk::make_api_version(0, 1, 3, 0));
+    let instance_info = vk::InstanceCreateInfo::default()
+        .flags(instance_flags)
+        .application_info(&app_info)
+        .enabled_extension_names(&ext_ptrs);
+    let instance =
+        unsafe { entry.create_instance(&instance_info, None) }.expect("create Vulkan instance");
+    crate::startup_trace::mark("vk instance");
+    instance
+}
+
+/// Create the window surface for `window` on `instance`.
+unsafe fn create_window_surface(
+    entry: &Entry,
+    instance: &Instance,
+    window: &Window,
+) -> vk::SurfaceKHR {
+    unsafe {
+        ash_window::create_surface(
+            entry,
+            instance,
+            window.display_handle().unwrap().as_raw(),
+            window.window_handle().unwrap().as_raw(),
+            None,
+        )
+    }
+    .expect("create window surface")
+}
+
 /// Load the Vulkan loader: an explicit `DREAM_VULKAN_LIBRARY` override
 /// first, then the system library. Returns the entry plus a note naming where
 /// it came from for diagnostics.
@@ -733,11 +1016,15 @@ fn load_vulkan_entry() -> (Entry, String) {
     panic!("no Vulkan loader found (tried: {})", tried.join(", "));
 }
 
+/// Pick the physical device and its graphics+compute+present queue family.
+/// `present_support(device, family)` answers whether the family can present:
+/// against a real surface on the full path, or via
+/// `vkGetPhysicalDeviceWin32PresentationSupportKHR` on the prewarm thread,
+/// which has no surface yet (the full path re-verifies against the surface).
 unsafe fn pick_physical_device(
     instance: &Instance,
-    surface_loader: &khr::surface::Instance,
-    surface: vk::SurfaceKHR,
     preference: GpuPreference,
+    present_support: &mut dyn FnMut(vk::PhysicalDevice, u32) -> bool,
 ) -> (vk::PhysicalDevice, u32, bool) {
     let devices = unsafe { instance.enumerate_physical_devices() }.expect("enumerate GPUs");
     let mut rejected = Vec::new();
@@ -775,11 +1062,7 @@ unsafe fn pick_physical_device(
             let capable = family
                 .queue_flags
                 .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE);
-            let present = unsafe {
-                surface_loader
-                    .get_physical_device_surface_support(physical_device, index as u32, surface)
-                    .unwrap_or(false)
-            };
+            let present = present_support(physical_device, index as u32);
             if capable && present {
                 chosen = Some(index as u32);
                 break;

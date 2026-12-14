@@ -99,7 +99,7 @@ use super::pacing::FramePacing;
 use super::render::UiBlend;
 use super::theme::Theme;
 use super::widgets::{Composition, Key, KeyFeed, Ui, UiCursor, UiInput};
-use crate::gfx::{GpuPreference, PresentMode, Renderer, SurfaceError};
+use crate::gfx::{GpuContext, GpuPreference, PresentMode, Renderer, SurfaceError};
 use crate::memory::{IdleTrim, trim_working_set};
 use crate::settings::Settings;
 use std::collections::HashSet;
@@ -440,6 +440,10 @@ impl std::error::Error for RunError {}
 /// module docs), so a still screen costs nothing.
 pub fn run<A: UiApp + 'static>(options: AppOptions, app: A) -> Result<(), RunError> {
     crate::startup_trace::mark("app run");
+    // Build the Vulkan instance and device on a background thread while
+    // the event loop and window are created below; the renderer claims
+    // the result when it is built. Windows only, no-op elsewhere.
+    GpuContext::prewarm(options.gpu_preference);
     let event_loop = EventLoop::<WakeEvent>::with_user_event()
         .build()
         .map_err(|err| RunError::EventLoop(err.to_string()))?;
