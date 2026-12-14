@@ -119,6 +119,9 @@ impl Renderer {
             device
                 .reset_command_buffer(self.cmd[frame], vk::CommandBufferResetFlags::empty())
                 .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+            device
+                .reset_command_buffer(self.cmd_late[frame], vk::CommandBufferResetFlags::empty())
+                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
         }
 
         let cmd = self.cmd[frame];
@@ -145,6 +148,25 @@ impl Renderer {
                 fsr.update(camera, jp, dt, reset, frame);
             }
         }
+
+        // Frame warp decides its path now, before anything is recorded: it
+        // needs a scene, warp on, and a latch. The latch is also peeked
+        // here (a pure snapshot; it is sampled again at the latch point) so
+        // a latch answering None keeps this frame's single submission. The
+        // projection and the velocity-relative previous view-projection ride
+        // along for the late params write.
+        let warp_path = scene_enabled
+            && self.frame_warp_settings.is_some()
+            && self
+                .view_latch
+                .as_mut()
+                .is_some_and(|latch| latch.latest_view().is_some());
+        let projection = curr_view_projection * camera.view().inverse();
+        let prev_view_projection = if reset {
+            curr_view_projection
+        } else {
+            self.prev_view_projection
+        };
 
         let mark = Instant::now();
         unsafe {
@@ -207,6 +229,9 @@ impl Renderer {
             scene_set: vk::DescriptorSet::null(),
             pulling: None,
             frame_id: 0,
+            warp_path,
+            projection,
+            prev_view_projection,
             scene_pass_begun: false,
             visible: 0,
             blit_source: (vk::Image::null(), vk::ImageView::null()),

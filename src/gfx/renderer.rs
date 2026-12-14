@@ -280,15 +280,20 @@ impl Renderer {
             )
         }
         .expect("create frame command pool");
-        let cmd = unsafe {
+        // Two primary buffers per slot: the scene half and, for frame warp,
+        // the late half recorded before the latch.
+        let all_cmd = unsafe {
             ctx.device().allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(frame_pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(max_frames as u32),
+                    .command_buffer_count(2 * max_frames as u32),
             )
         }
         .expect("allocate frame command buffers");
+        let (cmd, cmd_late) = all_cmd.split_at(max_frames);
+        let (cmd, cmd_late) = (cmd.to_vec(), cmd_late.to_vec());
+        let scene_done = (0..max_frames).map(|_| new_fence(&ctx)).collect();
         let image_available = (0..max_frames).map(|_| new_semaphore(&ctx)).collect();
         let render_finished = new_render_finished(&ctx, swapchain.images.len());
         let in_flight = (0..max_frames).map(|_| new_fence(&ctx)).collect();
@@ -358,6 +363,11 @@ impl Renderer {
             scene_uniforms,
             frame_pool,
             cmd,
+            cmd_late,
+            scene_done,
+            frame_warp_settings: None,
+            frame_warp: None,
+            view_latch: None,
             image_available,
             render_finished,
             in_flight,
@@ -619,6 +629,9 @@ impl Renderer {
         self.history_valid = false;
         self.jitter.reset();
         self.shadow_all_dirty = true;
+        if let Some(warp) = self.frame_warp.as_mut() {
+            warp.reset();
+        }
         self.write_sets();
         self.acquire.respawn();
     }
@@ -644,6 +657,45 @@ impl Renderer {
     /// The current [`Self::set_frame_wait_budget`] value.
     pub fn frame_wait_budget(&self) -> Option<Duration> {
         self.frame_wait_budget
+    }
+
+    /// Enable or disable frame warp (late-latched re-projection; see
+    /// [`crate::render::FrameWarpSettings`]). `None` (the default) keeps
+    /// the ordinary single-submission frame byte-for-byte.
+    ///
+    /// Warp only runs on frames with a scene while a view latch is set
+    /// (see [`Self::set_view_latch`]); without a latch every frame takes
+    /// the ordinary path. Changing the setting resets the warp history;
+    /// turning warp off frees its resources (after the GPU goes idle).
+    /// Resources are built lazily at the blit-source size on the first
+    /// warped frame and rebuilt when that size changes.
+    pub fn set_frame_warp(&mut self, settings: Option<crate::render::FrameWarpSettings>) {
+        let settings = settings.map(|s| s.sanitised());
+        if settings == self.frame_warp_settings {
+            return;
+        }
+        self.frame_warp_settings = settings;
+        if settings.is_none() {
+            self.frame_warp = None;
+        } else if let Some(warp) = self.frame_warp.as_mut() {
+            warp.reset();
+        }
+    }
+
+    /// The frame-warp settings in effect; see [`Self::set_frame_warp`].
+    pub fn frame_warp(&self) -> Option<crate::render::FrameWarpSettings> {
+        self.frame_warp_settings
+    }
+
+    /// Set the newest-camera source sampled at the frame-warp latch point
+    /// (see [`crate::latency::ViewLatch`]), or `None` for no latch: with no
+    /// latch set, frame warp never runs. Setting a latch resets the warp
+    /// history.
+    pub fn set_view_latch(&mut self, latch: Option<Box<dyn crate::latency::ViewLatch>>) {
+        self.view_latch = latch;
+        if let Some(warp) = self.frame_warp.as_mut() {
+            warp.reset();
+        }
     }
 
     pub fn context(&self) -> &Arc<GpuContext> {
@@ -1310,6 +1362,9 @@ impl Drop for Renderer {
                 device.destroy_semaphore(semaphore, None);
             }
             for &fence in &self.in_flight {
+                device.destroy_fence(fence, None);
+            }
+            for &fence in &self.scene_done {
                 device.destroy_fence(fence, None);
             }
         }

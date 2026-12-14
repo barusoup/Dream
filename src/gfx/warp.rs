@@ -68,6 +68,13 @@ pub(crate) struct WarpCameras {
     pub extrapolate: f32,
 }
 
+/// What [`FrameWarp::record_dispatch`] bound for the dispatch, kept so
+/// [`FrameWarp::write_params`] can build the block after the latch.
+struct PendingWarp {
+    depth_size: (u32, u32),
+    jitter: [f32; 2],
+}
+
 /// Warp resources for one output size. Rebuilt when the size changes.
 pub(crate) struct FrameWarp {
     ctx: Arc<GpuContext>,
@@ -80,6 +87,7 @@ pub(crate) struct FrameWarp {
     sampler: vk::Sampler,
     params: Vec<GpuBuffer>,
     size: (u32, u32),
+    pending: Option<PendingWarp>,
 }
 
 impl FrameWarp {
@@ -108,6 +116,7 @@ impl FrameWarp {
             sampler: ctx.create_sampler("frame warp sampler"),
             params: host_uniform_slots(ctx, "frame warp params", PARAMS_SIZE),
             size,
+            pending: None,
         }
     }
 
@@ -120,25 +129,63 @@ impl FrameWarp {
         self.history_camera = None;
     }
 
-    /// Record the warp for `slot`. Returns the image and view to blit from.
-    /// The caller has made the colour, depth and velocity writes visible to
-    /// compute reads (the post chain's barriers do).
-    pub(crate) fn record(
+    /// Record the warp dispatch for `slot` and return the image and view to
+    /// blit from. The uniform block is not written here: the latched camera
+    /// is only known later, so [`Self::write_params`] fills the slot's block
+    /// after the latch and before the command buffer is submitted (the
+    /// buffers are host-coherent). The caller has made the colour, depth and
+    /// velocity writes visible to compute reads (a barrier at the head of
+    /// the late command buffer does).
+    pub(crate) fn record_dispatch(
         &mut self,
         cmd: vk::CommandBuffer,
         slot: usize,
         inputs: &WarpInputs,
+    ) -> (vk::Image, vk::ImageView) {
+        debug_assert_eq!(inputs.color_size, self.size, "warp output size");
+        let (w, h) = self.size;
+        let write = self.write;
+        let read = 1 - write;
+        self.write = read;
+        self.pending = Some(PendingWarp {
+            depth_size: inputs.depth_size,
+            jitter: inputs.jitter,
+        });
+        let slots = self.params.len();
+        let slot_params = &self.params[slot % slots];
+        self.pass.bind_uniform(slot, 0, slot_params, PARAMS_SIZE);
+        self.pass.bind_sampled(slot, 1, inputs.color);
+        self.pass.bind_sampled(slot, 2, inputs.depth);
+        self.pass.bind_sampled(slot, 3, inputs.velocity);
+        self.pass.bind_sampled(slot, 4, self.outputs[read].view);
+        self.pass.bind_sampler(slot, 5, self.sampler);
+        self.pass
+            .bind_storage(slot, 6, self.outputs[write].view, OUTPUT_FORMAT);
+        self.pass.dispatch(cmd, slot, w, h);
+        (self.outputs[write].image, self.outputs[write].view)
+    }
+
+    /// Write `slot`'s uniform block for the dispatch
+    /// [`Self::record_dispatch`] recorded, from the latched `cameras`.
+    /// Must run before that command buffer is submitted.
+    pub(crate) fn write_params(
+        &mut self,
+        slot: usize,
         cameras: &WarpCameras,
         settings: &FrameWarpSettings,
-    ) -> (vk::Image, vk::ImageView) {
+    ) {
+        let Some(pending) = self.pending.as_ref() else {
+            debug_assert!(false, "frame warp params written without a dispatch");
+            return;
+        };
         let settings = settings.sanitised();
         let (w, h) = self.size;
-        let (dw, dh) = (inputs.depth_size.0.max(1), inputs.depth_size.1.max(1));
+        let (dw, dh) = (pending.depth_size.0.max(1), pending.depth_size.1.max(1));
         let history_valid = self.history_camera.is_some();
         let params = WarpParams {
             out_size: [w as f32, h as f32, 1.0 / w as f32, 1.0 / h as f32],
             depth_size: [dw as f32, dh as f32, 1.0 / dw as f32, 1.0 / dh as f32],
-            jitter: [inputs.jitter[0], inputs.jitter[1], 0.0, 0.0],
+            jitter: [pending.jitter[0], pending.jitter[1], 0.0, 0.0],
             src_clip_from_world: cameras.rendered.to_cols_array_2d(),
             src_world_from_clip: cameras.rendered.inverse().to_cols_array_2d(),
             src_prev_clip_from_world: cameras.rendered_prev.to_cols_array_2d(),
@@ -163,22 +210,7 @@ impl FrameWarp {
         };
         let slots = self.params.len();
         self.params[slot % slots].write(0, bytemuck::bytes_of(&params));
-
-        let write = self.write;
-        let read = 1 - write;
-        self.write = read;
-        let slot_params = &self.params[slot % slots];
-        self.pass.bind_uniform(slot, 0, slot_params, PARAMS_SIZE);
-        self.pass.bind_sampled(slot, 1, inputs.color);
-        self.pass.bind_sampled(slot, 2, inputs.depth);
-        self.pass.bind_sampled(slot, 3, inputs.velocity);
-        self.pass.bind_sampled(slot, 4, self.outputs[read].view);
-        self.pass.bind_sampler(slot, 5, self.sampler);
-        self.pass
-            .bind_storage(slot, 6, self.outputs[write].view, OUTPUT_FORMAT);
-        self.pass.dispatch(cmd, slot, w, h);
         self.history_camera = Some(cameras.latched);
-        (self.outputs[write].image, self.outputs[write].view)
     }
 }
 
