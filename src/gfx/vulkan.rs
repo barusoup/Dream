@@ -1144,9 +1144,6 @@ impl GpuImage {
     }
 }
 
-/// Find a memory type index for a resource. Retained for future explicit
-/// allocations; gpu-allocator currently picks types on our behalf.
-#[allow(dead_code)]
 /// `D16_UNORM` when the device can render, sample and linearly filter it (the
 /// shadow comparison sampler needs the last); `D32_SFLOAT` otherwise.
 fn pick_shadow_format(instance: &Instance, physical_device: vk::PhysicalDevice) -> vk::Format {
@@ -1163,6 +1160,8 @@ fn pick_shadow_format(instance: &Instance, physical_device: vk::PhysicalDevice) 
     }
 }
 
+/// Find a memory type index for a resource. Retained for future explicit
+/// allocations; gpu-allocator currently picks types on our behalf.
 pub fn find_memory_type(
     props: &vk::PhysicalDeviceMemoryProperties,
     type_filter: u32,
@@ -1178,7 +1177,6 @@ pub fn find_memory_type(
 }
 
 /// Convenience for building a null-terminated name pointer list.
-#[allow(dead_code)]
 pub fn ext_names(names: &[&CStr]) -> Vec<*const c_char> {
     names.iter().map(|n| n.as_ptr()).collect()
 }

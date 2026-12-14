@@ -86,7 +86,7 @@ impl<'a> ButtonBehavior<'a> {
         {
             clicked = true;
         }
-        ui.note_focusable(id, rect, enabled, false);
+        ui.note_focusable(id, rect, enabled);
         let hover = ui.hover_level(id, hovered);
         let resp = Response::plain(rect, ui, id, clicked);
         (resp, snapshot(ui, id, enabled, hovered, hover))
@@ -147,7 +147,7 @@ impl<'a> ToggleBehavior<'a> {
         if clicked {
             *self.value = !*self.value;
         }
-        ui.note_focusable(id, rect, enabled, false);
+        ui.note_focusable(id, rect, enabled);
         let hover = ui.hover_level(id, hovered);
         let on_t = ui.anim_f32_id(
             crate::ui::widgets::fnv_push2(id, "", self.anim_suffix),
@@ -212,7 +212,7 @@ impl<'a> RadioBehavior<'a> {
         {
             clicked = true;
         }
-        ui.note_focusable(id, rect, enabled, false);
+        ui.note_focusable(id, rect, enabled);
         let hover = ui.hover_level(id, hovered);
         let on_t = ui.anim_f32_id(
             crate::ui::widgets::fnv_push2(id, "", self.anim_suffix),
@@ -268,7 +268,7 @@ impl<'a> SliderBehavior<'a> {
                 clicked = true;
             }
         }
-        ui.note_focusable(id, rect, true, false);
+        ui.note_focusable(id, rect, true);
         let focused = ui.focus_id == Some(id) && ui.input_allowed(id, rect);
         if focused {
             let step = (self.range.end() - self.range.start()) * 0.1;

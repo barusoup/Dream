@@ -1024,73 +1024,25 @@ fn create_impostor_pipeline(
             .name(c"fs_main"),
     ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-        .viewport_count(1)
-        .scissor_count(1);
-    let raster = vk::PipelineRasterizationStateCreateInfo::default()
-        .polygon_mode(vk::PolygonMode::FILL)
-        // Entry shell faces only: the outward-wound box under the engine's
-        // negative-height viewport — one hull fragment per covered pixel.
-        .cull_mode(vk::CullModeFlags::BACK)
-        .front_face(vk::FrontFace::CLOCKWISE)
-        .line_width(1.0);
-    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let depth_state = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(true)
-        .depth_write_enable(true)
-        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
     // Colour blend state is unchanged: the fragment writes alpha 1, so the
     // blend is an exact pass-through. Velocity must not blend (same contract
-    // as the model pipelines' blended variants).
-    let blend_attachments: Vec<_> = color_formats
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            let attachment = vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(vk::ColorComponentFlags::RGBA);
-            if index == 0 {
-                attachment
-                    .blend_enable(true)
-                    .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-                    .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                    .color_blend_op(vk::BlendOp::ADD)
-                    .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                    .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                    .alpha_blend_op(vk::BlendOp::ADD)
-            } else {
-                attachment.blend_enable(false)
-            }
-        })
-        .collect();
-    let color_blend =
-        vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
-    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-    let color_formats = color_formats.to_vec();
-    let mut rendering = vk::PipelineRenderingCreateInfo::default()
-        .color_attachment_formats(&color_formats)
-        .depth_attachment_format(depth_format);
-    let info = vk::GraphicsPipelineCreateInfo::default()
-        .stages(&stages)
-        .vertex_input_state(&vertex_input)
-        .input_assembly_state(&input_assembly)
-        .viewport_state(&viewport_state)
-        .rasterization_state(&raster)
-        .multisample_state(&multisample)
-        .depth_stencil_state(&depth_state)
-        .color_blend_state(&color_blend)
-        .dynamic_state(&dynamic)
-        .layout(layout)
-        .push_next(&mut rendering);
-    unsafe {
-        ctx.device()
-            .create_graphics_pipelines(ctx.pipeline_cache(), &[info], None)
-            .map_err(|(_, err)| err)
-            .expect("create impostor pipeline")[0]
-    }
+    // as the model pipelines' blended variants), and neither attachment 1
+    // nor 2 is suppressed.
+    crate::gfx::create_scene_graphics_pipeline(
+        ctx,
+        &stages,
+        &vertex_input,
+        layout,
+        color_formats,
+        depth_format,
+        vk::CullModeFlags::BACK,
+        true,
+        vk::CompareOp::LESS_OR_EQUAL,
+        true,
+        false,
+        false,
+        "create impostor pipeline",
+    )
 }
 
 #[cfg(test)]

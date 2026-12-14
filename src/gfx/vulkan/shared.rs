@@ -46,15 +46,6 @@ fn sampler_key(desc: SamplerDesc, mip_levels: u32) -> (SamplerDesc, bool) {
 }
 
 impl GpuContext {
-    /// The shared `[combined, sampled]` texture set layouts, created once.
-    /// Allocation takes the same lock and uses the lock-held helper directly,
-    /// so this is the entry point for callers outside the texture module.
-    #[allow(dead_code)]
-    pub(crate) fn shared_texture_layouts(&self) -> [vk::DescriptorSetLayout; 2] {
-        let mut shared = self.shared_textures.lock().unwrap();
-        layouts_in(self, &mut shared)
-    }
-
     /// A shared sampler for `desc`, created on the first request for each
     /// `(desc, mipmapped)` pair.
     pub(crate) fn shared_sampler(&self, desc: SamplerDesc, mip_levels: u32) -> vk::Sampler {

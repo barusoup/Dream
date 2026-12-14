@@ -50,6 +50,40 @@ pub use render::{
 pub use scene::{LodBatch, LodEntry};
 pub use storage::ImpostorAssetError;
 
+/// Shared test fixtures for the impostor test modules.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crate::gfx::vulkan::GpuContext;
+    use std::sync::Arc;
+
+    /// GPU tests need a window for the Vulkan surface; create a hidden one
+    /// and skip gracefully where that's not possible.
+    // `EventLoop::create_window` is deprecated in favour of the
+    // `ActiveEventLoop` callback form, which needs a running event loop;
+    // this helper only needs a window object, so keep the direct call.
+    #[allow(deprecated)]
+    pub(crate) fn gpu_ctx() -> Option<Arc<GpuContext>> {
+        std::panic::catch_unwind(|| {
+            #[cfg(windows)]
+            let ev = {
+                use winit::platform::windows::EventLoopBuilderExtWindows;
+                winit::event_loop::EventLoop::builder()
+                    .with_any_thread(true)
+                    .build()
+                    .ok()?
+            };
+            #[cfg(not(windows))]
+            let ev = winit::event_loop::EventLoop::new().ok()?;
+            let window = ev
+                .create_window(winit::window::Window::default_attributes().with_visible(false))
+                .ok()?;
+            Some(GpuContext::new_owned(Arc::new(window)))
+        })
+        .ok()
+        .flatten()
+    }
+}
+
 #[cfg(test)]
 use glam::IVec3;
 use glam::{Mat4, Vec3};

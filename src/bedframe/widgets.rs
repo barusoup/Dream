@@ -278,8 +278,8 @@ pub(crate) struct LoopState {
     pub last_frame: u64,
 }
 
-/// A focusable widget this frame: id, where it was, its layer, whether it
-/// may take focus, and whether it is a text editor (IME target).
+/// A focusable widget this frame: id, where it was, its layer, and whether
+/// it may take focus.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Focusable {
     pub id: u64,
@@ -287,8 +287,6 @@ pub(crate) struct Focusable {
     #[allow(dead_code)] // diagnostics: the surface layer a focusable sat at
     pub layer: i32,
     pub enabled: bool,
-    #[allow(dead_code)] // diagnostics: whether it is an IME-eligible editor
-    pub text_field: bool,
 }
 
 /// A drag anchor (drag fields, scrollbar thumbs): pointer coordinate and
@@ -1524,14 +1522,13 @@ impl Ui {
     /// Register `id` as a live focusable this frame (dead-focus cleanup
     /// and the Tab traversal list both read it).
     /// Full focusable registration: `enabled` is the widget's own
-    /// disabled flag; `text_field` marks an IME-eligible editor.
-    pub(crate) fn note_focusable(&mut self, id: u64, rect: Rect, enabled: bool, text_field: bool) {
+    /// disabled flag.
+    pub(crate) fn note_focusable(&mut self, id: u64, rect: Rect, enabled: bool) {
         self.focusables_cur.push(Focusable {
             id,
             rect,
             layer: self.draw.layer(),
             enabled,
-            text_field,
         });
         self.note_focus_inner(id, rect);
     }

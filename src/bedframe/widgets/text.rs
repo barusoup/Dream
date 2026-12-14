@@ -60,7 +60,7 @@ impl Ui {
             // composition here that a focused button must not get.
             self.editing_id = Some(id);
         }
-        self.note_focusable(id, rect, enabled, true);
+        self.note_focusable(id, rect, enabled);
 
         // The editor state lives across frames; external text mutation
         // invalidates its offsets and undo inside `sync`.

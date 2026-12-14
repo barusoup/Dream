@@ -84,65 +84,11 @@ fn resident_bytes() -> Option<(u64, u64)> {
 
 #[cfg(windows)]
 fn resident_bytes() -> Option<(u64, u64)> {
-    #[repr(C)]
-    struct ProcessMemoryCounters {
-        cb: u32,
-        page_fault_count: u32,
-        peak_working_set_size: usize,
-        working_set_size: usize,
-        quota_peak_paged_pool_usage: usize,
-        quota_paged_pool_usage: usize,
-        quota_peak_non_paged_pool_usage: usize,
-        quota_non_paged_pool_usage: usize,
-        pagefile_usage: usize,
-        peak_pagefile_usage: usize,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> *mut core::ffi::c_void;
-        fn K32GetProcessMemoryInfo(
-            process: *mut core::ffi::c_void,
-            counters: *mut ProcessMemoryCounters,
-            cb: u32,
-        ) -> i32;
-    }
-    let mut counters = unsafe { core::mem::zeroed::<ProcessMemoryCounters>() };
-    counters.cb = core::mem::size_of::<ProcessMemoryCounters>() as u32;
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    (ok != 0).then_some((
-        counters.working_set_size as u64,
-        counters.peak_working_set_size as u64,
-    ))
+    let current = dream::memory::resident_bytes();
+    (current > 0).then(|| (current, dream::memory::peak_resident_bytes()))
 }
 
-#[cfg(target_os = "linux")]
-fn resident_bytes() -> Option<(u64, u64)> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let mut rss = None;
-    let mut hwm = None;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            rss = rest
-                .split_whitespace()
-                .next()
-                .and_then(|kb| kb.parse::<u64>().ok())
-                .map(|kb| kb * 1024);
-        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-            hwm = rest
-                .split_whitespace()
-                .next()
-                .and_then(|kb| kb.parse::<u64>().ok())
-                .map(|kb| kb * 1024);
-        }
-        if rss.is_some() && hwm.is_some() {
-            break;
-        }
-    }
-    let rss = rss?;
-    Some((rss, hwm.unwrap_or(rss).max(rss)))
-}
-
-#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn resident_bytes() -> Option<(u64, u64)> {
     None
 }

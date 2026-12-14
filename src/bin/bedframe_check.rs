@@ -1114,16 +1114,7 @@ impl Check {
                     None => {
                         self.resize_pending = Some((w, h, std::time::Instant::now()));
                         let window = self.window.as_ref().expect("window");
-                        #[cfg(target_os = "linux")]
-                        {
-                            window.set_min_inner_size::<PhysicalSize<u32>>(None);
-                            window.set_max_inner_size::<PhysicalSize<u32>>(None);
-                            window.set_min_inner_size(Some(PhysicalSize::new(w, h)));
-                            window.set_max_inner_size(Some(PhysicalSize::new(w, h)));
-                        }
                         let _ = window.request_inner_size(PhysicalSize::new(w, h));
-                        #[cfg(target_os = "linux")]
-                        let _ = renderer.render_ui_only(None);
                         return;
                     }
                     Some((rw, rh, since)) => {
