@@ -165,7 +165,7 @@ impl Renderer {
     /// [`Self::render_settings`] ask for.
     ///
     /// `draw` runs once for each shadow cascade that updates this frame, with
-    /// [`ScenePass::Shadow`], and then once for the main pass. Its main-pass
+    /// [`ScenePass::Shadow`](super::ScenePass::Shadow), and then once for the main pass. Its main-pass
     /// return value is what this returns. Use one `Lighting` for every
     /// `render_scene` call; it is bound to the shadow map when that map is
     /// created or rebuilt.
