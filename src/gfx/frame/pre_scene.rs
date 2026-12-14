@@ -98,6 +98,7 @@ impl Renderer {
             if let Some(fog) = self.fog.as_mut() {
                 fog.upload_lighting(frame, &block);
             }
+            self.record_light_clusters(cmd, frame, camera, request.lighting);
         }
     }
 }

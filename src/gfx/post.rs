@@ -43,6 +43,8 @@ pub(crate) enum BindKind {
     Accel,
     /// Read-only storage buffer (`var<storage, read>`).
     StorageBuffer,
+    /// Read-write storage buffer (`var<storage, read_write>`).
+    StorageBufferRw,
 }
 
 impl BindKind {
@@ -53,7 +55,9 @@ impl BindKind {
             BindKind::Storage(_) | BindKind::Storage3d(_) => vk::DescriptorType::STORAGE_IMAGE,
             BindKind::Sampler | BindKind::ComparisonSampler => vk::DescriptorType::SAMPLER,
             BindKind::Accel => vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
-            BindKind::StorageBuffer => vk::DescriptorType::STORAGE_BUFFER,
+            BindKind::StorageBuffer | BindKind::StorageBufferRw => {
+                vk::DescriptorType::STORAGE_BUFFER
+            }
         }
     }
 }
@@ -408,6 +412,43 @@ impl PostPass {
         );
     }
 
+    /// Bind a whole read-write storage buffer to `binding` for `slot`.
+    pub(crate) fn bind_storage_buffer_rw(&self, slot: usize, binding: u32, buffer: &GpuBuffer) {
+        debug_assert_eq!(self.kinds[binding as usize], BindKind::StorageBufferRw);
+        let info = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        self.write(
+            slot,
+            binding,
+            vk::WriteDescriptorSet::default()
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&info),
+        );
+    }
+
+    /// Bind a whole storage buffer by handle to `binding` for `slot`, for
+    /// buffers the caller owns outside the pass (the light buffers the fog
+    /// injects from). The binding must be a storage-buffer kind.
+    pub(crate) fn bind_storage_buffer_handle(&self, slot: usize, binding: u32, buffer: vk::Buffer) {
+        debug_assert!(matches!(
+            self.kinds[binding as usize],
+            BindKind::StorageBuffer | BindKind::StorageBufferRw
+        ));
+        let info = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        self.write(
+            slot,
+            binding,
+            vk::WriteDescriptorSet::default()
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&info),
+        );
+    }
+
     /// Bind a uniform buffer (its first `size` bytes) to `binding` for `slot`.
     pub(crate) fn bind_uniform(&self, slot: usize, binding: u32, buffer: &GpuBuffer, size: u64) {
         debug_assert_eq!(self.kinds[binding as usize], BindKind::Uniform);
@@ -442,6 +483,45 @@ impl PostPass {
         height: u32,
     ) {
         self.dispatch_layers_inner(cmd, slot, width, height, 1, false);
+    }
+
+    /// Record a compute dispatch of exactly `groups` workgroups for `slot`,
+    /// with a shader-write to shader-read/write barrier before and after it
+    /// (the post-barrier covers compute-to-compute and compute-to-fragment
+    /// reads of a buffer this pass wrote). Bind every binding first.
+    pub(crate) fn dispatch_groups(
+        &self,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        groups: (u32, u32, u32),
+    ) {
+        let device = self.ctx.device();
+        barrier(
+            device,
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+        );
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.layout,
+                0,
+                &[self.set(slot)],
+                &[],
+            );
+            device.cmd_dispatch(cmd, groups.0.max(1), groups.1.max(1), groups.2.max(1));
+        }
+        barrier(
+            device,
+            cmd,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::COMPUTE_SHADER
+                | vk::PipelineStageFlags::FRAGMENT_SHADER
+                | vk::PipelineStageFlags::TRANSFER,
+        );
     }
 
     /// [`Self::dispatch`] with `layers` workgroup layers along z, for 3D volumes

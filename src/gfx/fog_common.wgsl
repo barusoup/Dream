@@ -48,6 +48,9 @@ struct LightingFrame {
     indirect: vec4<f32>,
     cloud_shadow: vec4<f32>,
     cloud_layer: vec4<f32>,
+    clusters: vec4<f32>,
+    cluster_grid: vec4<f32>,
+    view_forward: vec4<f32>,
 };
 
 // Sun transmittance through the clouds at a world point (see

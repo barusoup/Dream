@@ -1,4 +1,5 @@
-//! Shared PBR lighting: one directional sun plus an analytic sky, evaluated by
+//! Shared PBR lighting: one directional sun, clustered local point/spot
+//! lights (see [`LocalLight`]) and an analytic sky, evaluated by
 //! the WGSL in [`SHADER`] which is concatenated into consumer shaders before
 //! `compile_wgsl` (the engine's WGSL-to-SPIR-V step). The environment is a uniform at
 //! **set 3 binding 0** for every pipeline that uses it, so one
@@ -16,6 +17,14 @@ use ash::vk;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod lights;
+
+pub(crate) use lights::{
+    CLUSTER_COUNT, CLUSTER_FAR_MAX, CLUSTER_X, CLUSTER_Y, CLUSTER_Z, LightRecord,
+    MAX_LIGHTS_PER_CLUSTER,
+};
+pub use lights::{LightShape, LocalLight, MAX_LOCAL_LIGHTS};
 
 /// The WGSL snippet; prepend to any shader that calls `lighting_eval`.
 pub const SHADER: &str = include_str!("lighting.wgsl");
@@ -38,6 +47,8 @@ const BINDING_FEEDBACK_DEPTH: u32 = 7;
 const BINDING_ENV_MAP: u32 = 8;
 const BINDING_ENV_SAMPLER: u32 = 9;
 const BINDING_CLOUD_SHADOW: u32 = 10;
+const BINDING_LIGHTS: u32 = 11;
+const BINDING_CLUSTERS: u32 = 12;
 /// Format of the sky environment map (see `gfx::atmosphere`).
 const ENV_MAP_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// The previous frame's screen-space results, as bound to one slot's set.
@@ -137,6 +148,13 @@ pub(crate) struct LightingFrame {
     /// x, y: cloud layer bottom and top (world y, metres). The shadow fades out
     /// between them.
     pub cloud_layer: [f32; 4],
+    /// x: local light count (0 = none), y: cluster near (m), z: cluster far
+    /// (m), w: log(far / near) of the cluster depth slices.
+    pub clusters: [f32; 4],
+    /// Cluster grid: x, y, z dimensions (16, 9, 24), w max lights per cluster.
+    pub cluster_grid: [f32; 4],
+    /// xyz: world-space camera forward (for view-depth cluster lookup).
+    pub view_forward: [f32; 4],
 }
 
 /// Per-frame-slot lighting state shared by every consumer pipeline.
@@ -159,6 +177,11 @@ pub(crate) struct LightingFrame {
 /// - 10: `lighting_cloud_shadow`, the sun transmittance through the cloud layer
 ///   on the ground (R32F, sampled with binding 6). Bound per frame slot by
 ///   `Self::bind_cloud_shadow`; a one-texel dummy otherwise.
+/// - 11: `lighting_lights`, the local light records (see `lights`).
+/// - 12: `lighting_clusters`, the cluster index buffer. Bindings 11 and 12 are
+///   read-only storage buffers visible to fragment and compute; bound per
+///   frame slot by `Self::bind_local_lights`, one-record/empty dummies
+///   otherwise.
 ///
 /// Until `Self::bind_shadow_map` binds a real map, binding 2 is a one-layer
 /// dummy cleared to depth 1.0 (fully lit), so existing users never see an
@@ -187,6 +210,10 @@ pub struct Lighting {
     dummy_env: GpuImage,
     /// One texel, bound at binding 10 (the cloud shadow map of a slot replaces it).
     dummy_cloud: GpuImage,
+    /// One zeroed record, bound at binding 11 until local lights are bound.
+    _dummy_lights: GpuBuffer,
+    /// Zeroed cluster headers (every count 0), bound at binding 12 until then.
+    _dummy_clusters: GpuBuffer,
     /// Shadow generation the sets currently point at (see `bind_shadow_map`).
     bound_generation: AtomicU64,
 }
@@ -213,6 +240,16 @@ impl Lighting {
             entry(BINDING_ENV_MAP, vk::DescriptorType::SAMPLED_IMAGE),
             entry(BINDING_ENV_SAMPLER, vk::DescriptorType::SAMPLER),
             entry(BINDING_CLOUD_SHADOW, vk::DescriptorType::SAMPLED_IMAGE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDING_LIGHTS)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDING_CLUSTERS)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE),
         ];
         let layout = unsafe {
             device.create_descriptor_set_layout(
@@ -233,6 +270,9 @@ impl Lighting {
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(3 * slots as u32),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(2 * slots as u32),
         ];
         let pool = unsafe {
             device.create_descriptor_pool(
@@ -292,6 +332,16 @@ impl Lighting {
             ENV_MAP_FORMAT,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
         );
+        // One zeroed record and zeroed cluster headers: with the light count
+        // at zero the shading early-outs before reading either.
+        let mut dummy_lights = ctx.create_host_storage_buffer(
+            "lighting lights dummy",
+            std::mem::size_of::<LightRecord>() as u64,
+        );
+        dummy_lights.write(0, &[0u8; 64]);
+        let mut dummy_clusters =
+            ctx.create_host_storage_buffer("lighting clusters dummy", CLUSTER_COUNT as u64 * 2 * 4);
+        dummy_clusters.write(0, &vec![0u8; CLUSTER_COUNT as usize * 2 * 4]);
         // Read only when the cloud shadow strength is above zero.
         let dummy_cloud = ctx.create_image(
             "lighting cloud shadow dummy",
@@ -478,6 +528,14 @@ impl Lighting {
             let cloud_info = [vk::DescriptorImageInfo::default()
                 .image_view(dummy_cloud.view)
                 .image_layout(vk::ImageLayout::GENERAL)];
+            let lights_info = [vk::DescriptorBufferInfo::default()
+                .buffer(dummy_lights.buffer)
+                .offset(0)
+                .range(vk::WHOLE_SIZE)];
+            let clusters_info = [vk::DescriptorBufferInfo::default()
+                .buffer(dummy_clusters.buffer)
+                .offset(0)
+                .range(vk::WHOLE_SIZE)];
             let set = sets[slot];
             let writes = [
                 write(
@@ -557,6 +615,20 @@ impl Lighting {
                     &cloud_info,
                     &[],
                 ),
+                write(
+                    set,
+                    BINDING_LIGHTS,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    &[],
+                    &lights_info,
+                ),
+                write(
+                    set,
+                    BINDING_CLUSTERS,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    &[],
+                    &clusters_info,
+                ),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
@@ -579,6 +651,8 @@ impl Lighting {
             env_sampler,
             dummy_env,
             dummy_cloud,
+            _dummy_lights: dummy_lights,
+            _dummy_clusters: dummy_clusters,
             bound_generation: AtomicU64::new(0),
         }
     }
@@ -743,6 +817,43 @@ impl Lighting {
         unsafe { self.ctx.device().update_descriptor_sets(&writes, &[]) };
     }
 
+    /// Point this frame slot's bindings 11 (local light records) and 12
+    /// (cluster indices) at `lights` and `clusters`. Call at record time for
+    /// the slot being recorded, as [`Self::bind_cloud_shadow`] is.
+    pub(crate) fn bind_local_lights(
+        &self,
+        frame_slot: usize,
+        lights: &GpuBuffer,
+        clusters: &GpuBuffer,
+    ) {
+        let slot = frame_slot % self.sets.len();
+        let lights_info = [vk::DescriptorBufferInfo::default()
+            .buffer(lights.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let clusters_info = [vk::DescriptorBufferInfo::default()
+            .buffer(clusters.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let writes = [
+            write(
+                self.sets[slot],
+                BINDING_LIGHTS,
+                vk::DescriptorType::STORAGE_BUFFER,
+                &[],
+                &lights_info,
+            ),
+            write(
+                self.sets[slot],
+                BINDING_CLUSTERS,
+                vk::DescriptorType::STORAGE_BUFFER,
+                &[],
+                &clusters_info,
+            ),
+        ];
+        unsafe { self.ctx.device().update_descriptor_sets(&writes, &[]) };
+    }
+
     /// The descriptor set for frame slot `frame_slot`.
     pub fn set(&self, frame_slot: usize) -> vk::DescriptorSet {
         self.sets[frame_slot % self.sets.len()]
@@ -762,7 +873,9 @@ fn write<'a>(
         .dst_binding(binding)
         .descriptor_type(ty);
     match ty {
-        vk::DescriptorType::UNIFORM_BUFFER => write.buffer_info(buffer),
+        vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::STORAGE_BUFFER => {
+            write.buffer_info(buffer)
+        }
         _ => write.image_info(image),
     }
 }
@@ -872,10 +985,13 @@ mod tests {
 
     #[test]
     fn lighting_frame_block_matches_wgsl_layout() {
-        // WGSL: 4 mat4 (256) + 4 vec4 (64) + 5 vec4 (80) + mat4 (64).
-        assert_eq!(std::mem::size_of::<LightingFrame>(), 512);
+        // WGSL: 4 mat4 (256) + 4 vec4 (64) + 5 vec4 (80) + mat4 (64) + 3 vec4 (48).
+        assert_eq!(std::mem::size_of::<LightingFrame>(), 560);
         assert_eq!(std::mem::offset_of!(LightingFrame, cloud_shadow), 480);
         assert_eq!(std::mem::offset_of!(LightingFrame, cloud_layer), 496);
+        assert_eq!(std::mem::offset_of!(LightingFrame, clusters), 512);
+        assert_eq!(std::mem::offset_of!(LightingFrame, cluster_grid), 528);
+        assert_eq!(std::mem::offset_of!(LightingFrame, view_forward), 544);
         assert_eq!(std::mem::offset_of!(LightingFrame, cascade_view_proj), 0);
         assert_eq!(std::mem::offset_of!(LightingFrame, cascade_params), 256);
         assert_eq!(std::mem::offset_of!(LightingFrame, shadow), 320);
@@ -894,6 +1010,10 @@ mod tests {
             "@group(3) @binding(2) var lighting_shadow_map: texture_depth_2d_array",
             "@group(3) @binding(3) var lighting_shadow_sampler: sampler_comparison",
             "@group(3) @binding(6) var lighting_linear: sampler",
+            "@group(3) @binding(11) var<storage, read> lighting_lights",
+            "@group(3) @binding(12) var<storage, read> lighting_clusters",
+            "fn lighting_local_lights(",
+            "fn lighting_light_visibility(",
             "fn lighting_begin(",
             "fn lod_dither(",
         ] {

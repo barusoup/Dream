@@ -28,6 +28,9 @@ struct LightingFrame {
     indirect: vec4<f32>,    // x: multi-bounce AO, y: specular occlusion (1 on), z: env map valid, w: its last mip
     cloud_shadow: vec4<f32>, // x, y: map centre (world xz), z: 1 / extent, w: strength (0 off)
     cloud_layer: vec4<f32>,  // x, y: cloud layer bottom and top (world y)
+    clusters: vec4<f32>,     // x: local light count (0 = none), y: cluster near (m), z: cluster far (m), w: log(far / near)
+    cluster_grid: vec4<f32>, // x, y, z: grid dimensions (16, 9, 24), w: max lights per cluster (128)
+    view_forward: vec4<f32>, // xyz: world-space camera forward
 };
 @group(3) @binding(1) var<uniform> lighting_frame: LightingFrame;
 // Cascaded sun shadow map: one depth layer per cascade. Uv follows the scene
@@ -53,6 +56,27 @@ struct LightingFrame {
 // Sun transmittance through the cloud layer on the ground (R32F, one per frame
 // slot; see gfx/cloud_shadow.rs). Sampled with binding 6.
 @group(3) @binding(10) var lighting_cloud_shadow: texture_2d<f32>;
+
+// Local light records (see lighting::lights): one per light set with
+// `Renderer::set_local_lights`. `color` is colour * intensity.
+struct LightRecord {
+    pos_range: vec4<f32>, // xyz position (world), w range
+    color: vec4<f32>,     // rgb colour * intensity, w source radius
+    dir_cos: vec4<f32>,   // xyz direction, w cos(outer), -2 for point lights
+    params: vec4<f32>,    // x cos(inner), y shadows, z volumetric, w unused
+};
+struct LightBuffer {
+    lights: array<LightRecord>,
+};
+@group(3) @binding(11) var<storage, read> lighting_lights: LightBuffer;
+
+// Cluster index buffer: entry 2*id / 2*id+1 hold (offset, count) of cluster
+// id (x + y * grid.x + z * grid.x * grid.y); the count light indices sit at
+// offset. Written by the cluster culling pass (gfx/light_cluster.wgsl).
+struct ClusterBuffer {
+    data: array<u32>,
+};
+@group(3) @binding(12) var<storage, read> lighting_clusters: ClusterBuffer;
 
 // Fraction of the sun that reaches a world point through the clouds, from the
 // shadow map. Points outside the map, and points above the layer top, get 1;
@@ -439,6 +463,111 @@ fn lighting_reflection_at(rp: Reprojection) -> vec4<f32> {
     return lighting_gather(lighting_reflection, rp, vec4<f32>(0.0));
 }
 
+// Cluster index of a fragment: `frag` in the @builtin(position) convention
+// `lighting_begin` receives, at view depth `view_depth` (metres in front of
+// the camera along its forward). Mirrors `cluster_index` in
+// lighting::lights and the fog inject pass; keep the three in step.
+fn lighting_cluster_index(frag: vec2<f32>, view_depth: f32) -> u32 {
+    let grid = lighting_frame.cluster_grid;
+    let c = lighting_frame.clusters;
+    let uv = frag / max(lighting_frame.screen.xy, vec2<f32>(1.0));
+    let x = u32(clamp(floor(uv.x * grid.x), 0.0, grid.x - 1.0));
+    let y = u32(clamp(floor(uv.y * grid.y), 0.0, grid.y - 1.0));
+    var z = 0u;
+    if view_depth > c.y && c.w > 0.0 {
+        z = u32(clamp(floor(log(view_depth / c.y) / c.w * grid.z), 0.0, grid.z - 1.0));
+    }
+    return x + y * u32(grid.x) + z * u32(grid.x * grid.y);
+}
+
+// Visibility (0..1) of local light `index` at a shaded point: `l` is the unit
+// direction to the light, `d` the distance to it. Local lights are unshadowed
+// in this task, so this is 1; the ray-traced lighting pass replaces it (the
+// record's `params.y` says whether the light wants shadows at all).
+fn lighting_light_visibility(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, d: f32, index: u32) -> f32 {
+    _ = world_pos;
+    _ = n;
+    _ = l;
+    _ = d;
+    _ = index;
+    return 1.0;
+}
+
+// Windowed inverse-square falloff of a local light at distance `d` (already
+// clamped below by the source radius) with the given range.
+fn lighting_light_falloff(d: f32, range: f32) -> f32 {
+    let x = clamp(d / range, 0.0, 1.0);
+    let win = 1.0 - pow(x, 4.0);
+    return win * win / (d * d + 1e-4);
+}
+
+// Spot cone factor of a light record for unit direction `l` to the light:
+// 1 inside the inner angle, 0 at and past the outer. Point lights (dir_cos.w
+// = -2) return 1.
+fn lighting_spot_factor(rec: LightRecord, l: vec3<f32>) -> f32 {
+    if rec.dir_cos.w <= -1.0 {
+        return 1.0;
+    }
+    let cosl = dot(-l, rec.dir_cos.xyz);
+    if rec.params.x > rec.dir_cos.w {
+        return smoothstep(rec.dir_cos.w, rec.params.x, cosl);
+    }
+    return select(0.0, 1.0, cosl >= rec.dir_cos.w);
+}
+
+// Local point/spot light contribution at a point, with the sun's GGX BRDF:
+// only the lights the point's cluster holds are tested. Zero (one branch)
+// when no local lights are set.
+fn lighting_local_lights(
+    albedo: vec3<f32>,
+    metal: f32,
+    rough: f32,
+    f0: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    world_pos: vec3<f32>,
+) -> vec3<f32> {
+    if lighting_frame.clusters.x <= 0.5 {
+        return vec3<f32>(0.0);
+    }
+    let cam = lighting_env.cam_pos.xyz;
+    let view_depth = dot(world_pos - cam, lighting_frame.view_forward.xyz);
+    let cid = lighting_cluster_index(lighting_pixel, max(view_depth, lighting_frame.clusters.y));
+    let offset = lighting_clusters.data[cid * 2u];
+    let count = lighting_clusters.data[cid * 2u + 1u];
+    let nov = clamp(dot(n, v), 1e-4, 1.0);
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < count; i++) {
+        let index = lighting_clusters.data[offset + i];
+        let rec = lighting_lights.lights[index];
+        let to_light = rec.pos_range.xyz - world_pos;
+        let d = length(to_light);
+        let range = rec.pos_range.w;
+        if d > range || d < 1e-6 {
+            continue;
+        }
+        let l = to_light / d;
+        let dc = max(d, rec.color.w);
+        let falloff = lighting_light_falloff(dc, range);
+        let spot = lighting_spot_factor(rec, l);
+        if spot <= 0.0 {
+            continue;
+        }
+        let nol = clamp(dot(n, l), 0.0, 1.0);
+        if nol <= 0.0 {
+            continue;
+        }
+        let h = normalize(v + l);
+        let noh = clamp(dot(n, h), 0.0, 1.0);
+        let f = f_schlick(f0, clamp(dot(h, v), 0.0, 1.0));
+        let spec = d_ggx(noh, rough) * g_smith(nov, nol, rough) * f;
+        let diffuse = albedo * (vec3<f32>(1.0) - f) * (1.0 - metal) / PI;
+        let vis = lighting_light_visibility(world_pos, n, l, d, index);
+        sum += (diffuse + spec) * rec.color.rgb * (falloff * spot * nol * vis);
+    }
+    return sum;
+}
+
 // Full BRDF for one point: sun + analytic sky (diffuse irradiance, split-sum
 // specular). n, v are world-space and normalized; ao multiplies ambient only.
 fn lighting_eval(
@@ -468,6 +597,7 @@ fn lighting_eval(
             * lighting_cloud_visibility(world_pos);
         color += (diffuse + spec) * lighting_env.sun_color.rgb * nol * sun_visibility;
     }
+    color += lighting_local_lights(albedo, metal, rough, f0, n, v, world_pos);
 
     // Ambient: irradiance approximated by the sky gradient at the normal;
     // specular by a roughness-blurred lookup of the reflection direction.

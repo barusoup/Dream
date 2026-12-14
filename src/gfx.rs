@@ -20,6 +20,7 @@ mod fog;
 mod frame;
 mod hiz;
 mod indirect;
+mod lights;
 mod linear_depth;
 mod pass_timer;
 mod pipeline;
@@ -417,4 +418,10 @@ pub struct Renderer {
     /// when one exists.
     shadow_scene_pipeline: Option<vk::Pipeline>,
     shadow_pulling_pipeline: Option<vk::Pipeline>,
+    /// Local point/spot lights the lit passes shade, set with
+    /// [`Renderer::set_local_lights`]. Empty allocates and dispatches nothing.
+    local_lights: Vec<crate::lighting::LocalLight>,
+    /// GPU side of `local_lights` (cluster pass and buffers), created lazily
+    /// on the first lit frame.
+    local_light_gpu: Option<lights::LocalLightGpu>,
 }
