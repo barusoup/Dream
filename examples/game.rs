@@ -21,14 +21,17 @@
 //! `1`..`8` toggle shadows, AO, GI, reflections, atmosphere, fog, clouds and
 //! occlusion. `R` requests hardware ray tracing for enabled AO, GI and reflections
 //! (with screen-space fallback). `P` cycles the presets, `M` the AA mode,
-//! `T` pauses the sun. Presets reset the ray-tracing request to off.
+//! `T` pauses the sun, `F8` toggles frame warp (late latch from raw mouse
+//! input, started on first press; winit mouse motion stops while it runs).
+//! Presets reset the ray-tracing request to off.
 
 use dream::camera::Camera;
 use dream::gfx::{Renderer, SurfaceError};
 use dream::impostor::{BakeSettings, LodPolicy};
+use dream::latency::{MouseLookHandle, MouseLookLatch, MouseTotals, RawMouse};
 use dream::lighting::LightingEnv;
 use dream::model::{Material, Model, TexelFilter, TextureRef, Wrap, shapes};
-use dream::render::RenderSettings;
+use dream::render::{FrameWarpSettings, RenderSettings};
 use dream::settings::AaMode;
 use dream::texture::DecodedTexture;
 use dream::ui::Color;
@@ -88,6 +91,13 @@ struct Game {
     /// `--pos x,y,z` and `--look yaw,pitch`: the starting camera.
     start_pos: Option<Vec3>,
     start_look: Option<(f32, f32)>,
+    /// Frame warp on/off (F8); the raw-mouse reader and latch start on the
+    /// first press and stay for the session.
+    warp_on: bool,
+    raw_mouse: Option<Arc<RawMouse>>,
+    look_handle: Option<MouseLookHandle>,
+    /// Raw totals the camera pose has consumed (the latch adds the rest).
+    consumed: MouseTotals,
 }
 
 impl Game {
@@ -144,6 +154,10 @@ impl Game {
             frames: 0,
             pass_samples: Vec::new(),
             max_frames,
+            warp_on: false,
+            raw_mouse: None,
+            look_handle: None,
+            consumed: MouseTotals::default(),
         }
     }
 
@@ -415,7 +429,12 @@ impl UiApp for Game {
     }
 
     fn device_input(&mut self, event: &winit::event::DeviceEvent) {
-        self.camera.device_event(event, self.mouse_captured);
+        // While the raw-mouse reader runs it owns mouse motion (winit's
+        // DeviceEvent::MouseMotion stops arriving); draw_scene drives the
+        // camera from its totals instead.
+        if self.raw_mouse.is_none() {
+            self.camera.device_event(event, self.mouse_captured);
+        }
     }
 
     fn init(&mut self, _ui: &mut Ui, cx: &mut AppContext<'_>) {
@@ -480,7 +499,7 @@ impl UiApp for Game {
                 s.instances, s.mesh_draws, s.impostor_draws, s.draw_calls, s.cull_us
             ),
             format!(
-                "preset {} (P)   AA {:?} (M)   sun {} (T)   RT request {} (R)",
+                "preset {} (P)   AA {:?} (M)   sun {} (T)   RT request {} (R)   warp {} (F8)",
                 PRESETS[self.preset],
                 self.aa,
                 if self.sun_running { "moving" } else { "paused" },
@@ -488,7 +507,8 @@ impl UiApp for Game {
                     "on"
                 } else {
                     "off"
-                }
+                },
+                if self.warp_on { "on" } else { "off" },
             ),
             features.join("  "),
             "WASD move | Mouse look | Click to capture | Esc to release".to_string(),
@@ -538,6 +558,16 @@ impl UiApp for Game {
         // Input: the fly keys feed the camera, the arrows turn it.
         for code in FLY_KEYS {
             self.camera.set_key(code, cx.key_held(code));
+        }
+        // With the raw-mouse reader running, its totals drive the look
+        // (winit mouse motion has stopped): consume the newest counts for
+        // this frame's pose; the latch adds whatever arrives later.
+        if let Some(raw) = &self.raw_mouse {
+            let totals = raw.totals();
+            let delta = totals.since(self.consumed);
+            self.consumed = totals;
+            self.camera
+                .mouse_motion((delta.dx as f64, delta.dy as f64), self.mouse_captured);
         }
         let turn = 1.5 * dt;
         let (mut yaw, mut pitch) = (self.camera.yaw(), self.camera.pitch());
@@ -595,6 +625,33 @@ impl UiApp for Game {
         if self.pressed(cx, KeyT) {
             self.sun_running = !self.sun_running;
         }
+        if self.pressed(cx, F8) {
+            self.warp_on = !self.warp_on;
+            let r = cx.renderer();
+            if self.warp_on {
+                if self.raw_mouse.is_none() {
+                    match RawMouse::start() {
+                        Some(raw) => {
+                            let raw = Arc::new(raw);
+                            let (latch, look) = MouseLookLatch::new(Arc::clone(&raw), 0.0025);
+                            r.set_view_latch(Some(Box::new(latch)));
+                            self.consumed = raw.totals();
+                            self.look_handle = Some(look);
+                            self.raw_mouse = Some(raw);
+                        }
+                        None => {
+                            eprintln!("frame warp: raw mouse unavailable");
+                            self.warp_on = false;
+                        }
+                    }
+                }
+                if self.warp_on {
+                    r.set_frame_warp(Some(FrameWarpSettings::default()));
+                }
+            } else {
+                r.set_frame_warp(None);
+            }
+        }
         if changed {
             cx.renderer().set_render_settings(self.settings.clone());
         }
@@ -610,6 +667,18 @@ impl UiApp for Game {
             cam_pos: [eye.x, eye.y, eye.z, 0.0],
             ..LightingEnv::with_sun(azimuth, elevation, 3.0)
         };
+        // Report the pose this frame renders with (and the totals it
+        // consumed) so the latch can add counts arriving during rendering.
+        if self.warp_on
+            && let Some(handle) = &self.look_handle
+        {
+            handle.rendered(
+                self.camera.position,
+                self.camera.yaw(),
+                self.camera.pitch(),
+                self.consumed,
+            );
+        }
         let world = self.world.as_mut()?;
         world.set_environment(env);
         self.frames += 1;
