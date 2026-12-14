@@ -669,7 +669,7 @@ pub(crate) fn create_shadow_pipeline_cull(
         .push_next(&mut rendering);
     unsafe {
         ctx.device()
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+            .create_graphics_pipelines(ctx.pipeline_cache(), &[info], None)
             .map_err(|(_, err)| err)
             .expect("create shadow pipeline")[0]
     }

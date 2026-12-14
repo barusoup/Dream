@@ -81,6 +81,22 @@ pub struct Swapchain {
     transfer_src: bool,
 }
 
+/// The swapchain choices decided by the surface queries alone, before
+/// `vkCreateSwapchainKHR` is called. Splitting the decision from the
+/// creation lets the (slow, driver-bound) creation run on another thread
+/// while the caller builds everything that only needs the format.
+#[derive(Clone, Copy)]
+pub(crate) struct SwapchainPlan {
+    pub(crate) format: vk::SurfaceFormatKHR,
+    pub(crate) extent: vk::Extent2D,
+    image_count: u32,
+    usage: vk::ImageUsageFlags,
+    pre_transform: vk::SurfaceTransformFlagsKHR,
+    composite_alpha: vk::CompositeAlphaFlagsKHR,
+    present_mode: vk::PresentModeKHR,
+    transfer_src: bool,
+}
+
 impl Swapchain {
     /// Whether the images can be read by a blit or copy. The UI's frosted-glass
     /// backdrop copies the frame out of the swapchain image when a frame is
@@ -105,22 +121,40 @@ impl Swapchain {
         old: vk::SwapchainKHR,
         options: SwapchainOptions,
     ) -> Self {
+        let plan = Self::plan(ctx, width, height, options);
+        Self::create(ctx, plan, old)
+    }
+
+    /// Decide the swapchain from the surface queries: capabilities,
+    /// formats, present modes and the format's tiling features. Everything
+    /// here is fast; the slow part is [`Self::create`]'s
+    /// `vkCreateSwapchainKHR`, which callers may run on another thread
+    /// with the returned plan.
+    pub(crate) fn plan(
+        ctx: &Arc<GpuContext>,
+        width: u32,
+        height: u32,
+        options: SwapchainOptions,
+    ) -> SwapchainPlan {
         let caps = unsafe {
             ctx.surface_loader
                 .get_physical_device_surface_capabilities(ctx.physical_device, ctx.surface)
         }
         .expect("query surface capabilities");
+        crate::startup_trace::mark("sc caps");
         let formats = unsafe {
             ctx.surface_loader
                 .get_physical_device_surface_formats(ctx.physical_device, ctx.surface)
         }
         .expect("query surface formats");
+        crate::startup_trace::mark("sc formats");
         let format = choose_surface_format(&formats, options.prefer_unorm);
         let modes = unsafe {
             ctx.surface_loader
                 .get_physical_device_surface_present_modes(ctx.physical_device, ctx.surface)
         }
         .unwrap_or_default();
+        crate::startup_trace::mark("sc present modes");
         let present_mode = choose_present_mode(&modes, options.present_mode);
 
         let extent = if caps.current_extent.width != u32::MAX {
@@ -151,6 +185,7 @@ impl Swapchain {
         }
         .optimal_tiling_features
         .contains(vk::FormatFeatureFlags::BLIT_SRC);
+        crate::startup_trace::mark("sc format props");
         let transfer_src = blit_format
             && caps
                 .supported_usage_flags
@@ -160,51 +195,72 @@ impl Swapchain {
             usage |= vk::ImageUsageFlags::TRANSFER_SRC;
         }
 
-        let info = vk::SwapchainCreateInfoKHR::default()
-            .surface(ctx.surface)
-            .min_image_count(image_count)
-            .image_format(format.format)
-            .image_color_space(format.color_space)
-            .image_extent(extent)
-            .image_array_layers(1)
-            .image_usage(usage)
-            .pre_transform(caps.current_transform)
+        SwapchainPlan {
+            format,
+            extent,
+            image_count,
+            usage,
+            pre_transform: caps.current_transform,
             // The compositor decides which alpha modes it honours: take
             // OPAQUE when offered, otherwise the first supported flag.
-            .composite_alpha(
-                [
-                    vk::CompositeAlphaFlagsKHR::OPAQUE,
-                    vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
-                    vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
-                    vk::CompositeAlphaFlagsKHR::INHERIT,
-                ]
-                .into_iter()
-                .find(|flag| caps.supported_composite_alpha.contains(*flag))
-                .expect("surface supports at least one composite alpha mode"),
-            )
-            .present_mode(present_mode)
+            composite_alpha: [
+                vk::CompositeAlphaFlagsKHR::OPAQUE,
+                vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+                vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+                vk::CompositeAlphaFlagsKHR::INHERIT,
+            ]
+            .into_iter()
+            .find(|flag| caps.supported_composite_alpha.contains(*flag))
+            .expect("surface supports at least one composite alpha mode"),
+            present_mode,
+            transfer_src,
+        }
+    }
+
+    /// Create the swapchain `plan` decides. `vkCreateSwapchainKHR` can
+    /// take tens of milliseconds inside the driver, so callers building a
+    /// renderer run this on a side thread while they prepare everything
+    /// else. It touches no shared engine state beyond the device itself.
+    pub(crate) fn create(
+        ctx: &Arc<GpuContext>,
+        plan: SwapchainPlan,
+        old: vk::SwapchainKHR,
+    ) -> Self {
+        let info = vk::SwapchainCreateInfoKHR::default()
+            .surface(ctx.surface)
+            .min_image_count(plan.image_count)
+            .image_format(plan.format.format)
+            .image_color_space(plan.format.color_space)
+            .image_extent(plan.extent)
+            .image_array_layers(1)
+            .image_usage(plan.usage)
+            .pre_transform(plan.pre_transform)
+            .composite_alpha(plan.composite_alpha)
+            .present_mode(plan.present_mode)
             .old_swapchain(old)
             .clipped(true);
 
         let swapchain = unsafe { ctx.swapchain_loader.create_swapchain(&info, None) }
             .expect("create swapchain");
+        crate::startup_trace::mark("sc create");
         if old.is_null() {
             // Present mode decides how the app is paced and how it stalls;
             // print it once so frame-timing reports can be read with it.
             eprintln!(
-                "swapchain: {present_mode:?}, {image_count} images, {:?}",
-                format.format
+                "swapchain: {:?}, {} images, {:?}",
+                plan.present_mode, plan.image_count, plan.format.format
             );
         }
         let images = unsafe { ctx.swapchain_loader.get_swapchain_images(swapchain) }
             .expect("get swapchain images");
+        crate::startup_trace::mark("sc images");
         let views = images
             .iter()
             .map(|&image| {
                 let view_info = vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(format.format)
+                    .format(plan.format.format)
                     .subresource_range(vk::ImageSubresourceRange {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
                         base_mip_level: 0,
@@ -221,9 +277,9 @@ impl Swapchain {
             swapchain,
             images,
             views,
-            format: format.format,
-            extent,
-            transfer_src,
+            format: plan.format.format,
+            extent: plan.extent,
+            transfer_src: plan.transfer_src,
         }
     }
 }
