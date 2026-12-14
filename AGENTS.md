@@ -40,6 +40,18 @@ the full suite is the final confirmation, not the edit loop.
 - Scene shaders write three colour outputs: colour, velocity and the surface encoding (`surface_encode`, `lighting.wgsl`). Shadow passes are depth-only: check `ctx.pass()`. Alpha-blended geometry belongs to `ScenePass::Transparent` (after sky and fog; write no velocity or surface). LoD crossfades are opaque: mesh and impostor both draw in the main pass and split pixels with `lod_dither` (`lighting.wgsl`), never by alpha. Call `lighting_begin` before `lighting_eval`.
 - Checks: `cargo run --release --bin scene_check` (per-feature and preset images, CPU references) and `cargo run --release --bin world_check` (culling, LOD and instancing).
 
+## Media
+
+- `dream::media` (feature `media`, off by default; `cargo check --features media`): still images, video and audio through external FFmpeg processes. `VideoPlayer` and `Image::upload` hand frames to Dream as GPU textures. Source: `src/media/`.
+- Needs `ffmpeg` and `ffprobe`, found in this order:
+  1. `DREAM_FFMPEG` and `DREAM_FFPROBE` (file paths)
+  2. `DREAM_FFMPEG_DIR` (a folder containing both)
+  3. an `ffmpeg/` folder next to the executable, then the executable's folder
+  4. `PATH`
+
+  To skip discovery, pass paths to `Tools::from_paths`.
+- Tests: `cargo test --features media media` (unit), and `cargo test --features media --test media_player` (plus `media_alloc`, `media_perf`). Tests that need FFmpeg skip when it is absent.
+
 ## Profiling
 
 - `cargo run --release --bin bedframe_bench -- --apps --unicode` — CPU frame-build timings, allocation counts, cache pressure, animated controls, and editor workloads at 1x/2x. No Vulkan renderer; requested Rust heap and process working set are separate measurements. Portable Unicode workloads without registered script fonts intentionally hide unsupported clusters.

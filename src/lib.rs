@@ -7,6 +7,8 @@ pub mod fsr3;
 pub mod gfx;
 pub mod impostor;
 pub mod lighting;
+#[cfg(feature = "media")]
+pub mod media;
 pub mod memory;
 pub mod model;
 pub mod png;
