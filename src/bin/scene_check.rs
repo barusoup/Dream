@@ -2291,6 +2291,9 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
     if only == Some("view_clouds") {
         return view_clouds::run(&mut renderer, &mut models, &lighting, &ctx, &window);
     }
+    if only == Some("clouds_timing") {
+        return view_clouds::run_timing(&mut renderer, &mut models, &lighting, &ctx, &window);
+    }
     let mut objects = build_scene(&ctx);
     objects.push(blend_probe(&ctx, BlendProbe::Quad));
     objects.push(blend_probe(&ctx, BlendProbe::Sphere));
@@ -2791,7 +2794,7 @@ fn main() {
     let names: Vec<&str> = CASES
         .iter()
         .map(|case| case.name)
-        .chain(["rt", "view_clouds"])
+        .chain(["rt", "view_clouds", "clouds_timing"])
         .collect();
     let only = match args.iter().position(|arg| arg == "--only") {
         Some(index) => match args.get(index + 1) {

@@ -36,6 +36,8 @@ struct Run {
     captures: Vec<(usize, Vec<u8>)>,
     depth: (Vec<u8>, u32, u32),
     post_ms: Vec<f32>,
+    /// Mean GPU ms per pass label over the sampled frames (see `run_frames`).
+    pass_ms: Vec<(&'static str, f64)>,
 }
 
 /// Depth of pixel (x, y) from a depth dump (raw, top row first).
@@ -116,7 +118,11 @@ fn run_frames(
         captures: Vec::new(),
         depth: (Vec::new(), 0, 0),
         post_ms: Vec::new(),
+        pass_ms: Vec::new(),
     };
+    let mut pass_acc: std::collections::HashMap<&'static str, (f64, u64)> =
+        std::collections::HashMap::new();
+    let mut pass_order: Vec<&'static str> = Vec::new();
     for frame_index in 0..frames {
         if reset_each {
             renderer.reset_history();
@@ -150,10 +156,30 @@ fn run_frames(
             })
             .expect("render scene frame");
         out.post_ms.push(renderer.post_gpu_ms());
+        // Per-pass breakdown, sampled like the post total: every frame after
+        // warm-up contributes its last completed timings (labels repeat across
+        // slots, so accumulate by label rather than by position).
+        if frame_index >= 8 {
+            for (label, ms) in renderer.pass_gpu_ms() {
+                let entry = pass_acc.entry(label).or_insert_with(|| {
+                    pass_order.push(label);
+                    (0.0, 0)
+                });
+                entry.0 += f64::from(ms);
+                entry.1 += 1;
+            }
+        }
         if captures.contains(&frame_index) {
             out.captures.push((frame_index, renderer.capture_rgba8().0));
         }
     }
+    out.pass_ms = pass_order
+        .iter()
+        .map(|label| {
+            let (sum, n) = pass_acc[label];
+            (*label, sum / n.max(1) as f64)
+        })
+        .collect();
     out.depth = renderer.capture_depth_f32();
     out
 }
@@ -779,6 +805,16 @@ fn check_timing(
                     "clouds_timing: {w}x{h} {view} clouds {name}: post_gpu_ms {:.3} (mean of the last 60 frames)",
                     recent_post_ms(&run, 60)
                 );
+                let shown: Vec<String> = run
+                    .pass_ms
+                    .iter()
+                    .filter(|(_, ms)| *ms > 0.0015)
+                    .map(|(label, ms)| format!("{label} {ms:.3}"))
+                    .collect();
+                println!(
+                    "clouds_timing_pass: {w}x{h} {view} clouds {name}: {}",
+                    shown.join(", ")
+                );
             }
         }
         if (w, h) != (W, H) {
@@ -786,6 +822,18 @@ fn check_timing(
             renderer.resize(PhysicalSize::new(W, H));
         }
     }
+}
+
+/// Run only the timing check (a fast iteration loop for cloud costs).
+pub(super) fn run_timing(
+    renderer: &mut Renderer,
+    models: &mut ModelRenderer,
+    lighting: &Lighting,
+    ctx: &Arc<GpuContext>,
+    window: &winit::window::Window,
+) -> bool {
+    check_timing(renderer, models, lighting, ctx, window);
+    true
 }
 
 /// Run every view-cloud check. Returns false when a gated check fails.
