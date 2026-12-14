@@ -322,8 +322,17 @@ fn is_negative_bits(x: f32) -> bool {
     x.to_bits() >= 0x8000_0000
 }
 
-fn rasterize_compiled(glyph: &CompiledGlyph, scale: f32) -> (fontdue::Metrics, Vec<u8>) {
-    let bounds = glyph.bounds.scale(scale);
+/// `shift_x` moves the outline right by a fraction of a pixel (`0.0..1.0`)
+/// before rasterizing: text layout keeps fractional pen positions and asks
+/// for the glyph pre-shifted into one of a few sub-pixel bins, so letter
+/// spacing follows the font's real advances instead of whole pixels.
+fn rasterize_compiled(
+    glyph: &CompiledGlyph,
+    scale: f32,
+    shift_x: f32,
+) -> (fontdue::Metrics, Vec<u8>) {
+    let mut bounds = glyph.bounds.scale(scale);
+    bounds.xmin += shift_x;
     let mut offset_x = fract_signed(bounds.xmin);
     let mut offset_y = fract_signed(1.0 - fract_signed(bounds.height) - fract_signed(bounds.ymin));
     if is_negative_bits(offset_x) {
@@ -608,7 +617,7 @@ impl LazyFont {
         } else {
             f32::from(self.non_ascii_glyph(ch).1)
         };
-        (adv * (px / self.units_per_em)).round()
+        adv * (px / self.units_per_em)
     }
 
     pub fn kern(&self, left: char, right: char, px: f32) -> f32 {
@@ -623,7 +632,7 @@ impl LazyFont {
             return if units == 0 {
                 0.0
             } else {
-                (f32::from(units) * (px / self.units_per_em)).round()
+                f32::from(units) * (px / self.units_per_em)
             };
         }
         let first_id = self.glyph_index(left);
@@ -644,7 +653,7 @@ impl LazyFont {
         }
         let key = (u32::from(first_id) << 16) | u32::from(second_id);
         if let Some(&units) = self.kern_cache.lock().unwrap().get(&key) {
-            return (f32::from(units) * (px / self.units_per_em)).round();
+            return f32::from(units) * (px / self.units_per_em);
         }
         let Ok(face) = Face::parse(&self.data, 0) else {
             return 0.0;
@@ -676,7 +685,7 @@ impl LazyFont {
             cache.clear();
         }
         cache.insert(key, units);
-        (f32::from(units) * (px / self.units_per_em)).round()
+        f32::from(units) * (px / self.units_per_em)
     }
 
     fn build_ascii_kern_table(&self) -> Option<Box<[i16; 128 * 128]>> {
@@ -746,7 +755,14 @@ impl LazyFont {
         Some(table)
     }
 
-    pub fn rasterize(&self, ch: char, px: f32) -> (fontdue::Metrics, Vec<u8>) {
+    /// Rasterize `ch` at `px` with the outline moved right by `shift_x`
+    /// pixels (`0.0..1.0`), for sub-pixel glyph positioning.
+    pub fn rasterize_shifted(
+        &self,
+        ch: char,
+        px: f32,
+        shift_x: f32,
+    ) -> (fontdue::Metrics, Vec<u8>) {
         if px <= 0.0 || !px.is_finite() {
             return (fontdue::Metrics::default(), Vec::new());
         }
@@ -773,7 +789,7 @@ impl LazyFont {
             }
         };
         let scale = px / self.units_per_em;
-        rasterize_compiled(&compiled, scale)
+        rasterize_compiled(&compiled, scale, shift_x.clamp(0.0, 0.999))
     }
 
     /// Address of the font's byte storage, so tests can tell borrowed from owned.
@@ -813,7 +829,7 @@ mod tests {
             let units = face
                 .glyph_hor_advance(GlyphId(gid))
                 .unwrap_or(default_advance);
-            let expected_adv = (f32::from(units) * (16.0 / units_per_em)).round();
+            let expected_adv = f32::from(units) * (16.0 / units_per_em);
             // Twice: the first call fills the cache, the second reads it.
             for pass in 0..2 {
                 assert_eq!(

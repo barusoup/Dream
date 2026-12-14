@@ -230,9 +230,11 @@ impl Font {
         }
     }
 
-    /// Horizontal advance for one character, rounded to whole pixels. Glyph
-    /// bitmaps are rasterized at a zero sub-pixel offset, so the pen must stay
-    /// on integer pixels or neighbouring letters drift apart and collide.
+    /// Horizontal advance for one character, in (fractional) pixels. Layout
+    /// keeps the pen fractional and draws each glyph from the nearest of
+    /// [`SUBPIXEL_BINS`] pre-shifted rasters, so spacing follows the font's
+    /// own metrics instead of accumulating whole-pixel rounding. Native
+    /// (CoreText) faces still round: their rasters have no sub-pixel bins.
     pub fn advance(&self, ch: char, px: f32) -> f32 {
         match &self.face {
             Face::Portable(font) => font.advance(ch, px),
@@ -245,8 +247,8 @@ impl Font {
         }
     }
 
-    /// Kerning adjustment between two adjacent characters (usually <= 0),
-    /// rounded to whole pixels for the same reason as [`Self::advance`].
+    /// Kerning adjustment between two adjacent characters (usually <= 0), in
+    /// the same units as [`Self::advance`].
     pub fn kern(&self, left: char, right: char, px: f32) -> f32 {
         match &self.face {
             Face::Portable(font) => font.kern(left, right, px),
@@ -280,8 +282,22 @@ impl Font {
     /// Rasterize one character into 8-bit coverage, top-left origin. Whitespace
     /// returns an empty bitmap with its advance.
     pub fn rasterize(&self, ch: char, px: f32) -> (fontdue::Metrics, Vec<u8>) {
+        self.rasterize_shifted(ch, px, 0.0)
+    }
+
+    /// [`Self::rasterize`] with the outline moved right by `shift_x` pixels
+    /// (`0.0..1.0`): the sub-pixel bin a laid-out glyph lands in. Native
+    /// faces ignore the shift and keep whole-pixel advances.
+    pub fn rasterize_shifted(
+        &self,
+        ch: char,
+        px: f32,
+        shift_x: f32,
+    ) -> (fontdue::Metrics, Vec<u8>) {
+        #[cfg(not(target_os = "macos"))]
+        let _ = &shift_x;
         match &self.face {
-            Face::Portable(font) => font.rasterize(ch, px),
+            Face::Portable(font) => font.rasterize_shifted(ch, px, shift_x),
             #[cfg(target_os = "macos")]
             Face::Native(face) => {
                 let Some(gid) = face.glyph_id(ch) else {
@@ -530,6 +546,35 @@ struct GlyphKey {
     ch: char,
     /// Size quantized to 1/8 px: collapses float keys without visible aliasing.
     px_eighth: u32,
+    /// Horizontal sub-pixel bin, `0..SUBPIXEL_BINS`.
+    sub: u8,
+}
+
+/// Horizontal sub-pixel positions a glyph is rasterized at. Four bins put
+/// every glyph within 1/8 px of its true position, the threshold below which
+/// spacing errors stop being visible, for at most four rasters per glyph.
+pub const SUBPIXEL_BINS: u8 = 4;
+
+/// Split a fractional pen position into the whole pixel it starts in and its
+/// sub-pixel bin; a position that rounds up to the next bin boundary moves to
+/// the next whole pixel at bin 0.
+#[inline]
+pub fn subpixel_split(x: f32) -> (f32, u8) {
+    let whole = x.floor();
+    let bin = ((x - whole) * SUBPIXEL_BINS as f32).round() as u8;
+    if bin >= SUBPIXEL_BINS {
+        (whole + 1.0, 0)
+    } else {
+        (whole, bin)
+    }
+}
+
+/// Hot ASCII table size: one slot per (character, sub-pixel bin).
+const ASCII_SLOTS: usize = 128 * SUBPIXEL_BINS as usize;
+
+#[inline]
+fn ascii_slot(ch: char, sub: u8) -> usize {
+    (ch as usize) * SUBPIXEL_BINS as usize + sub as usize
 }
 
 /// Rasterized glyph cache bound to one [`Atlas`].
@@ -539,7 +584,7 @@ pub struct GlyphCache {
     glyphs: FxHashMap<GlyphKey, (Glyph, u64)>,
     /// Hot direct-indexed ASCII table for the most recent `(FontId, px_eighth)`.
     ascii_key: Option<(FontId, u32)>,
-    ascii_slots: [Option<Glyph>; 128],
+    ascii_slots: [Option<Glyph>; ASCII_SLOTS],
     /// Native glyphs keyed (face identity, glyph id, canonical px).
     #[cfg(target_os = "macos")]
     native_glyphs: FxHashMap<(u64, u16, u32), (Glyph, u64)>,
@@ -563,7 +608,7 @@ impl GlyphCache {
             atlas,
             glyphs: FxHashMap::default(),
             ascii_key: None,
-            ascii_slots: [None; 128],
+            ascii_slots: [None; ASCII_SLOTS],
             #[cfg(target_os = "macos")]
             native_glyphs: FxHashMap::default(),
             tick: 0,
@@ -629,7 +674,7 @@ impl GlyphCache {
         self.atlas.reset();
         self.glyphs.clear();
         self.ascii_key = None;
-        self.ascii_slots = [None; 128];
+        self.ascii_slots = [None; ASCII_SLOTS];
         #[cfg(target_os = "macos")]
         self.native_glyphs.clear();
         self.last_epoch = self.atlas.epoch();
@@ -652,7 +697,7 @@ impl GlyphCache {
             self.last_epoch = epoch;
             self.glyphs.clear();
             self.ascii_key = None;
-            self.ascii_slots = [None; 128];
+            self.ascii_slots = [None; ASCII_SLOTS];
             #[cfg(target_os = "macos")]
             self.native_glyphs.clear();
             return true;
@@ -677,6 +722,14 @@ impl GlyphCache {
     /// Oversized, invalid or unaffordable glyphs yield an invisible
     /// placeholder rather than a panic — and are not cached.
     pub fn glyph(&mut self, fonts: &Fonts, font: FontId, ch: char, px: f32) -> Glyph {
+        self.glyph_at(fonts, font, ch, px, 0)
+    }
+
+    /// [`Self::glyph`] rasterized at horizontal sub-pixel bin `sub`
+    /// (`0..SUBPIXEL_BINS`, see [`subpixel_split`]). The glyph's `x_offset`
+    /// already includes the shift, so it draws at the whole-pixel pen.
+    pub fn glyph_at(&mut self, fonts: &Fonts, font: FontId, ch: char, px: f32, sub: u8) -> Glyph {
+        let sub = sub.min(SUBPIXEL_BINS - 1);
         // Canonicalize to the same 1/8 px the key uses: the raster itself
         // must not depend on which fractional size was asked first.
         let px = if px.is_finite() && px > 0.0 {
@@ -689,7 +742,7 @@ impl GlyphCache {
         self.tick += 1;
         if is_ascii
             && self.ascii_key == Some((font, px_eighth))
-            && let Some(glyph) = self.ascii_slots[ch as usize]
+            && let Some(glyph) = self.ascii_slots[ascii_slot(ch, sub)]
         {
             return glyph;
         }
@@ -697,15 +750,16 @@ impl GlyphCache {
             font,
             ch,
             px_eighth,
+            sub,
         };
         if let Some(&mut (glyph, ref mut tick)) = self.glyphs.get_mut(&key) {
             *tick = self.tick;
             if is_ascii {
                 if self.ascii_key != Some((font, px_eighth)) {
                     self.ascii_key = Some((font, px_eighth));
-                    self.ascii_slots = [None; 128];
+                    self.ascii_slots = [None; ASCII_SLOTS];
                 }
-                self.ascii_slots[ch as usize] = Some(glyph);
+                self.ascii_slots[ascii_slot(ch, sub)] = Some(glyph);
             }
             return glyph;
         }
@@ -723,7 +777,8 @@ impl GlyphCache {
             return Self::empty(face.advance(ch, px), 0.0);
         }
         self.rasterizations += 1;
-        let (metrics, coverage) = face.rasterize(ch, px);
+        let shift = f32::from(sub) / f32::from(SUBPIXEL_BINS);
+        let (metrics, coverage) = face.rasterize_shifted(ch, px, shift);
         let width = metrics.width as u32;
         let height = metrics.height as u32;
         // Skip inserting 0x0 glyphs (whitespace) into the atlas so blank
@@ -764,16 +819,16 @@ impl GlyphCache {
         {
             self.glyphs.remove(&eldest);
             if self.ascii_key == Some((eldest.font, eldest.px_eighth)) && (eldest.ch as u32) < 128 {
-                self.ascii_slots[eldest.ch as usize] = None;
+                self.ascii_slots[ascii_slot(eldest.ch, eldest.sub)] = None;
             }
         }
         self.glyphs.insert(key, (glyph, self.tick));
         if is_ascii {
             if self.ascii_key != Some((font, px_eighth)) {
                 self.ascii_key = Some((font, px_eighth));
-                self.ascii_slots = [None; 128];
+                self.ascii_slots = [None; ASCII_SLOTS];
             }
-            self.ascii_slots[ch as usize] = Some(glyph);
+            self.ascii_slots[ascii_slot(ch, sub)] = Some(glyph);
         }
         glyph
     }
@@ -1100,10 +1155,11 @@ pub fn layout(
                 .unwrap_or(0.0);
             stops.push((pen_x + kern, byte));
             if stored != ' ' {
-                let glyph = cache.glyph(fonts, font, stored, px);
+                let (whole, sub) = subpixel_split(pen_x + kern);
+                let glyph = cache.glyph_at(fonts, font, stored, px, sub);
                 glyphs.push(PositionedGlyph {
                     glyph,
-                    x: pen_x + kern + glyph.x_offset,
+                    x: whole + glyph.x_offset,
                     y: baseline + glyph.y_offset,
                     ch: stored,
                 });
@@ -1275,10 +1331,11 @@ pub fn layout(
                 // the primary font: metrics and ink must agree, or a
                 // registered role face advances like itself and draws
                 // someone else's glyphs.
-                let glyph = cache.glyph(fonts, face, ch, px);
+                let (whole, sub) = subpixel_split(pen_x + kern);
+                let glyph = cache.glyph_at(fonts, face, ch, px, sub);
                 out.glyphs.push(PositionedGlyph {
                     glyph,
-                    x: pen_x + kern + glyph.x_offset,
+                    x: whole + glyph.x_offset,
                     y: baseline + glyph.y_offset,
                     ch,
                 });
@@ -1629,6 +1686,51 @@ mod tests {
     }
 
     #[test]
+    fn subpixel_split_rounds_to_the_nearest_bin() {
+        assert_eq!(subpixel_split(3.0), (3.0, 0));
+        assert_eq!(subpixel_split(3.26), (3.0, 1));
+        assert_eq!(subpixel_split(3.5), (3.0, 2));
+        assert_eq!(subpixel_split(3.74), (3.0, 3));
+        // Past the last bin's midpoint: the next whole pixel, bin 0.
+        assert_eq!(subpixel_split(3.9), (4.0, 0));
+        assert_eq!(subpixel_split(-0.3), (-1.0, 3));
+    }
+
+    /// Sub-pixel bins rasterize distinct, shifted coverage and are cached
+    /// separately; the glyph's own offset never moves with the bin.
+    #[test]
+    fn subpixel_glyphs_are_shifted_rasters() {
+        let fonts = test_font();
+        let mut cache = cache();
+        let g0 = cache.glyph_at(&fonts, FontId(0), 'l', 16.0, 0);
+        let g2 = cache.glyph_at(&fonts, FontId(0), 'l', 16.0, 2);
+        assert_ne!(g0.region, g2.region, "each bin is its own raster");
+        assert!(g2.width >= g0.width);
+        let before = cache.rasterizations();
+        let again = cache.glyph_at(&fonts, FontId(0), 'l', 16.0, 2);
+        assert_eq!(again.region, g2.region);
+        assert_eq!(cache.rasterizations(), before, "bins are cached");
+    }
+
+    /// Laid-out text keeps the font's fractional advances: ten 'i's are ten
+    /// real advances wide, not ten rounded ones.
+    #[test]
+    fn layout_keeps_fractional_advances() {
+        let fonts = test_font();
+        let mut cache = cache();
+        let adv = fonts.get(FontId(0)).advance('i', 15.0);
+        let layout = layout(
+            &fonts,
+            &mut cache,
+            FontId(0),
+            15.0,
+            "iiiiiiiiii",
+            LayoutOptions::default(),
+        );
+        assert!((layout.width - adv * 10.0).abs() < 0.01);
+    }
+
+    #[test]
     fn tabs_and_spaces_advance() {
         let fonts = test_font();
         let mut cache = cache();
@@ -1641,7 +1743,11 @@ mod tests {
             LayoutOptions::default(),
         );
         assert_eq!(layout.glyphs.len(), 2, "tab produces no ink");
-        assert!(layout.glyphs[1].x > layout.glyphs[0].x + 16.0);
+        // 'b' starts at the first tab stop: four space widths in.
+        let stop = fonts.get(FontId(0)).advance(' ', 16.0) * 4.0;
+        let b_pen = layout.stops.iter().find(|s| s.1 == 2).expect("b stop").0;
+        assert!((b_pen - stop).abs() < 0.01, "b pen {b_pen} vs stop {stop}");
+        assert!(layout.glyphs[1].x > layout.glyphs[0].x + stop - 2.0);
     }
 
     /// A tab is not a fixed four-space advance: it lands the pen on the next
@@ -1661,13 +1767,13 @@ mod tests {
                 text,
                 Default::default(),
             );
-            let b = layout.glyphs.last().expect("b glyph");
-            // The pen position (x minus the bitmap bearing) must sit exactly
-            // on a tab stop.
-            let pen = b.x - b.glyph.x_offset;
+            // The pen position of the last character must sit exactly on a
+            // tab stop. Glyph x is whole-pixel (its sub-pixel part lives in
+            // the raster), so read the fractional caret stop instead.
+            let pen = layout.stops[layout.stops.len() - 2].0;
             let rem = pen % stop;
             assert!(
-                rem < 0.51 || rem > stop - 0.51,
+                rem < 0.01 || rem > stop - 0.01,
                 "{text:?}: pen {pen} is not on a {stop} tab stop"
             );
         }
