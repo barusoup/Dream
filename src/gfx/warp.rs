@@ -194,6 +194,7 @@ impl Drop for FrameWarp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::{Vec2, Vec3, Vec4};
 
     #[test]
     fn frame_warp_params_block_matches_wgsl_layout() {
@@ -202,5 +203,381 @@ mod tests {
         assert_eq!(std::mem::offset_of!(WarpParams, src_clip_from_world), 48);
         assert_eq!(std::mem::offset_of!(WarpParams, params), 48 + 6 * 64);
         assert_eq!(std::mem::offset_of!(WarpParams, fill), 48 + 6 * 64 + 16);
+    }
+
+    // --- CPU reference of warp.wgsl (extrapolation off, history unused). ---
+    // Mirrors depth_texel/world_at/project_uv/warp/solve and the two-seed
+    // choice in main, over a synthetic depth field: a back plane at z = -20
+    // with a box face at z = -5 in front of it, seen by a camera at the
+    // origin looking down -Z, so depth texels are exact analytic values.
+
+    const RW: usize = 96;
+    const RH: usize = 72;
+    const BOX_HALF: f32 = 1.2;
+    const BOX_Z: f32 = -5.0;
+    const PLANE_Z: f32 = -20.0;
+
+    fn ref_projection() -> Mat4 {
+        Mat4::perspective_rh(70f32.to_radians(), RW as f32 / RH as f32, 0.1, 100.0)
+    }
+
+    fn ref_vp(position: Vec3, forward: Vec3) -> Mat4 {
+        ref_projection() * Mat4::look_to_rh(position, forward, Vec3::Y)
+    }
+
+    fn ref_ray(inv_vp: Mat4, uv: Vec2) -> (Vec3, Vec3) {
+        let ndc = uv * 2.0 - Vec2::ONE;
+        let a = inv_vp * Vec4::new(ndc.x, ndc.y, 0.0, 1.0);
+        let b = inv_vp * Vec4::new(ndc.x, ndc.y, 1.0, 1.0);
+        let (a, b) = (a.truncate() / a.w, b.truncate() / b.w);
+        (a, (b - a).normalize())
+    }
+
+    /// Nearest of the back plane and the box face along the ray.
+    fn ref_intersect(origin: Vec3, dir: Vec3) -> Option<(f32, Vec3, bool)> {
+        let plane = |z: f32| (z - origin.z) / dir.z;
+        let tp = plane(PLANE_Z);
+        let mut best = (tp, origin + dir * tp, false);
+        let tb = plane(BOX_Z);
+        if tb > 0.0 {
+            let p = origin + dir * tb;
+            if p.x.abs() <= BOX_HALF && p.y.abs() <= BOX_HALF {
+                best = (tb, p, true);
+            }
+        }
+        (best.0 > 0.0).then_some(best)
+    }
+
+    fn ref_depth_of(vp: Mat4, point: Vec3) -> f32 {
+        let c = vp * point.extend(1.0);
+        c.z / c.w
+    }
+
+    fn ref_project(vp: Mat4, point: Vec3) -> Vec2 {
+        let c = vp * point.extend(1.0);
+        (c.truncate() / c.w).truncate() * 0.5 + Vec2::splat(0.5)
+    }
+
+    /// The synthetic scene's depth texels for the source camera.
+    fn ref_depth_field(src_pos: Vec3, src_vp: Mat4) -> Vec<f32> {
+        let inv = src_vp.inverse();
+        let mut depth = vec![1.0f32; RW * RH];
+        for j in 0..RH {
+            for i in 0..RW {
+                let uv = Vec2::new((i as f32 + 0.5) / RW as f32, (j as f32 + 0.5) / RH as f32);
+                let (_, dir) = ref_ray(inv, uv);
+                let (_, point, _) = ref_intersect(src_pos, dir).expect("plane hit");
+                depth[j * RW + i] = ref_depth_of(src_vp, point);
+            }
+        }
+        depth
+    }
+
+    #[derive(Clone, Copy)]
+    struct RefSolve {
+        p: Vec2,
+        depth: f32,
+        err: f32,
+    }
+
+    struct RefWarp {
+        depth: Vec<f32>,
+        src_vp: Mat4,
+        src_inv: Mat4,
+        dst_vp: Mat4,
+        dst_inv: Mat4,
+        iterations: u32,
+        tolerance: f32,
+        search_texels: f32,
+        jitter: Vec2,
+    }
+
+    impl RefWarp {
+        fn depth_at(&self, uv: Vec2) -> f32 {
+            let t = uv * Vec2::new(RW as f32, RH as f32) - 0.5 - self.jitter;
+            let x = t.x.round().clamp(0.0, (RW - 1) as f32) as usize;
+            let y = t.y.round().clamp(0.0, (RH - 1) as f32) as usize;
+            self.depth[y * RW + x]
+        }
+
+        fn world_at(&self, uv: Vec2, depth: f32) -> Vec3 {
+            let h = self.src_inv * Vec4::new(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth, 1.0);
+            h.truncate() / h.w
+        }
+
+        fn project_uv(m: Mat4, world: Vec3) -> (Vec2, bool) {
+            let c = m * world.extend(1.0);
+            let w = c.w.max(1e-6);
+            (Vec2::new(c.x / w, c.y / w) * 0.5 + 0.5, c.w > 1e-6)
+        }
+
+        /// warp(p) with extrapolate = 0.
+        fn warp(&self, p: Vec2) -> (Vec2, f32, bool) {
+            let d = self.depth_at(p);
+            let world = self.world_at(p, d);
+            let (uv, front) = Self::project_uv(self.dst_vp, world);
+            (uv, d, front)
+        }
+
+        fn solve(&self, q: Vec2, seed: Vec2) -> RefSolve {
+            let out = Vec2::new(RW as f32, RH as f32);
+            let mut s = RefSolve {
+                p: seed,
+                depth: 1.0,
+                err: 1e9,
+            };
+            let mut done = false;
+            for i in 0..self.iterations {
+                let (uv, d, front) = self.warp(s.p);
+                s.depth = d;
+                if !front {
+                    s.err = 1e9;
+                    done = true;
+                    break;
+                }
+                let e = q - uv;
+                s.err = (e * out).length();
+                if s.err < self.tolerance * 0.25 {
+                    done = true;
+                    break;
+                }
+                s.p += e * if i > 3 { 0.7 } else { 1.0 };
+            }
+            if !done {
+                let (uv, d, front) = self.warp(s.p);
+                s.depth = d;
+                s.err = if front {
+                    ((q - uv) * out).length()
+                } else {
+                    1e9
+                };
+            }
+            s
+        }
+
+        fn dst_direction(&self, q: Vec2) -> Vec3 {
+            let ndc = q * 2.0 - Vec2::ONE;
+            let a = self.dst_inv * Vec4::new(ndc.x, ndc.y, 0.0, 1.0);
+            let b = self.dst_inv * Vec4::new(ndc.x, ndc.y, 1.0, 1.0);
+            ((b.truncate() / b.w) - (a.truncate() / a.w)).normalize()
+        }
+
+        fn infinity_uv(&self, dir: Vec3) -> (Vec2, bool) {
+            let c = self.src_vp * dir.extend(0.0);
+            let w = c.w.max(1e-6);
+            (Vec2::new(c.x / w, c.y / w) * 0.5 + 0.5, c.w > 1e-6)
+        }
+
+        /// The shader's two-seed choice; returns the chosen source uv and
+        /// whether it converged (confidence 1 in the shader's terms).
+        fn solve_pixel(&self, q: Vec2) -> (Vec2, bool) {
+            let dir = self.dst_direction(q);
+            let (inf, inf_front) = self.infinity_uv(dir);
+            let a = self.solve(q, if inf_front { inf } else { q });
+            let r = self.search_texels / RW as f32;
+            let ry = self.search_texels / (RH as f32);
+            let mut near_d = 1.0f32;
+            for dj in -1..=1 {
+                for di in -1..=1 {
+                    near_d =
+                        near_d.min(self.depth_at(a.p + Vec2::new(di as f32 * r, dj as f32 * ry)));
+                }
+            }
+            let mut seed_b = a.p;
+            if near_d < 1.0 {
+                let ndc = q * 2.0 - Vec2::ONE;
+                let n0 = self.dst_inv * Vec4::new(ndc.x, ndc.y, 0.0, 1.0);
+                let origin = n0.truncate() / n0.w;
+                let guess = self.world_at(a.p, near_d);
+                let dist = guess.distance(origin);
+                let (s_uv, front) = Self::project_uv(self.src_vp, origin + dir * dist);
+                if front {
+                    seed_b = s_uv;
+                }
+            }
+            let b = self.solve(q, seed_b);
+            let a_ok = a.err < self.tolerance;
+            let b_ok = b.err < self.tolerance;
+            let mut chosen = a;
+            let mut converged = true;
+            if a_ok && b_ok {
+                if b.depth < a.depth {
+                    chosen = b;
+                }
+            } else if b_ok {
+                chosen = b;
+            } else if !a_ok {
+                if b.depth > a.depth {
+                    chosen = b;
+                }
+                converged = false;
+            }
+            (chosen.p, converged)
+        }
+    }
+
+    fn ref_warp(src_pos: Vec3, src_dir: Vec3, dst_pos: Vec3, dst_dir: Vec3) -> RefWarp {
+        let src_vp = ref_vp(src_pos, src_dir);
+        RefWarp {
+            depth: ref_depth_field(src_pos, src_vp),
+            src_inv: src_vp.inverse(),
+            src_vp,
+            dst_vp: ref_vp(dst_pos, dst_dir),
+            dst_inv: ref_vp(dst_pos, dst_dir).inverse(),
+            iterations: 6,
+            tolerance: 0.75,
+            search_texels: 2.0,
+            jitter: Vec2::ZERO,
+        }
+    }
+
+    fn out_uv(i: usize, j: usize) -> Vec2 {
+        Vec2::new((i as f32 + 0.5) / RW as f32, (j as f32 + 0.5) / RH as f32)
+    }
+
+    #[test]
+    fn frame_warp_cpu_identity_latch_maps_every_pixel_to_itself() {
+        let w = ref_warp(Vec3::ZERO, Vec3::NEG_Z, Vec3::ZERO, Vec3::NEG_Z);
+        let mut max_err_px = 0.0f32;
+        let mut converged = 0usize;
+        for j in 0..RH {
+            for i in 0..RW {
+                let q = out_uv(i, j);
+                let (p, ok) = w.solve_pixel(q);
+                max_err_px = max_err_px.max((p - q).x.abs() * RW as f32);
+                max_err_px = max_err_px.max((p - q).y.abs() * RH as f32);
+                converged += usize::from(ok);
+            }
+        }
+        assert_eq!(
+            converged,
+            RW * RH,
+            "identity latch must converge everywhere"
+        );
+        assert!(
+            max_err_px < 0.05,
+            "identity latch moved a pixel by {max_err_px}px"
+        );
+    }
+
+    #[test]
+    fn frame_warp_cpu_yaw_matches_rotation_homography() {
+        // Latched camera yawed 3 degrees from the rendered one, same centre:
+        // every depth must land on the rotation homography.
+        let yaw = (-90.0f32 + 3.0).to_radians();
+        let dir = Vec3::new(yaw.cos(), 0.0, yaw.sin());
+        let w = ref_warp(Vec3::ZERO, Vec3::NEG_Z, Vec3::ZERO, dir);
+        let mut checked = 0usize;
+        let mut max_err_px = 0.0f32;
+        for j in 2..RH - 2 {
+            for i in 2..RW - 2 {
+                let q = out_uv(i, j);
+                let expected = w.infinity_uv(w.dst_direction(q)).0;
+                if expected.x < 0.02 || expected.x > 0.98 || expected.y < 0.02 || expected.y > 0.98
+                {
+                    continue;
+                }
+                let (p, ok) = w.solve_pixel(q);
+                assert!(ok, "yaw solve did not converge at {q}");
+                let err = ((p - expected) * Vec2::new(RW as f32, RH as f32)).length();
+                max_err_px = max_err_px.max(err);
+                checked += 1;
+            }
+        }
+        assert!(checked > 5000, "checked only {checked} pixels");
+        assert!(
+            max_err_px < 1.0,
+            "yaw solve off the homography by {max_err_px}px"
+        );
+    }
+
+    #[test]
+    fn frame_warp_cpu_strafe_parallax_and_disocclusion() {
+        let dst_pos = Vec3::new(0.3, 0.0, 0.0);
+        let w = ref_warp(Vec3::ZERO, Vec3::NEG_Z, dst_pos, Vec3::NEG_Z);
+        // Analytic classification per output pixel: occluded from the
+        // rendered camera if its ray meets other geometry first.
+        let mut occluded = vec![false; RW * RH];
+        let mut on_box = vec![false; RW * RH];
+        let mut expected = vec![Vec2::ZERO; RW * RH];
+        for j in 0..RH {
+            for i in 0..RW {
+                let q = out_uv(i, j);
+                let (_, ray) = ref_ray(w.dst_inv, q);
+                let (_, point, box_hit) = ref_intersect(dst_pos, ray).expect("plane hit");
+                let (_, first_point, _) =
+                    ref_intersect(Vec3::ZERO, point.normalize()).expect("plane hit");
+                occluded[j * RW + i] = (first_point - point).length() > 1e-3;
+                on_box[j * RW + i] = box_hit;
+                expected[j * RW + i] = ref_project(w.src_vp, point);
+            }
+        }
+        let interior = |i: usize, j: usize| {
+            i > 0 && j > 0 && i + 1 < RW && j + 1 < RH && {
+                let v = occluded[j * RW + i];
+                occluded[j * RW + i - 1] == v
+                    && occluded[j * RW + i + 1] == v
+                    && occluded[(j - 1) * RW + i] == v
+                    && occluded[(j + 1) * RW + i] == v
+            }
+        };
+        let mut visible = 0usize;
+        let mut visible_bad = 0usize;
+        let mut max_err_px = 0.0f32;
+        let mut disoccluded = 0usize;
+        let mut disoccluded_interior_converged = 0usize;
+        let mut box_shift = Vec2::ZERO;
+        let mut plane_shift = Vec2::ZERO;
+        for j in 0..RH {
+            for i in 0..RW {
+                let q = out_uv(i, j);
+                let (p, ok) = w.solve_pixel(q);
+                let idx = j * RW + i;
+                if occluded[idx] {
+                    disoccluded += 1;
+                    // Pixels on the strip boundary may legitimately converge
+                    // onto the box-edge texel (within tolerance there); the
+                    // strip interior must not.
+                    if ok && interior(i, j) {
+                        disoccluded_interior_converged += 1;
+                    }
+                } else {
+                    visible += 1;
+                    let err = ((p - expected[idx]) * Vec2::new(RW as f32, RH as f32)).length();
+                    max_err_px = max_err_px.max(err);
+                    if interior(i, j) && (!ok || err > 1.5) {
+                        visible_bad += 1;
+                    }
+                    // Parallax samples: the box at the image centre, the
+                    // plane well away from it.
+                    if (i as f32 - RW as f32 / 2.0).abs() < 2.0
+                        && (j as f32 - RH as f32 / 2.0).abs() < 2.0
+                        && on_box[idx]
+                    {
+                        box_shift = p - q;
+                    }
+                    if i < 8 && (j as f32 - RH as f32 / 2.0).abs() < 2.0 && !on_box[idx] {
+                        plane_shift = p - q;
+                    }
+                }
+            }
+        }
+        assert!(disoccluded > 20, "strafe exposed no disocclusion strip");
+        assert_eq!(
+            disoccluded_interior_converged, 0,
+            "{disoccluded_interior_converged} interior disoccluded pixels claim convergence"
+        );
+        assert!(
+            visible_bad * 100 < visible,
+            "{visible_bad} of {visible} visible pixels unconverged or off by >1.5px (max {max_err_px}px)"
+        );
+        // Parallax: the box (5 m) shifts far more than the plane (20 m) for
+        // the same 0.3 m sideways move, and both shift against the move.
+        let box_px = (box_shift * Vec2::new(RW as f32, RH as f32)).length();
+        let plane_px = (plane_shift * Vec2::new(RW as f32, RH as f32)).length();
+        assert!(
+            box_px > 2.0 * plane_px && plane_px > 0.1,
+            "box shift {box_px}px, plane shift {plane_px}px"
+        );
     }
 }
