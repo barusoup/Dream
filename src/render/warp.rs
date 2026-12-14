@@ -34,6 +34,14 @@ pub struct FrameWarpSettings {
     /// Tint pixels the warp had to fill (disocclusions and off-screen
     /// regions) magenta. Default `false`.
     pub debug_holes: bool,
+    /// Frames of object motion to extrapolate along the velocity buffer
+    /// for the warped frame, `0..=2`. `0` (the default) warps the camera
+    /// only, which is the late-latch behaviour; a fraction such as `0.5`
+    /// also moves dynamic objects half a frame forward. Frame generation
+    /// computes its own factor per generated frame and does not read
+    /// this field; it exists so a single warped frame can be verified
+    /// offline. Default `0`.
+    pub object_extrapolation: f32,
 }
 
 impl Default for FrameWarpSettings {
@@ -44,6 +52,7 @@ impl Default for FrameWarpSettings {
             depth_search_texels: 2.0,
             history_fill: 1.0,
             debug_holes: false,
+            object_extrapolation: 0.0,
         }
     }
 }
@@ -60,6 +69,8 @@ impl FrameWarpSettings {
                 .clamp(0.0, 8.0),
             history_fill: finite(self.history_fill, d.history_fill).clamp(0.0, 1.0),
             debug_holes: self.debug_holes,
+            object_extrapolation: finite(self.object_extrapolation, d.object_extrapolation)
+                .clamp(0.0, 2.0),
         }
     }
 }

@@ -34,7 +34,7 @@ struct WarpParams {
     // valid (0 or 1), z: fixed-point iterations, w: convergence tolerance (px).
     params: vec4<f32>,
     // x: history weight in disocclusions, y: debug view (1 = tint holes),
-    // z: depth-search radius in depth texels, w: unused.
+    // z: depth-search radius in depth texels, w: 1 = tint generated frame.
     fill: vec4<f32>,
 };
 
@@ -235,6 +235,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if W.fill.y > 0.5 && confidence < 0.5 {
         color = mix(color, vec3<f32>(1.0, 0.0, 1.0), 0.5);
+    }
+    if W.fill.w > 0.5 {
+        color = mix(color, vec3<f32>(0.1, 0.75, 0.85), 0.35);
     }
     textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(color, confidence));
 }

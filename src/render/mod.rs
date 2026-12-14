@@ -341,6 +341,7 @@
 mod atmosphere;
 mod clouds;
 mod fog;
+mod frame_gen;
 mod settings;
 mod shadows;
 mod warp;
@@ -360,6 +361,7 @@ pub(crate) use clouds::{
     refresh_offset,
 };
 pub use fog::{FogResolution, FogSettings};
+pub use frame_gen::{FrameGenSettings, FrameGenStats, FramePacing};
 pub use settings::{
     AoSettings, GiSettings, IndirectQuality, OcclusionSettings, RayTracingSettings,
     ReflectionSettings, RenderSettings, ShadowFilter, ShadowSettings, TaaSettings, Tonemap,

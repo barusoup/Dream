@@ -66,6 +66,9 @@ pub(crate) struct WarpCameras {
     /// Frames of object motion to extrapolate: 0 for a camera-only late latch,
     /// a fraction of a frame interval for a generated frame.
     pub extrapolate: f32,
+    /// Tint the whole output cyan (generated-frame verification). Rides in
+    /// `fill.w`, which late-latch warps leave at 0.
+    pub tint_generated: bool,
 }
 
 /// What [`FrameWarp::record_dispatch`] bound for the dispatch, kept so
@@ -205,7 +208,7 @@ impl FrameWarp {
                 settings.history_fill,
                 if settings.debug_holes { 1.0 } else { 0.0 },
                 settings.depth_search_texels,
-                0.0,
+                if cameras.tint_generated { 1.0 } else { 0.0 },
             ],
         };
         let slots = self.params.len();
