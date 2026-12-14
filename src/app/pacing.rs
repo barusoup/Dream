@@ -7,6 +7,14 @@ use std::time::{Duration, Instant};
 const PACE_RESYNC_AFTER: f32 = 0.25;
 
 impl FramePacing {
+    /// A grid with an explicit animation cap and no display rate yet.
+    pub fn with_cap(cap_hz: Option<f32>) -> Self {
+        Self {
+            cap_hz,
+            ..Self::default()
+        }
+    }
+
     /// The rate frames are paced to: the display, the cap, or the lower one.
     pub fn target_hz(&self) -> Option<f32> {
         let valid = |hz: Option<f32>, min: f32| hz.filter(|hz| hz.is_finite() && *hz > min);

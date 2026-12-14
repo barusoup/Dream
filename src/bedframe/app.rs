@@ -48,12 +48,17 @@
 //!   timer thread is shown by calling [`AppWaker::wake`] on a handle from
 //!   [`AppContext::waker`] once the data is stored. A burst of wakes builds
 //!   one frame, and a wake while the window is hidden waits until it shows.
-//! - **Paced animation.** An animation is paced in software to the
-//!   monitor's refresh rate, so the loop sleeps between frames instead of
-//!   blocking inside the driver (some drivers busy-wait in
-//!   `vkAcquireNextImageKHR`/`vkWaitForFences`, which burns a CPU core at
-//!   high refresh rates). [`PresentMode::Fifo`] (the default) adds vsync on
-//!   top, so no frame is ever rendered that the display will not show.
+//! - **Paced animation, capped.** Autonomous animation is paced in software
+//!   so the loop sleeps between frames instead of blocking inside the driver
+//!   (some drivers busy-wait in `vkAcquireNextImageKHR`/`vkWaitForFences`,
+//!   which burns a CPU core at high refresh rates), and capped at
+//!   [`AppOptions::animation_hz_cap`] (120 Hz by default). On a 360 Hz
+//!   display an uncapped fade presents six times the frames for no visible
+//!   difference, and a full-screen UI costs roughly six times the GPU per
+//!   presented frame. Input-driven frames are never paced, so a drag, a
+//!   scroll or a resize still follows the display. [`PresentMode::Fifo`] (the
+//!   default) adds vsync on top, so no frame is rendered that the display will
+//!   not show.
 //! - **Hidden windows cost nothing.** A minimised or occluded window builds
 //!   no frames. On the transition to hidden the runner releases the scene
 //!   resources, trims the renderer's memory and, with
@@ -125,6 +130,20 @@ pub struct AppOptions {
     pub theme: ThemeMode,
     /// Swapchain present mode. Default [`PresentMode::Fifo`] (vsync).
     pub present_mode: PresentMode,
+    /// Highest rate autonomous animation is paced at, in Hz. Default
+    /// `Some(120.0)`.
+    ///
+    /// Frames caused by input (a drag, a scroll, a resize) are never paced:
+    /// they present as soon as they are built, at the display's rate. This cap
+    /// applies only to motion with no input behind it — fades, springs,
+    /// looping indicators, a progress bar — where a higher rate costs
+    /// proportionally more GPU for no visible difference: on a 360 Hz display
+    /// an uncapped fade presents six times the frames of a 60 Hz one for the
+    /// same picture. Use `None`
+    /// to pace animation at the display's refresh rate, or a lower value such
+    /// as `Some(60.0)` for apps whose only motion is slow (a progress bar, a
+    /// clock).
+    pub animation_hz_cap: Option<f32>,
     /// The colour space the UI blends in. Default [`UiBlend::default`].
     pub ui_blend: UiBlend,
     /// Return the process working set to the OS while the app is quiet and
@@ -150,6 +169,7 @@ impl Default for AppOptions {
             resizable: true,
             theme: ThemeMode::System,
             present_mode: PresentMode::Fifo,
+            animation_hz_cap: Some(120.0),
             ui_blend: UiBlend::default(),
             idle_trim: true,
             gpu_preference: GpuPreference::HighPerformance,
@@ -170,6 +190,13 @@ impl AppOptions {
     /// Set the logical inner size.
     pub fn size(mut self, width: f32, height: f32) -> Self {
         self.size = (width, height);
+        self
+    }
+
+    /// Set the autonomous-animation frame-rate cap in Hz (`None` follows the
+    /// display). See [`AppOptions::animation_hz_cap`].
+    pub fn animation_hz_cap(mut self, hz: Option<f32>) -> Self {
+        self.animation_hz_cap = hz;
         self
     }
 
@@ -518,6 +545,10 @@ impl<A: UiApp> Runner<A> {
         exit_at: Option<Instant>,
         proxy: EventLoopProxy<WakeEvent>,
     ) -> Self {
+        // The grid caps autonomous animation (see `AppOptions::animation_hz_cap`);
+        // input-driven frames bypass it entirely, so this never delays a click,
+        // drag or scroll.
+        let pacing = FramePacing::with_cap(options.animation_hz_cap);
         Self {
             options,
             app,
@@ -543,7 +574,7 @@ impl<A: UiApp> Runner<A> {
             dirty: true,
             last_frame: None,
             animating: false,
-            pacing: FramePacing::default(),
+            pacing,
             refresh_cache: None,
             ui_wake: None,
             exit_requested: false,
@@ -1373,6 +1404,11 @@ mod tests {
     fn app_runner_defaults_match_the_spec() {
         let options = AppOptions::default();
         assert_eq!(options.size, (960.0, 640.0));
+        assert_eq!(
+            options.animation_hz_cap,
+            Some(120.0),
+            "autonomous animation is capped unless the app asks otherwise"
+        );
         assert_eq!(options.min_size, None);
         assert!(options.resizable);
         assert!(matches!(options.theme, ThemeMode::System));
@@ -1382,6 +1418,30 @@ mod tests {
         let named = AppOptions::new("Notes").size(800.0, 500.0);
         assert_eq!(named.title, "Notes");
         assert_eq!(named.size, (800.0, 500.0));
+        assert_eq!(named.animation_hz_cap, Some(120.0));
+        assert_eq!(named.clone().animation_hz_cap(None).animation_hz_cap, None);
+        assert_eq!(
+            named.animation_hz_cap(Some(60.0)).animation_hz_cap,
+            Some(60.0)
+        );
+    }
+
+    #[test]
+    fn app_runner_animation_cap_sets_the_pacing_target() {
+        // A 360 Hz display with the default cap paces animation at 120 Hz;
+        // with no cap it follows the display.
+        let mut pacing = FramePacing::default();
+        pacing.cap_hz = AppOptions::default().animation_hz_cap;
+        pacing.set_display_hz(Some(360.0));
+        assert_eq!(pacing.target_hz(), Some(120.0));
+        assert_eq!(pacing.period(), Some(Duration::from_secs_f32(1.0 / 120.0)));
+        pacing.cap_hz = AppOptions::new("anim")
+            .animation_hz_cap(None)
+            .animation_hz_cap;
+        assert_eq!(pacing.target_hz(), Some(360.0));
+        // Never faster than the display, even with an above-refresh cap.
+        pacing.cap_hz = Some(1000.0);
+        assert_eq!(pacing.target_hz(), Some(360.0));
     }
 
     #[test]
