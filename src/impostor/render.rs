@@ -394,7 +394,7 @@ impl ImpostorRenderer {
         let shader = ctx.compile_shader(
             &format!(
                 "{}{}",
-                crate::lighting::SHADER,
+                crate::lighting::shader_variant(ctx),
                 include_str!("impostor.wgsl")
             ),
             "impostor",

@@ -362,7 +362,8 @@ pub(crate) use clouds::{
 pub use fog::{FogResolution, FogSettings};
 pub use settings::{
     AoSettings, GiSettings, IndirectQuality, OcclusionSettings, RayTracingSettings,
-    ReflectionSettings, RenderSettings, ShadowFilter, ShadowSettings, TaaSettings, Tonemap,
+    ReflectionSettings, RenderSettings, RtShadowSettings, ShadowFilter, ShadowSettings,
+    TaaSettings, Tonemap,
 };
 #[cfg(not(target_os = "macos"))]
 pub(crate) use shadows::{CascadeFit, fit_cascades};

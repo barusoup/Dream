@@ -441,6 +441,16 @@ impl RayTracingScene {
         self.last_build_us = started.elapsed().as_secs_f32() * 1e6;
     }
 
+    /// The TLAS handle of the last recorded build for `slot`, when the scene
+    /// placed any instance. Used to bind the structure for ray-traced shadow
+    /// rays in the forward scene pass.
+    pub(crate) fn tlas_handle(&self, slot: usize) -> Option<vk::AccelerationStructureKHR> {
+        if self.last_instances == 0 {
+            return None;
+        }
+        self.slots[slot % self.slots.len()].handle
+    }
+
     /// Descriptor inputs of the ray-traced passes for `slot`. `env` is the sky
     /// environment map of the previous frame, when there is one.
     pub(crate) fn binds(
@@ -461,6 +471,144 @@ impl RayTracingScene {
             env_view,
             env_sampler: self.env_sampler,
         })
+    }
+}
+
+/// A tiny valid TLAS holding one triangle a kilometre below the origin,
+/// built so the lighting set's binding 13 is always complete on RT devices
+/// even when no scene is registered. Rays against it miss any real scene.
+pub(crate) struct DummyTlas {
+    ctx: Arc<GpuContext>,
+    handle: vk::AccelerationStructureKHR,
+    _blas: Blas,
+    _buffers: Vec<GpuBuffer>,
+}
+
+impl DummyTlas {
+    pub(crate) fn handle(&self) -> vk::AccelerationStructureKHR {
+        self.handle
+    }
+}
+
+impl Drop for DummyTlas {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.ctx.device().device_wait_idle();
+            if let Some(rt) = self.ctx.rt_device() {
+                rt.accel.destroy_acceleration_structure(self.handle, None);
+            }
+        }
+    }
+}
+
+/// Build the [`DummyTlas`] described above on `ctx`, synchronously.
+pub(crate) fn create_dummy_tlas(ctx: &Arc<GpuContext>) -> DummyTlas {
+    let rt = ctx.rt_device().expect("ray tracing device");
+    let usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+        | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+    let mut vertices = ctx.create_rt_buffer("rt shadow dummy vertices", 36, usage, true);
+    vertices.write(
+        0,
+        bytemuck::cast_slice(&[0.0f32, -1000.0, 0.0, 1.0, -1000.0, 0.0, 0.0, -999.0, 0.0]),
+    );
+    let mut indices = ctx.create_rt_buffer("rt shadow dummy indices", 12, usage, true);
+    indices.write(0, bytemuck::cast_slice(&[0u32, 1, 2]));
+    let blas = build_blas(ctx, &vertices, 12, 3, &indices, 3);
+
+    // One identity instance of the dummy BLAS.
+    let mut record = [0u8; INSTANCE_BYTES];
+    let identity_rows: [[f32; 4]; 3] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    for (row, values) in identity_rows.iter().enumerate() {
+        for (col, value) in values.iter().enumerate() {
+            let at = (row * 4 + col) * 4;
+            record[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    record[48..52].copy_from_slice(&(0xffu32 << 24).to_le_bytes());
+    record[52..56].copy_from_slice(&(0x04u32 << 24).to_le_bytes());
+    record[56..64].copy_from_slice(&blas.address.to_le_bytes());
+    let mut instances = ctx.create_rt_buffer(
+        "rt shadow dummy instances",
+        INSTANCE_BYTES as u64,
+        usage,
+        true,
+    );
+    instances.write(0, &record);
+
+    let sizes = tlas_sizes(rt, instance_geometry(0), 1);
+    let tlas_buffer = ctx.create_rt_buffer(
+        "rt shadow dummy TLAS",
+        sizes.acceleration_structure_size,
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        false,
+    );
+    let info = vk::AccelerationStructureCreateInfoKHR::default()
+        .buffer(tlas_buffer.buffer)
+        .offset(0)
+        .size(sizes.acceleration_structure_size)
+        .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
+    let handle =
+        unsafe { rt.accel.create_acceleration_structure(&info, None) }.expect("create dummy TLAS");
+    let scratch = ctx.create_rt_buffer(
+        "rt shadow dummy scratch",
+        sizes.build_scratch_size + rt.scratch_alignment,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        false,
+    );
+    let instances_addr = ctx.buffer_address(instances.buffer);
+    let scratch_addr = align_up(ctx.buffer_address(scratch.buffer), rt.scratch_alignment);
+    let geometries = [instance_geometry(instances_addr)];
+    let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
+        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD)
+        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+        .dst_acceleration_structure(handle)
+        .geometries(&geometries)
+        .scratch_data(vk::DeviceOrHostAddressKHR {
+            device_address: scratch_addr,
+        });
+    let range = vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(1);
+    let ranges = [range];
+    ctx.one_shot(|cmd| unsafe {
+        let device = ctx.device();
+        let host = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::HOST_WRITE)
+            .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR);
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::HOST,
+            vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::DependencyFlags::empty(),
+            &[host],
+            &[],
+            &[],
+        );
+        rt.accel
+            .cmd_build_acceleration_structures(cmd, &[build], &[&ranges]);
+        let built = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
+            .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR);
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::DependencyFlags::empty(),
+            &[built],
+            &[],
+            &[],
+        );
+    });
+
+    DummyTlas {
+        ctx: Arc::clone(ctx),
+        handle,
+        _blas: blas,
+        _buffers: vec![vertices, indices, instances, tlas_buffer, scratch],
     }
 }
 

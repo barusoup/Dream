@@ -14,6 +14,7 @@
 use crate::gfx::vulkan::{self, GpuContext};
 use crate::gfx::{GpuBuffer, GpuImage, SCENE_FORMAT};
 use ash::vk;
+use ash::vk::Handle as _;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,7 +28,38 @@ pub(crate) use lights::{
 pub use lights::{LightShape, LocalLight, MAX_LOCAL_LIGHTS};
 
 /// The WGSL snippet; prepend to any shader that calls `lighting_eval`.
-pub const SHADER: &str = include_str!("lighting.wgsl");
+///
+/// Self-contained: ray-traced visibility is the stub (`lighting_stub.wgsl`,
+/// always lit), so a shader built from this string never traces, whatever
+/// the device. Built-in pipelines built on a ray-tracing device use
+/// `SHADER_RT` instead, which traces against set 3 binding 13 and is gated
+/// at runtime by the `LightingFrame` RT fields (zero when RT shadows are
+/// off, so output matches this variant).
+pub const SHADER: &str = concat!(
+    include_str!("lighting.wgsl"),
+    include_str!("lighting_stub.wgsl")
+);
+
+/// The ray-query variant of [`SHADER`], for pipelines built on devices with
+/// ray tracing. Adds binding 13 (`lighting_tlas`) and traces shadow rays
+/// against it; the trace is gated by the `LightingFrame` RT fields, so with
+/// RT shadows off it shades identically to [`SHADER`].
+pub(crate) const SHADER_RT: &str = concat!(
+    include_str!("lighting.wgsl"),
+    include_str!("lighting_rt.wgsl")
+);
+
+/// The lighting snippet matching `ctx`'s device: the RT variant when the
+/// device has ray queries, the stub otherwise. Chosen where pipelines are
+/// built, never from settings, so pipelines never rebuild when RT shadows
+/// are toggled at runtime.
+pub(crate) fn shader_variant(ctx: &GpuContext) -> &'static str {
+    if ctx.ray_tracing_supported() {
+        SHADER_RT
+    } else {
+        SHADER
+    }
+}
 
 /// Descriptor set index the lighting uniform binds at in every consumer.
 pub const SET_INDEX: usize = 3;
@@ -49,6 +81,7 @@ const BINDING_ENV_SAMPLER: u32 = 9;
 const BINDING_CLOUD_SHADOW: u32 = 10;
 const BINDING_LIGHTS: u32 = 11;
 const BINDING_CLUSTERS: u32 = 12;
+const BINDING_TLAS: u32 = 13;
 /// Format of the sky environment map (see `gfx::atmosphere`).
 const ENV_MAP_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// The previous frame's screen-space results, as bound to one slot's set.
@@ -155,6 +188,75 @@ pub(crate) struct LightingFrame {
     pub cluster_grid: [f32; 4],
     /// xyz: world-space camera forward (for view-depth cluster lookup).
     pub view_forward: [f32; 4],
+    /// x: RT sun shadows on (1), y: RT local shadows on (1), z: max local
+    /// shadow rays per pixel, w: soft samples per light.
+    pub rt_shadow: [f32; 4],
+    /// x: sun angular radius (radians), y: sun RT max camera distance (m),
+    /// z: local-light minimum luminance contribution for a shadow ray.
+    pub rt_sun: [f32; 4],
+    /// x: RT shadow origin normal bias (m), y: distance bias (per metre of
+    /// camera distance), z and w unused.
+    pub rt_bias: [f32; 4],
+}
+
+/// CPU mirror of `lighting_cone_dir` in `lighting.wgsl`: the unit direction
+/// inside the cone of half-angle `angular_radius_rad` around unit `axis` at
+/// Vogel disk point `disk` (`|disk| <= 1`). A zero radius returns `axis`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn rt_shadow_cone_dir(
+    axis: glam::Vec3,
+    angular_radius_rad: f32,
+    disk: glam::Vec2,
+) -> glam::Vec3 {
+    if angular_radius_rad <= 0.0 {
+        return axis;
+    }
+    let helper = if axis.y.abs() > 0.95 {
+        glam::Vec3::X
+    } else {
+        glam::Vec3::Y
+    };
+    let t = helper.cross(axis).normalize();
+    let b = axis.cross(t);
+    let theta = disk.length() * angular_radius_rad;
+    (axis * theta.cos() + (t * disk.x + b * disk.y) * theta.sin()).normalize()
+}
+
+/// CPU mirror of the local-light selection in `lighting_local_lights`:
+/// `luminances[i]` is light `i`'s unshadowed luminance contribution at a
+/// pixel and `wants_shadows[i]` its record flag. Returns which lights the
+/// shader traces: those asking for shadows whose luminance reaches the
+/// smallest of the `max_rays` largest eligible luminances (the threshold)
+/// and `min_contribution`. Ties at the threshold can trace slightly more
+/// than `max_rays`, exactly as the shader's threshold test does.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn rt_shadow_select(
+    luminances: &[f32],
+    wants_shadows: &[bool],
+    max_rays: u32,
+    min_contribution: f32,
+) -> Vec<bool> {
+    let n_max = usize::try_from(max_rays.clamp(1, 16)).unwrap_or(1);
+    let mut top = vec![0.0f32; n_max];
+    for (lum, wants) in luminances.iter().zip(wants_shadows) {
+        if !wants {
+            continue;
+        }
+        if *lum > top[n_max - 1] {
+            let mut pos = n_max - 1;
+            while pos > 0 && top[pos - 1] < *lum {
+                top[pos] = top[pos - 1];
+                pos -= 1;
+            }
+            top[pos] = *lum;
+        }
+    }
+    let threshold = top[n_max - 1].max(min_contribution);
+    luminances
+        .iter()
+        .zip(wants_shadows)
+        .map(|(lum, wants)| *wants && *lum >= threshold && *lum > 0.0)
+        .collect()
 }
 
 /// Per-frame-slot lighting state shared by every consumer pipeline.
@@ -182,6 +284,10 @@ pub(crate) struct LightingFrame {
 ///   read-only storage buffers visible to fragment and compute; bound per
 ///   frame slot by `Self::bind_local_lights`, one-record/empty dummies
 ///   otherwise.
+/// - 13: `lighting_tlas`, the scene acceleration structure for ray-traced
+///   shadow rays. Present only on ray-tracing devices (the set layout then
+///   carries it); bound per frame slot by `Self::bind_rt_tlas`, a tiny dummy
+///   structure otherwise, so the set is always complete.
 ///
 /// Until `Self::bind_shadow_map` binds a real map, binding 2 is a one-layer
 /// dummy cleared to depth 1.0 (fully lit), so existing users never see an
@@ -214,6 +320,10 @@ pub struct Lighting {
     _dummy_lights: GpuBuffer,
     /// Zeroed cluster headers (every count 0), bound at binding 12 until then.
     _dummy_clusters: GpuBuffer,
+    /// Tiny valid TLAS bound at binding 13 until a real one is (RT devices only).
+    dummy_tlas: Option<crate::gfx::rt::DummyTlas>,
+    /// Per slot, the TLAS handle bound at binding 13 (raw handle value).
+    rt_bound: Mutex<Vec<u64>>,
     /// Shadow generation the sets currently point at (see `bind_shadow_map`).
     bound_generation: AtomicU64,
 }
@@ -228,7 +338,8 @@ impl Lighting {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT)
         };
-        let bindings = [
+        let rt_supported = ctx.ray_tracing_supported();
+        let mut bindings = vec![
             entry(BINDING_ENV, vk::DescriptorType::UNIFORM_BUFFER),
             entry(BINDING_FRAME, vk::DescriptorType::UNIFORM_BUFFER),
             entry(BINDING_SHADOW_MAP, vk::DescriptorType::SAMPLED_IMAGE),
@@ -251,6 +362,15 @@ impl Lighting {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE),
         ];
+        if rt_supported {
+            bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(BINDING_TLAS)
+                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            );
+        }
         let layout = unsafe {
             device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -260,7 +380,7 @@ impl Lighting {
         .expect("lighting descriptor set layout");
 
         let slots = ctx.max_frames_in_flight();
-        let pool_sizes = [
+        let mut pool_sizes = vec![
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(2 * slots as u32),
@@ -274,6 +394,13 @@ impl Lighting {
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(2 * slots as u32),
         ];
+        if rt_supported {
+            pool_sizes.push(
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    .descriptor_count(slots as u32),
+            );
+        }
         let pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -342,6 +469,10 @@ impl Lighting {
         let mut dummy_clusters =
             ctx.create_host_storage_buffer("lighting clusters dummy", CLUSTER_COUNT as u64 * 2 * 4);
         dummy_clusters.write(0, &vec![0u8; CLUSTER_COUNT as usize * 2 * 4]);
+        // Binding 13's placeholder on RT devices: a valid TLAS whose only
+        // triangle sits far below any scene, so shadow rays against it miss.
+        let dummy_tlas = rt_supported.then(|| crate::gfx::rt::create_dummy_tlas(ctx));
+
         // Read only when the cloud shadow strength is above zero.
         let dummy_cloud = ctx.create_image(
             "lighting cloud shadow dummy",
@@ -537,7 +668,7 @@ impl Lighting {
                 .offset(0)
                 .range(vk::WHOLE_SIZE)];
             let set = sets[slot];
-            let writes = [
+            let mut writes = vec![
                 write(
                     set,
                     BINDING_ENV,
@@ -630,6 +761,21 @@ impl Lighting {
                     &clusters_info,
                 ),
             ];
+            let tlas_handles = [dummy_tlas
+                .as_ref()
+                .map_or(vk::AccelerationStructureKHR::null(), |dummy| dummy.handle())];
+            let mut tlas_accel = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+                .acceleration_structures(&tlas_handles);
+            if dummy_tlas.is_some() {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(BINDING_TLAS)
+                        .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                        .descriptor_count(1)
+                        .push_next(&mut tlas_accel),
+                );
+            }
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
 
@@ -653,6 +799,13 @@ impl Lighting {
             dummy_cloud,
             _dummy_lights: dummy_lights,
             _dummy_clusters: dummy_clusters,
+            rt_bound: Mutex::new(vec![
+                dummy_tlas
+                    .as_ref()
+                    .map_or(0, |dummy| dummy.handle().as_raw());
+                slots
+            ]),
+            dummy_tlas,
             bound_generation: AtomicU64::new(0),
         }
     }
@@ -854,6 +1007,40 @@ impl Lighting {
         unsafe { self.ctx.device().update_descriptor_sets(&writes, &[]) };
     }
 
+    /// Point this frame slot's binding 13 at `tlas`, or back at the dummy
+    /// structure when `None`. No-op on devices without ray tracing (the
+    /// layout carries no binding 13). Call at record time for the slot being
+    /// recorded, as [`Self::bind_local_lights`] is; unchanged handles are
+    /// not rewritten.
+    pub(crate) fn bind_rt_tlas(
+        &self,
+        frame_slot: usize,
+        tlas: Option<vk::AccelerationStructureKHR>,
+    ) {
+        let Some(dummy) = self.dummy_tlas.as_ref() else {
+            return;
+        };
+        let handle = tlas.unwrap_or_else(|| dummy.handle());
+        let slot = frame_slot % self.sets.len();
+        let mut bound = self.rt_bound.lock().unwrap();
+        if bound[slot] == handle.as_raw() {
+            return;
+        }
+        // The acceleration-structure write borrows `handle`'s array and the
+        // chain struct until the update below runs.
+        let handles = [handle];
+        let mut accel = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+            .acceleration_structures(&handles);
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.sets[slot])
+            .dst_binding(BINDING_TLAS)
+            .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+            .descriptor_count(1)
+            .push_next(&mut accel);
+        unsafe { self.ctx.device().update_descriptor_sets(&[write], &[]) };
+        bound[slot] = handle.as_raw();
+    }
+
     /// The descriptor set for frame slot `frame_slot`.
     pub fn set(&self, frame_slot: usize) -> vk::DescriptorSet {
         self.sets[frame_slot % self.sets.len()]
@@ -935,6 +1122,24 @@ mod tests {
         )
         .validate(&module)
         .expect("composed lighting shader must validate");
+
+        // The RT variant (ray query at set 3 binding 13) validates too.
+        let source = format!(
+            "{SHADER_RT}\nstruct O {{ @location(0) c: vec4<f32> }};\n\
+             @fragment fn fs_main(@builtin(position) p: vec4<f32>) -> O {{\n\
+             \x20 var o: O; o.c = vec4(lighting_eval(vec3(0.5), 0.0, 0.5,\n\
+             \x20 vec3(0,1,0), vec3(0,0,1), p.xyz, 1.0), 1.0); return o; }}"
+        );
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("composed RT lighting shader must validate");
+        assert!(SHADER_RT.contains("@group(3) @binding(13) var lighting_tlas"));
+        assert!(!SHADER.contains("lighting_tlas"));
     }
 
     #[test]
@@ -985,8 +1190,8 @@ mod tests {
 
     #[test]
     fn lighting_frame_block_matches_wgsl_layout() {
-        // WGSL: 4 mat4 (256) + 4 vec4 (64) + 5 vec4 (80) + mat4 (64) + 3 vec4 (48).
-        assert_eq!(std::mem::size_of::<LightingFrame>(), 560);
+        // WGSL: 4 mat4 (256) + 4 vec4 (64) + 5 vec4 (80) + mat4 (64) + 6 vec4 (96).
+        assert_eq!(std::mem::size_of::<LightingFrame>(), 608);
         assert_eq!(std::mem::offset_of!(LightingFrame, cloud_shadow), 480);
         assert_eq!(std::mem::offset_of!(LightingFrame, cloud_layer), 496);
         assert_eq!(std::mem::offset_of!(LightingFrame, clusters), 512);
@@ -1001,6 +1206,65 @@ mod tests {
         assert_eq!(std::mem::offset_of!(LightingFrame, features), 384);
         assert_eq!(std::mem::offset_of!(LightingFrame, prev_view_proj), 400);
         assert_eq!(std::mem::offset_of!(LightingFrame, indirect), 464);
+        assert_eq!(std::mem::offset_of!(LightingFrame, rt_shadow), 560);
+        assert_eq!(std::mem::offset_of!(LightingFrame, rt_sun), 576);
+        assert_eq!(std::mem::offset_of!(LightingFrame, rt_bias), 592);
+    }
+
+    #[test]
+    fn rt_shadow_frame_layout_and_zero_is_off() {
+        // A zeroed block (the pre-RT default) must read as RT shadows off.
+        let frame: LightingFrame = bytemuck::Zeroable::zeroed();
+        assert_eq!(frame.rt_shadow, [0.0; 4]);
+        assert_eq!(frame.rt_sun, [0.0; 4]);
+        assert_eq!(frame.rt_bias, [0.0; 4]);
+    }
+
+    #[test]
+    fn rt_shadow_cone_dirs_stay_in_cone() {
+        for axis in [Vec3::Y, Vec3::X, Vec3::new(0.3, 0.8, 0.52).normalize()] {
+            for radius_deg in [0.0f32, 0.27, 2.0, 5.0] {
+                let radius = radius_deg.to_radians();
+                for disk in [
+                    glam::Vec2::ZERO,
+                    glam::Vec2::X,
+                    glam::Vec2::Y,
+                    glam::Vec2::new(-0.6, 0.3),
+                    glam::Vec2::new(0.7071, 0.7071),
+                ] {
+                    let dir = rt_shadow_cone_dir(axis, radius, disk);
+                    assert!((dir.length() - 1.0).abs() < 1e-5, "not unit: {dir}");
+                    assert!(
+                        dir.dot(axis) >= radius.cos() - 1e-5,
+                        "dir {dir} outside {radius_deg}deg cone about {axis}"
+                    );
+                    if radius_deg == 0.0 {
+                        assert_eq!(dir, axis);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rt_shadow_selects_largest_contributors() {
+        // Top 2 eligible lights trace; a non-shadow light never does.
+        let lum = [0.5, 0.1, 2.0, 0.3, 1.0];
+        let wants = [true, true, false, true, true];
+        assert_eq!(
+            rt_shadow_select(&lum, &wants, 2, 0.002),
+            [true, false, false, false, true]
+        );
+        // Minimum contribution gates everything below it.
+        assert_eq!(
+            rt_shadow_select(&lum, &wants, 16, 0.6),
+            [false, false, false, false, true]
+        );
+        // All below the minimum: nothing traces.
+        assert_eq!(
+            rt_shadow_select(&[0.001, 0.0], &[true, true], 4, 0.002),
+            [false, false]
+        );
     }
 
     #[test]

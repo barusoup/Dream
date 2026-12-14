@@ -528,8 +528,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(FogParams, tan_fov), 160);
         assert_eq!(std::mem::offset_of!(FogParams, cam_to_world), 176);
         assert_eq!(std::mem::offset_of!(FogParams, prev_view_proj), 240);
-        // The shadow lighting block is the scene's LightingFrame: 560 bytes.
-        assert_eq!(LIGHTING_SIZE, 560);
+        // The shadow lighting block is the scene's LightingFrame: 608 bytes.
+        assert_eq!(LIGHTING_SIZE, 608);
     }
 
     #[test]

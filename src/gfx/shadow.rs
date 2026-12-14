@@ -219,6 +219,33 @@ fn cascade_updated(c: usize, frame_id: u64, stagger: bool, all: bool) -> bool {
 }
 
 impl Renderer {
+    /// The sanitised RT shadow settings in effect, when any direct-light
+    /// shadow ray is traced. Settings are sanitised on
+    /// [`Renderer::set_render_settings`], so the fields are in range here.
+    pub(super) fn rt_shadow_settings(&self) -> Option<crate::render::RtShadowSettings> {
+        self.render_settings
+            .ray_tracing
+            .and_then(|rt| rt.shadows)
+            .filter(|s| s.active())
+    }
+
+    /// Whether this frame must render the sun cascades. They are skipped
+    /// only when ray-traced sun shadows trace against a bound TLAS
+    /// (`rt_tlas_bound`), the settings allow skipping, and volumetric fog is
+    /// off (fog samples the cascade map). Without a bound TLAS the cascades
+    /// stay, so an empty RT scene keeps its cascade shadows.
+    pub(super) fn cascades_needed(&self, rt_tlas_bound: bool) -> bool {
+        if self.render_settings.shadows.is_none() {
+            return false;
+        }
+        let skip = rt_tlas_bound
+            && self.render_settings.fog.is_none()
+            && self
+                .rt_shadow_settings()
+                .is_some_and(|s| s.sun && s.skip_cascades);
+        !skip
+    }
+
     /// Drop the shadow map when the settings no longer match its size, filter
     /// or existence. Creation waits for a scene frame ([`Self::ensure_shadow_map`]),
     /// so a settings change allocates nothing up front.
@@ -410,9 +437,13 @@ impl Renderer {
         &self,
         camera: &Camera,
         settings: Option<&ShadowSettings>,
+        publish_cascades: bool,
+        rt_shadows: Option<&crate::render::RtShadowSettings>,
     ) -> LightingFrame {
         let mut frame = LightingFrame::zeroed();
-        if let (Some(map), Some(settings)) = (self.shadows.as_ref(), settings) {
+        if let (Some(map), Some(settings)) =
+            (self.shadows.as_ref(), settings.filter(|_| publish_cascades))
+        {
             for (c, fit) in map.fits.iter().enumerate().take(map.cascades as usize) {
                 if let Some(fit) = fit {
                     frame.cascade_view_proj[c] = fit.view_projection.to_cols_array_2d();
@@ -442,6 +473,28 @@ impl Renderer {
                 0.0,
                 0.0,
             ];
+        }
+        // With cascades unpublished (RT sun tracing, or shadows off) the
+        // cascade count stays 0, so `shadow_visibility` is lit; the sun
+        // strength then gates the RT visibility instead (the cascade
+        // settings' strength when present, full strength otherwise).
+        if frame.shadow[0] == 0.0 && rt_shadows.is_some_and(|rt| rt.sun) {
+            frame.shadow2[2] = settings.map_or(1.0, |s| s.strength);
+        }
+        if let Some(rt) = rt_shadows {
+            frame.rt_shadow = [
+                if rt.sun { 1.0 } else { 0.0 },
+                if rt.local_lights { 1.0 } else { 0.0 },
+                rt.max_local_shadow_rays as f32,
+                rt.soft_samples as f32,
+            ];
+            frame.rt_sun = [
+                rt.sun_angular_radius_deg.to_radians(),
+                rt.sun_max_distance,
+                rt.local_min_contribution,
+                0.0,
+            ];
+            frame.rt_bias = [rt.normal_bias, rt.distance_bias, 0.0, 0.0];
         }
         let (w, h) = (
             self.render_size.0.max(1) as f32,

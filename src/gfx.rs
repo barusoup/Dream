@@ -29,7 +29,7 @@ pub mod present;
 mod readback;
 mod reflection;
 pub(crate) mod renderer;
-mod rt;
+pub(crate) mod rt;
 mod shader;
 mod shadow;
 mod sky_frame;
