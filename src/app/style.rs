@@ -16,8 +16,6 @@ pub(crate) const SHELL_MARGIN: f32 = 12.0;
 pub(crate) const PANEL_GAP: f32 = 10.0;
 /// Height of the workspace's tab strip.
 pub(crate) const TAB_BAR_H: f32 = 40.0;
-/// Inset of the 3D viewport inside the workspace card.
-pub(crate) const VIEWPORT_PAD: f32 = 10.0;
 
 /// Corner radius of cards, dialogs and large surfaces.
 pub(crate) const CARD_RADIUS: f32 = 14.0;
@@ -90,11 +88,6 @@ pub(crate) fn panel(ui: &mut Ui, rect: Rect, theme: Theme, radius: f32) {
 /// A grouped control tile inside a panel.
 pub(crate) fn tile(ui: &mut Ui, rect: Rect, theme: Theme) {
     ui.draw_list_mut().round_rect(rect, TILE_RADIUS, theme.g2);
-}
-
-/// A small status pill (dot + tinted surface), used for chips and badges.
-pub(crate) fn pill(ui: &mut Ui, rect: Rect, fill: Color) {
-    ui.draw_list_mut().round_rect(rect, rect.h * 0.5, fill);
 }
 
 /// Style for a navigation dock button. The active button is an accent pill,

@@ -2309,16 +2309,10 @@ fn check_texture_objects_are_shared(ctx: &Arc<GpuContext>) {
 
 impl ApplicationHandler for Check {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let mut attrs = Window::default_attributes()
+        let attrs = Window::default_attributes()
             .with_title("bedframe check")
             .with_visible(false)
             .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT));
-        #[cfg(target_os = "linux")]
-        {
-            attrs = attrs
-                .with_min_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
-                .with_max_inner_size(PhysicalSize::new(WIDTH, HEIGHT));
-        }
         let window = Arc::new(
             event_loop
                 .create_window(attrs)

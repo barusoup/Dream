@@ -79,16 +79,10 @@ impl ApplicationHandler for Probe {
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let mut attrs = Window::default_attributes()
+        let attrs = Window::default_attributes()
             .with_title("bedframe_mem_probe")
             .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
             .with_visible(true);
-        #[cfg(target_os = "linux")]
-        {
-            attrs = attrs
-                .with_min_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
-                .with_max_inner_size(PhysicalSize::new(WIDTH, HEIGHT));
-        }
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
         report("window created");
 
