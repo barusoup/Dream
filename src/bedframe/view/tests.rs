@@ -1742,3 +1742,55 @@ fn view_shape_radius_full_container_paints_finite_pill() {
     );
     assert_eq!(carved[0].params[2], 13.0);
 }
+
+/// A conditional sibling opened before an unkeyed scroll view (a banner, a
+/// hover card) must not move the view's scroll state: container ids come
+/// from their call site, not their index among siblings.
+#[test]
+fn view_scroll_offset_survives_a_conditional_sibling() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let first_y = Rc::new(Cell::new(f32::NAN));
+    let build = |show_banner: bool, out: Rc<Cell<f32>>| {
+        move |ui: &mut Ui| {
+            if show_banner {
+                ui.container(Style::column().h_px(0.0).fill_w(), Paint::none(), |_| {});
+            }
+            ui.container(
+                Style::column().h_px(50.0).fill_w().scroll_y(),
+                Paint::none(),
+                |ui| {
+                    let out = out.clone();
+                    ui.slot(Style::default().size_px(100.0, 20.0), move |_, r| {
+                        out.set(r.y)
+                    });
+                    for _ in 0..9 {
+                        ui.slot(Style::default().size_px(100.0, 20.0), |_, _| {});
+                    }
+                },
+            );
+        }
+    };
+    let mut u = ui();
+    frame(&mut u, UiInput::default(), build(false, first_y.clone()));
+    frame(&mut u, UiInput::default(), build(false, first_y.clone()));
+    let wheel = UiInput {
+        mouse: (10.0, 10.0),
+        wheel: -30.0,
+        ..Default::default()
+    };
+    frame(&mut u, wheel, build(false, first_y.clone()));
+    frame(&mut u, UiInput::default(), build(false, first_y.clone()));
+    let scrolled = first_y.get();
+    assert!(scrolled < -1.0, "the wheel scrolled the view: {scrolled}");
+    frame(&mut u, UiInput::default(), build(true, first_y.clone()));
+    // The zero-height banner pushes the view down by the root's 4 px gap;
+    // the offset itself is unchanged (an index-derived id reset it to 0).
+    assert_eq!(
+        first_y.get(),
+        scrolled + 4.0,
+        "a new sibling keeps the offset"
+    );
+    frame(&mut u, UiInput::default(), build(false, first_y.clone()));
+    assert_eq!(first_y.get(), scrolled, "and so does its removal");
+}

@@ -47,7 +47,10 @@ pub struct ViewState {
     /// Set by add/open paths when a node lacks a previous rect.
     pub(crate) needs_presolve: bool,
     /// Per-open-container next child index (avoids `children().count()`).
-    pub(crate) child_idx: std::collections::HashMap<u32, u32>,
+    /// Containers opened so far this frame per `(parent, call site)`: the
+    /// occurrence number that, with the call site, derives an unkeyed
+    /// container's id.
+    pub(crate) child_idx: std::collections::HashMap<(u32, u64), u32>,
     /// One layout tree per `layout_root` call order, so several roots per
     /// frame cache independently.
     pub(crate) trees: Vec<crate::ui::layout::LayoutTree>,
@@ -197,7 +200,6 @@ impl crate::ui::widgets::Ui {
             .tree
             .push(None, style, crate::ui::layout::Leaf::None);
         self.view.stack.push(root.0);
-        self.view.child_idx.insert(0, 0);
         self.view.ops.push(NodeOp::None);
         self.view.node_ids.push(self.id("##view_root"));
         self.view.order.push(root);
@@ -281,6 +283,7 @@ impl crate::ui::widgets::Ui {
     }
 
     /// A row-direction flex container.
+    #[track_caller]
     pub fn row(&mut self, mut style: Style, build: impl FnOnce(&mut Self)) {
         style.display = crate::ui::layout::Display::Flex;
         style.direction = crate::ui::layout::Direction::Row;
@@ -290,6 +293,7 @@ impl crate::ui::widgets::Ui {
     }
 
     /// A column-direction flex container.
+    #[track_caller]
     pub fn column(&mut self, mut style: Style, build: impl FnOnce(&mut Self)) {
         style.display = crate::ui::layout::Display::Flex;
         style.direction = crate::ui::layout::Direction::Column;
@@ -299,6 +303,7 @@ impl crate::ui::widgets::Ui {
     }
 
     /// A stacking container (children placed by their `place`).
+    #[track_caller]
     pub fn stack(&mut self, mut style: Style, build: impl FnOnce(&mut Self)) {
         style.display = crate::ui::layout::Display::Stack;
         self.open_container(style, Paint::none());
@@ -307,12 +312,14 @@ impl crate::ui::widgets::Ui {
     }
 
     /// A container with chrome drawn by `paint`.
+    #[track_caller]
     pub fn container(&mut self, style: Style, paint: Paint, build: impl FnOnce(&mut Self)) {
         self.open_container(style, paint);
         build(self);
         self.close_container();
     }
 
+    #[track_caller]
     pub(crate) fn open_container(&mut self, style: Style, paint: Paint) {
         let parent = *self
             .view
@@ -320,14 +327,25 @@ impl crate::ui::widgets::Ui {
             .last()
             .expect("container outside layout_root");
         let p = crate::ui::layout::NodeId(parent);
-        // Derived id: key, or parent id + child index.
-        // Child index from the parent frame — avoids a sibling walk.
-        let idx = self.view.child_idx.entry(parent).or_insert(0);
-        let idx = std::mem::replace(idx, *idx + 1) as u64;
+        // Derived id: the key, or parent id + the call site that opened the
+        // container + how many containers that site opened under this
+        // parent so far. A conditional sibling from another line (a hover
+        // card, a banner, an empty-state row) never shifts this id, so a
+        // scroll view or an animation keeps its state when one appears.
+        // Loops disambiguate by the occurrence count. Only a container
+        // whose own loop or call order changes needs an explicit `key`.
         let pid = self.view.node_ids[parent as usize];
-        let id = style
-            .key
-            .unwrap_or_else(|| crate::ui::widgets::fnv_push_num(pid, idx));
+        let id = match style.key {
+            Some(key) => key,
+            None => {
+                let loc = std::panic::Location::caller();
+                let site = (loc.file().as_ptr() as u64)
+                    ^ ((u64::from(loc.line()) << 32) | u64::from(loc.column()));
+                let n = self.view.child_idx.entry((parent, site)).or_insert(0);
+                let n = std::mem::replace(n, *n + 1) as u64;
+                crate::ui::widgets::fnv_push_num(crate::ui::widgets::fnv_push_num(pid, site), n)
+            }
+        };
         if !self.view.prev_rects.contains_key(&id) {
             // Container children may clip to this rect — a first-frame
             // container needs the presolve too.

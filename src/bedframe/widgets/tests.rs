@@ -5247,3 +5247,49 @@ fn floating_popover_escapes_clip_restores_layer_and_dismisses() {
     let frame = u.end();
     assert!(frame.cmds.iter().any(|cmd| cmd.layer == LAYER_POPUP));
 }
+
+/// Redraws for other reasons between two deltas of a live precision gesture
+/// (the pointer moved) are not a release: the view tracks the fingers one to
+/// one and only coasts once the device goes quiet.
+#[test]
+fn scroll_momentum_waits_for_the_gesture_to_end() {
+    let mut u = ui();
+    let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, 0.0);
+    let mut offset = 0.0;
+    for _ in 0..20 {
+        offset = scroll_tick_precise(&mut u, "list", rect, 10_000.0, -8.0, 0.004);
+        // A pointer-move frame mid-gesture.
+        let between = scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, 0.003);
+        assert_eq!(between, offset, "no coasting while the gesture is live");
+    }
+    assert_eq!(
+        offset, 160.0,
+        "the view moved exactly as far as the fingers"
+    );
+    let mut coasted = offset;
+    for _ in 0..240 {
+        coasted = scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, 1.0 / 60.0);
+    }
+    assert!(coasted > offset, "released, the gesture coasts: {coasted}");
+    assert!(!u.animating(), "and comes to rest");
+}
+
+/// Two `scroll_by` calls in quick succession add up: the second is relative
+/// to where the first glide is heading, not where the view is mid-glide.
+#[test]
+fn scroll_by_during_a_glide_accumulates() {
+    let mut u = ui();
+    let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let dt = 1.0 / 60.0;
+    scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, dt);
+    u.scroll_by("list", 300.0, ScrollBehavior::Smooth);
+    let mid = scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, dt);
+    assert!(mid > 0.0 && mid < 300.0, "gliding: {mid}");
+    u.scroll_by("list", 300.0, ScrollBehavior::Smooth);
+    let mut offset = mid;
+    for _ in 0..120 {
+        offset = scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, dt);
+    }
+    assert_eq!(offset, 600.0);
+}
