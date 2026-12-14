@@ -22,8 +22,8 @@ use super::SCENE_FORMAT;
 use super::clouds::{ATMO_PARAMS_SIZE, CloudParams, MarchInputs, PARAMS_SIZE, compose};
 use super::post::{BindKind, FullscreenTarget, PostPass, create_general_image, host_uniform_slots};
 use super::vulkan::{GpuBuffer, GpuContext, GpuImage};
+use crate::render::CloudSettings;
 use crate::render::quality_params;
-use crate::render::{CloudQuality, CloudSettings};
 use ash::vk;
 use glam::{Mat4, Vec3};
 use std::sync::Arc;
@@ -216,14 +216,11 @@ impl CloudView {
         let slots = self.params.len();
         let invalid = reset || !self.valid;
         let steps = quality_params(settings.quality).0 as f32;
-        // Step growth with distance along the ray, per quality: Low reaches
-        // far clouds in far fewer samples (the aerial fade hides the softer
-        // sampling at those distances); High keeps the gentlest growth.
-        let growth = match settings.quality {
-            CloudQuality::Low => 0.00040,
-            CloudQuality::Medium => 0.00028,
-            CloudQuality::High => 0.00024,
-        };
+        // Step growth per metre along the ray. Faster growth streaks the
+        // distant clouds horizontally at every quality (visible in
+        // scene_check's horizon shots), so quality scales the fine step and
+        // the budget, not the growth.
+        let growth = 0.00018;
         let block = ViewParams {
             inv_vp: view.inv_vp.to_cols_array_2d(),
             prev_vp: view.prev_vp.to_cols_array_2d(),

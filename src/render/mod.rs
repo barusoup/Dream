@@ -212,18 +212,18 @@
 //! Clouds add to the post pass (the cloud shadow map is recorded before the
 //! scene pass). Measured by `scene_check`'s `clouds_timing` case (mean of the
 //! last 60 frames) on the development machine with TAA, ground camera on the
-//! horizon at 1280x720: 0.11 ms with clouds off, 0.33 to 0.35 ms with
-//! [`CloudQuality::Low`], 0.39 to 0.41 ms with `Medium` and 0.45 to 0.47 ms
-//! with `High`. Inside the layer at 1280x720: 0.12, 0.36 to 0.38, 0.44 to 0.46
-//! and 0.50 to 0.54 ms. At 2560x1440 the horizon view measured 0.24 ms off and
-//! 0.77 to 0.91 ms with clouds on across the qualities; inside the layer 0.26 ms
-//! off and 0.84 to 1.23 ms with clouds on. The 1440p figures are the least
-//! stable: the full-resolution resolve and composite occasionally measure
-//! several milliseconds for minutes at a time (with clouds off, TAA and blit
-//! show the same episodes), while the march, panorama and shadow map stay
-//! fast; in quiet periods the totals above apply. Per pass at 720p the march
-//! is 0.03 to 0.10 ms by quality and view, the resolve 0.07 to 0.23 ms, the
-//! panorama refresh about 0.02 ms and the cloud shadow map about 0.002 ms.
+//! horizon at 1280x720: 0.11 ms with clouds off, 0.40 ms with
+//! [`CloudQuality::Low`], 0.45 ms with `Medium` and 0.48 ms with `High`.
+//! Inside the layer at 1280x720: 0.12, 0.41, 0.49 and 0.54 ms. At 2560x1440
+//! the horizon view measured 0.24 ms off and 0.83 to 1.02 ms with clouds on
+//! across the qualities; inside the layer 0.26 ms off and 1.04 to 1.17 ms with
+//! clouds on. At 1440p the fixed passes (env map, sky) vary by about 0.1 ms
+//! between runs, more than the march differs between qualities. Measure on an
+//! otherwise idle GPU: other GPU work inflates the full-resolution passes by
+//! several milliseconds. Per pass at 720p the march is 0.035 to 0.10 ms by
+//! quality and view, the resolve 0.10 to 0.22 ms, the panorama refresh about
+//! 0.02 ms and the cloud shadow map about 0.002 ms; at 1440p the march is
+//! 0.17 to 0.41 ms.
 //! The view cost scales with render size and view steps; the panorama and the
 //! shadow map are fixed-size.
 //!
