@@ -859,7 +859,13 @@ impl Ui {
         if matches!(state.motion, ScrollMotion::Idle) {
             state.target = state.offset;
         }
-        let offset = state.offset;
+        // The motion keeps its fractional position, but content moves in
+        // whole device pixels. A fractional offset puts every row a fraction
+        // off the grid: each label then rounds on its own (a title and the
+        // line under it drift a pixel apart mid-scroll), and content the
+        // view layer copies from last frame lands off the grid until the
+        // view stops, then visibly jumps back onto it.
+        let offset = crate::ui::layout::snap_edge(state.offset, self.scale);
         self.scrolls.insert(id, state);
 
         let parent = (leftover != 0.0 && config.chain)
@@ -989,9 +995,15 @@ impl Ui {
     /// `(offset, content_height)` of the view labelled `label` after its
     /// last build. The rect's own height is the viewport — the caller
     /// already has it when it laid the view out.
+    ///
+    /// The offset is the one content is drawn at: whole device pixels (see
+    /// [`Self::scroll_begin`]), so anything positioned from it (a sticky
+    /// header riding the list) moves in step with the content.
     pub fn scroll_state(&self, label: &str) -> (f32, f32) {
         let id = self.id(label);
-        let offset = self.scrolls.get(&id).map_or(0.0, |state| state.offset);
+        let offset = self.scrolls.get(&id).map_or(0.0, |state| {
+            crate::ui::layout::snap_edge(state.offset, self.scale)
+        });
         let content = self.scroll_contents.get(&id).copied().unwrap_or(0.0);
         (offset, content)
     }
@@ -1007,7 +1019,7 @@ impl Ui {
             .unwrap_or_else(ScrollState::new);
         let content = self.scroll_contents.get(&id).copied().unwrap_or(0.0);
         ScrollMetrics {
-            offset: state.offset,
+            offset: crate::ui::layout::snap_edge(state.offset, self.scale),
             viewport: state.viewport,
             content,
             max_offset: (content - state.viewport).max(0.0),

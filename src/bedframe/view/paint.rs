@@ -242,7 +242,14 @@ fn paint_op(ui: &mut Ui, arena: &str, seg_items: &[super::SegItem], rect: Rect, 
             );
         }
         NodeOp::Record { start, end, prev } => {
-            let offset = (rect.x - prev.x, rect.y - prev.y);
+            // Recorded geometry was snapped where it was drawn; move it by a
+            // whole number of device pixels so it stays on the grid (an
+            // animated layout can move a node by a fraction).
+            let s = ui.scale();
+            let offset = (
+                ((rect.x - prev.x) * s).round() / s,
+                ((rect.y - prev.y) * s).round() / s,
+            );
             ui.draw.splice_from(&ui.view.scratch, start, end, offset);
             if (rect.w - prev.w).abs() > 0.5 || (rect.h - prev.h).abs() > 0.5 {
                 ui.request_wake(0.0);

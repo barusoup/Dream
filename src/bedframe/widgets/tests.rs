@@ -5335,3 +5335,34 @@ fn scroll_auto_measures_its_content() {
     let (grown, _) = tick(&mut u, 40, 0.0);
     assert_eq!(grown.h, 995.0);
 }
+
+/// Content moves in whole device pixels while the glide itself stays
+/// smooth: every frame of a notch glide at 1.25x lands on the grid, and the
+/// view still settles exactly on the notch.
+#[test]
+fn scroll_offset_moves_content_in_whole_device_pixels() {
+    let mut u = ui();
+    u.set_scale(1.25);
+    let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let dt = 1.0 / 144.0;
+    scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, dt);
+    let mut offset = scroll_tick(&mut u, "list", rect, 10_000.0, -37.0, dt);
+    let mut distinct = std::collections::BTreeSet::new();
+    for _ in 0..120 {
+        let device = offset * 1.25;
+        assert!(
+            (device - device.round()).abs() < 1e-3,
+            "off-grid offset {offset}"
+        );
+        distinct.insert(device.round() as i64);
+        offset = scroll_tick(&mut u, "list", rect, 10_000.0, 0.0, dt);
+    }
+    assert!(
+        distinct.len() > 5,
+        "the glide still moves through many pixels"
+    );
+    assert_eq!(
+        offset, 36.8,
+        "settles on the device pixel nearest the notch"
+    );
+}
