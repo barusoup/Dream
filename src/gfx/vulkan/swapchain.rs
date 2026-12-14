@@ -18,6 +18,10 @@ pub struct SwapchainOptions {
     /// are exactly what the renderer wrote. Falls back to the sRGB-first
     /// choice when no such format is offered.
     pub prefer_unorm: bool,
+    /// Minimum swapchain image count (0 = the usual depth). Frame
+    /// generation raises this so its presenter finds free images
+    /// between real frames.
+    pub min_image_count: u32,
 }
 
 /// Pick the surface format. With `prefer_unorm`, a UNORM format in the
@@ -170,6 +174,7 @@ impl Swapchain {
         // least the surface minimum), so the acquire-ahead request never
         // finds every image held by frames or the presentation engine.
         let wanted = (super::MAX_FRAMES_IN_FLIGHT as u32).max(caps.min_image_count) + 1;
+        let wanted = wanted.max(options.min_image_count);
         let image_count = wanted.min(if caps.max_image_count == 0 {
             wanted
         } else {

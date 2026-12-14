@@ -35,10 +35,12 @@ fn new_render_finished(ctx: &GpuContext, image_count: usize) -> Vec<vk::Semaphor
 fn swapchain_options(
     present_mode: vulkan::PresentMode,
     blend: UiBlend,
+    min_image_count: u32,
 ) -> vulkan::SwapchainOptions {
     vulkan::SwapchainOptions {
         present_mode,
         prefer_unorm: blend == UiBlend::Gamma,
+        min_image_count,
     }
 }
 
@@ -166,7 +168,7 @@ impl Renderer {
             &ctx,
             display_size.0,
             display_size.1,
-            swapchain_options(present_mode, ui_blend),
+            swapchain_options(present_mode, ui_blend, 0),
         );
         let planned_extent = plan.extent;
         let planned_format = plan.format.format;
@@ -383,7 +385,12 @@ impl Renderer {
             scene_done,
             frame_warp_settings: None,
             frame_warp: None,
-            view_latch: None,
+            view_latch_shared: Arc::new(std::sync::Mutex::new(None)),
+            frame_gen_settings: None,
+            frame_gen: None,
+            fg_pending_ui: None,
+            fg_images: 0,
+            fg_real_dt: 1.0 / 60.0,
             image_available,
             render_finished,
             in_flight,
@@ -591,6 +598,8 @@ impl Renderer {
         if size.width == 0 || size.height == 0 {
             return;
         }
+        // The presenter holds swapchain handles; join it before they go.
+        self.stop_frame_gen_presenter();
         // Quiesce the acquire-ahead worker before the swapchain goes away: a
         // request in flight would otherwise touch a destroyed swapchain, and
         // a token it already delivered carries a dead image index (see
@@ -609,7 +618,7 @@ impl Renderer {
             size.width,
             size.height,
             old,
-            swapchain_options(self.present_mode, self.ui_blend),
+            swapchain_options(self.present_mode, self.ui_blend, self.fg_images),
         );
         // The render-finished semaphores track the swapchain's images, so they
         // follow it. `quiesce_gpu` above has already waited the device idle,
@@ -710,9 +719,60 @@ impl Renderer {
     /// latch set, frame warp never runs. Setting a latch resets the warp
     /// history.
     pub fn set_view_latch(&mut self, latch: Option<Box<dyn crate::latency::ViewLatch>>) {
-        self.view_latch = latch;
+        *self.view_latch_shared.lock().unwrap() = latch;
         if let Some(warp) = self.frame_warp.as_mut() {
             warp.reset();
+        }
+    }
+
+    /// Enable or disable extrapolation frame generation (see
+    /// [`crate::render::FrameGenSettings`]). `None` (the default) keeps
+    /// the ordinary frame byte-for-byte.
+    ///
+    /// Generation needs a view latch (see [`Self::set_view_latch`]) and
+    /// timeline semaphores; without either it stays inactive and frames
+    /// present exactly as without it. Enabling rebuilds the swapchain
+    /// with extra images for the presenter (and disabling gives them
+    /// back); the presenter thread and its snapshot ring start lazily
+    /// on the first generated frame.
+    pub fn set_frame_generation(&mut self, settings: Option<crate::render::FrameGenSettings>) {
+        let settings = settings.map(|s| s.sanitised());
+        if settings == self.frame_gen_settings {
+            return;
+        }
+        self.frame_gen_settings = settings;
+        let desired = settings.map(|s| (4 + 2 * s.multiplier).min(8)).unwrap_or(0);
+        if desired != self.fg_images {
+            self.fg_images = desired;
+            let (width, height) = self.display_size;
+            // Recreates the swapchain at the new image count and stops
+            // the presenter; it restarts on the next generated frame.
+            self.resize(PhysicalSize::new(width, height));
+            return;
+        }
+        match settings {
+            None => self.stop_frame_gen_presenter(),
+            Some(settings) => {
+                if let Some(handle) = &self.frame_gen {
+                    handle.shared.lock_settings(settings);
+                }
+            }
+        }
+    }
+
+    /// The frame-generation settings in effect; see
+    /// [`Self::set_frame_generation`].
+    pub fn frame_generation(&self) -> Option<crate::render::FrameGenSettings> {
+        self.frame_gen_settings
+    }
+
+    /// Presenter counters and timings since frame generation was first
+    /// enabled on this renderer (zero when it never ran). See
+    /// [`crate::render::FrameGenStats`].
+    pub fn frame_generation_stats(&self) -> crate::render::FrameGenStats {
+        match &self.frame_gen {
+            Some(handle) => handle.shared.stats_snapshot(),
+            None => crate::render::FrameGenStats::default(),
         }
     }
 
@@ -900,6 +960,8 @@ impl Renderer {
         if self.aa_mode == mode {
             return;
         }
+        // Snapshot sizes follow the blit source, which the mode changes.
+        self.stop_frame_gen_presenter();
         self.quiesce_gpu();
         self.aa_mode = mode;
         self.fsr_enabled = mode == AaMode::Fsr;
