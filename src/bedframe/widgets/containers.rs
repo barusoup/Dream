@@ -216,7 +216,7 @@ impl Ui {
                 self.active_id = None;
             }
         }
-        self.note_focusable(id, rect, true, false);
+        self.note_focusable(id, rect, true);
         let hover = self.hover_level(id, hovered || self.active_id == Some(id));
         let (w, h) = (rect.w, rect.h);
         let grab = Rect::new(
