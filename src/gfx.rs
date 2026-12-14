@@ -38,7 +38,9 @@ mod timing;
 pub mod vulkan;
 mod warp;
 
-pub(crate) use pipeline::{create_shadow_pipeline, create_shadow_pipeline_cull};
+pub(crate) use pipeline::{
+    create_scene_graphics_pipeline, create_shadow_pipeline, create_shadow_pipeline_cull,
+};
 pub use present::{GpuPreference, PresentMode};
 pub use rt::{RayTracingScene, RtInstance, RtMaterial, RtMeshHandle};
 pub use vulkan::{DynamicBuffers, GpuBuffer, GpuContext, GpuImage, PulledMesh};
