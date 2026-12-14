@@ -961,27 +961,7 @@ impl ImpostorAsset {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn gpu_ctx() -> Option<Arc<GpuContext>> {
-        std::panic::catch_unwind(|| {
-            #[cfg(windows)]
-            let ev = {
-                use winit::platform::windows::EventLoopBuilderExtWindows;
-                winit::event_loop::EventLoop::builder()
-                    .with_any_thread(true)
-                    .build()
-                    .ok()?
-            };
-            #[cfg(not(windows))]
-            let ev = winit::event_loop::EventLoop::new().ok()?;
-            let window = ev
-                .create_window(winit::window::Window::default_attributes().with_visible(false))
-                .ok()?;
-            Some(GpuContext::new_owned(Arc::new(window)))
-        })
-        .ok()
-        .flatten()
-    }
+    use crate::impostor::test_support::gpu_ctx;
 
     /// Build the smallest legal archive in memory: res 16, voxel 0, one
     /// opaque material at 1x1 maps.

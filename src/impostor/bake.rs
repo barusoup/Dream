@@ -760,6 +760,7 @@ fn rgba_srgb(px: &[f32]) -> [u8; 4] {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::impostor::test_support::gpu_ctx;
     use crate::model::{AlphaMode, Material, Mesh, Model, Node};
 
     fn flat_quad_model() -> Arc<Model> {
@@ -923,30 +924,6 @@ pub(crate) mod tests {
             "coverage-weighted AO {}, AO-weighted would be 0.82",
             levels[1][3]
         );
-    }
-
-    /// GPU tests need a window for the Vulkan surface; create a hidden one
-    /// and skip gracefully where that's not possible.
-    #[allow(deprecated)]
-    fn gpu_ctx() -> Option<Arc<GpuContext>> {
-        std::panic::catch_unwind(|| {
-            #[cfg(windows)]
-            let ev = {
-                use winit::platform::windows::EventLoopBuilderExtWindows;
-                winit::event_loop::EventLoop::builder()
-                    .with_any_thread(true)
-                    .build()
-                    .ok()?
-            };
-            #[cfg(not(windows))]
-            let ev = winit::event_loop::EventLoop::new().ok()?;
-            let window = ev
-                .create_window(winit::window::Window::default_attributes().with_visible(false))
-                .ok()?;
-            Some(GpuContext::new_owned(Arc::new(window)))
-        })
-        .ok()
-        .flatten()
     }
 
     pub(crate) fn cube_model() -> Arc<Model> {
