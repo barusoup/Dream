@@ -2324,11 +2324,8 @@ impl ApplicationHandler for Check {
             upscale: UpscalePreset::Native,
             sharpness: 0.6,
         };
-        let mut renderer = Renderer::new(
-            Arc::clone(&window),
-            include_str!("../app/scene.wgsl"),
-            settings,
-        );
+        let mut renderer =
+            Renderer::new(Arc::clone(&window), include_str!("../scene.wgsl"), settings);
         // Every check reads frames back, so keep the composed frame.
         renderer.set_frame_capture(true);
         let ctx = Arc::clone(renderer.context());

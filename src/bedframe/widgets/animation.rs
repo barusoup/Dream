@@ -12,7 +12,7 @@ impl Ui {
     /// presenting at the display's rate, but that group only changes `hz`
     /// times a second. That is the per-element (one widget) and per-group
     /// (whatever the scope wraps) dial; the app-wide cap lives on
-    /// [`crate::app::App::pacing`]. `None` restores the display rate.
+    /// [`crate::bedframe::pacing::FramePacing`]. `None` restores the display rate.
     ///
     /// ```
     /// use dream::bedframe::atlas::AtlasConfig;

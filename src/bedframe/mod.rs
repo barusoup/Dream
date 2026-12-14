@@ -89,6 +89,7 @@ pub mod font;
 mod hash;
 pub mod icons;
 pub mod layout;
+pub mod pacing;
 pub mod pixel;
 pub mod render;
 pub mod theme;

@@ -40,7 +40,7 @@ the full suite is the final confirmation, not the edit loop.
 - Stock chrome is borderless (buttons, panels, surfaces, resting text fields); add a ring explicitly with `Paint::border`, `PanelStyle::border` or `ButtonStyle::border`.
 - Shapes and text snap to the physical pixel grid; call `DrawList::set_pixel_snap(false)` (resets each frame) only for content that must move in sub-pixel steps.
 - To see UI changes, run `cargo run --release --bin bedframe_check` and open `target/bedframe-check/gallery/{dark,light}-{1x,2x}.png`.
-- Tests that write to `std::env::temp_dir()` (audio decode, impostor archives, `dream_app --selfcheck` export) fail with PermissionDenied in sandboxes that deny `%TEMP%`; that is environmental, not a regression.
+- Tests that write to `std::env::temp_dir()` (audio decode, impostor archives) fail with PermissionDenied in sandboxes that deny `%TEMP%`; that is environmental, not a regression.
 
 ## Rendering features
 
@@ -69,7 +69,6 @@ the full suite is the final confirmation, not the edit loop.
 - `cargo test --release --lib long_text_layout_profile -- --ignored --nocapture` — direct text-layout scaling with warmed glyphs.
 - `cargo run --release --bin bedframe_gpu_bench` — real Vulkan UI-only versus scene-under-opaque-UI CPU recording/submission timings and live allocator bytes. These are not GPU execution timings or complete driver memory.
 - `cargo run --release --bin bedframe_check` — GPU readback/pixel regressions; screenshots go under `target/bedframe-check/`. Any readback tool must call `Renderer::set_frame_capture(true)` before rendering the frames it reads.
-- `cargo run --release --bin dream_app -- --selfcheck` — app navigation, thumbnails, rendering, idle/wake, and hidden-window checks.
 - `cargo run --release --bin bedframe_mem_probe` — resident memory of a UI-only Vulkan app at each start-up stage, then the hot set after `dream::memory::trim_working_set`.
 - `cargo run --release --bin scene_check` — renders the 3D feature test scene per configuration to `target/scene-check/*.png`.
 - `cargo run --release --bin world_check` — culling and LOD world: culling on/off frame diffs, frustum and occlusion effectiveness, LOD dolly popping, impostor disk cache and timings; PNGs and failing-frame diagnostics go to `target/world-check/`.

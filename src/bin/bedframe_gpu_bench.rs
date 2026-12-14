@@ -105,11 +105,8 @@ impl ApplicationHandler for Probe {
                 )
                 .expect("probe window"),
         );
-        let mut renderer = Renderer::new(
-            window,
-            include_str!("../app/scene.wgsl"),
-            Settings::default(),
-        );
+        let mut renderer =
+            Renderer::new(window, include_str!("../scene.wgsl"), Settings::default());
         let frame = make_frame(renderer.display_size());
         for _ in 0..30 {
             render(&mut renderer, &frame, false);

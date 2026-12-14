@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use glam::Mat4;
 
-use dream::app::FramePacing;
+use dream::bedframe::pacing::FramePacing;
 use dream::bedframe::widgets::{
     ButtonStyle, Key, KeyFeed, LabelStyle, MenuItem, MenuStyle, NavInput, PanelStyle, ScrollAlign,
     ScrollBehavior, ScrollConfig, ScrollIntoViewOptions, ScrollMetrics, ScrollToOptions,

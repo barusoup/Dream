@@ -1,4 +1,3 @@
-pub mod app;
 pub mod audio;
 pub mod bedframe;
 pub mod camera;
@@ -24,6 +23,6 @@ pub use bedframe as ui;
 /// The stock scene shader. [`gfx::Renderer`] requires a scene pipeline even
 /// for an app that only draws UI; hosts that never shade a scene can pass
 /// this instead of carrying a copy of the engine's WGSL.
-pub const DEFAULT_SCENE_WGSL: &str = include_str!("app/scene.wgsl");
+pub const DEFAULT_SCENE_WGSL: &str = include_str!("scene.wgsl");
 
 extern crate self as dream;

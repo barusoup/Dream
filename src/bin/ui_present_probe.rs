@@ -192,11 +192,8 @@ impl ApplicationHandler for Probe {
                 )
                 .expect("probe window"),
         );
-        let mut renderer = Renderer::new(
-            window,
-            include_str!("../app/scene.wgsl"),
-            Settings::default(),
-        );
+        let mut renderer =
+            Renderer::new(window, include_str!("../scene.wgsl"), Settings::default());
         let size = renderer.display_size();
         let frame = make_frame(size, self.options.content);
         // Warm up: atlas upload, pipeline compile, first swapchain images.

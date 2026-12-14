@@ -69,7 +69,7 @@ mod tests {
     #[test]
     fn builtin_wgsl_shaders_hit_precompiled_cache() {
         assert!(precompiled_wgsl(crate::DEFAULT_SCENE_WGSL).is_some());
-        assert!(precompiled_wgsl(include_str!("../app/scene.wgsl")).is_some());
+        assert!(precompiled_wgsl(include_str!("../scene.wgsl")).is_some());
         assert!(precompiled_wgsl(include_str!("../bedframe/ui.wgsl")).is_some());
         assert!(precompiled_wgsl(include_str!("../blit.wgsl")).is_some());
         assert!(precompiled_wgsl(include_str!("../present.wgsl")).is_some());
