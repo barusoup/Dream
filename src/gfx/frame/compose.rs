@@ -170,12 +170,12 @@ impl Renderer {
                     .semaphore(handle.shared.ring.free[fg_slot])
                     .value(fg_cycle.saturating_sub(1))
                     .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .device_index(vk::QUEUE_FAMILY_IGNORED)];
+                    .device_index(0)];
                 let signals = [vk::SemaphoreSubmitInfo::default()
                     .semaphore(handle.shared.ring.ready[fg_slot])
                     .value(fg_cycle)
                     .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
-                    .device_index(vk::QUEUE_FAMILY_IGNORED)];
+                    .device_index(0)];
                 let infos = [vk::CommandBufferSubmitInfo::default()
                     .command_buffer(cmd)
                     .device_mask(0)];
@@ -301,18 +301,18 @@ impl Renderer {
                     .semaphore(self.image_available[frame])
                     .value(0)
                     .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                    .device_index(vk::QUEUE_FAMILY_IGNORED)];
+                    .device_index(0)];
                 let signals = [
                     vk::SemaphoreSubmitInfo::default()
                         .semaphore(self.render_finished[image_index as usize])
                         .value(0)
                         .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
-                        .device_index(vk::QUEUE_FAMILY_IGNORED),
+                        .device_index(0),
                     vk::SemaphoreSubmitInfo::default()
                         .semaphore(handle.shared.ring.ui_ready[fg_slot])
                         .value(fg_cycle)
                         .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
-                        .device_index(vk::QUEUE_FAMILY_IGNORED),
+                        .device_index(0),
                 ];
                 let infos = [vk::CommandBufferSubmitInfo::default()
                     .command_buffer(cmd_b)

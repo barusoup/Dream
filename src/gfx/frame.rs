@@ -279,12 +279,12 @@ impl Renderer {
                 .semaphore(self.image_available[frame])
                 .value(0)
                 .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                .device_index(vk::QUEUE_FAMILY_IGNORED)];
+                .device_index(0)];
             let signals = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(handle.shared.ring.ui_ready[slot])
                 .value(cycle)
                 .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
-                .device_index(vk::QUEUE_FAMILY_IGNORED)];
+                .device_index(0)];
             let submit = vk::SubmitInfo2::default()
                 .wait_semaphore_infos(&waits)
                 .signal_semaphore_infos(&signals);

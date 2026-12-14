@@ -128,9 +128,10 @@ pub(super) struct GenShared {
     blend_pipeline: vk::Pipeline,
     blend_layout: vk::PipelineLayout,
     blend_dsl: vk::DescriptorSetLayout,
-    blit_set: vk::DescriptorSet,
+    /// Per-ring-slot sets: each is updated only after its own slot fence.
+    blit_sets: [vk::DescriptorSet; 2],
     present_set: vk::DescriptorSet,
-    blend_set: vk::DescriptorSet,
+    blend_sets: [vk::DescriptorSet; 2],
     pools: Vec<vk::DescriptorPool>,
     query_pool: vk::QueryPool,
 }
@@ -385,7 +386,7 @@ fn signal_free(shared: &GenShared, seq: u64) {
         .semaphore(shared.ring.free[slot])
         .value(cycle)
         .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
-        .device_index(vk::QUEUE_FAMILY_IGNORED)];
+        .device_index(0)];
     let submit = vk::SubmitInfo2::default().signal_semaphore_infos(&signals);
     unsafe {
         match shared.present_queue {
@@ -535,7 +536,7 @@ impl GenShared {
                 super::timing::elapsed_timestamp_ticks(results[0], results[2], bits)
             {
                 let ms = ticks as f32 * period_ms;
-                if ms.is_finite() && ms > 0.0 {
+                if ms.is_finite() && ms > 0.0 && ms < 50.0 {
                     sum += ms;
                     n += 1;
                 }
@@ -691,7 +692,7 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
     }
     // Blit the warped frame into the presenter display image.
     {
-        write_sampled(device, shared.blit_set, 0, warped_view);
+        write_sampled(device, shared.blit_sets[ring], 0, warped_view);
         let color = attachment_in(
             shared.display.view,
             vk::ImageLayout::GENERAL,
@@ -729,7 +730,7 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
                 vk::PipelineBindPoint::GRAPHICS,
                 shared.blit_layout,
                 0,
-                &[shared.blit_set],
+                &[shared.blit_sets[ring]],
                 &[],
             );
             let push = BlitPush::from_settings(&meta.render_settings);
@@ -761,7 +762,7 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
                 &[],
                 &[],
             );
-            write_sampled(device, shared.blend_set, 0, snap.ui.view);
+            write_sampled(device, shared.blend_sets[ring], 0, snap.ui.view);
             let color = attachment_in(
                 shared.display.view,
                 vk::ImageLayout::GENERAL,
@@ -797,7 +798,7 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
                 vk::PipelineBindPoint::GRAPHICS,
                 shared.blend_layout,
                 0,
-                &[shared.blend_set],
+                &[shared.blend_sets[ring]],
                 &[],
             );
             let scale: [f32; 1] = [1.0];
@@ -889,23 +890,23 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
             .semaphore(shared.ring.ready[meta.slot])
             .value(meta.cycle)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .device_index(vk::QUEUE_FAMILY_IGNORED),
+            .device_index(0),
         vk::SemaphoreSubmitInfo::default()
             .semaphore(shared.ring.ui_ready[meta.slot])
             .value(meta.cycle)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .device_index(vk::QUEUE_FAMILY_IGNORED),
+            .device_index(0),
         vk::SemaphoreSubmitInfo::default()
             .semaphore(shared.acquire_sems[ring])
             .value(0)
             .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-            .device_index(vk::QUEUE_FAMILY_IGNORED),
+            .device_index(0),
     ];
     let signals = [vk::SemaphoreSubmitInfo::default()
         .semaphore(shared.render_finished[image_index_usize])
         .value(0)
         .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
-        .device_index(vk::QUEUE_FAMILY_IGNORED)];
+        .device_index(0)];
     let infos = [vk::CommandBufferSubmitInfo::default()
         .command_buffer(cmd)
         .device_mask(0)];
@@ -1155,13 +1156,17 @@ impl Renderer {
         // Presenter display image (its own, so real-frame capture and
         // direct composition are never touched by generated frames).
         let display = super::pipeline::build_display(&ctx, display_size, self.display_fmt);
-        let (blit_pool, blit_set) = presenter_set(&ctx, self.blit_dsl, "fg blit");
+        let (blit_pool0, blit_set0) = presenter_set(&ctx, self.blit_dsl, "fg blit 0");
+        let (blit_pool1, blit_set1) = presenter_set(&ctx, self.blit_dsl, "fg blit 1");
         let (present_pool, present_set) = presenter_set(&ctx, self.blit_dsl, "fg present");
-        let (blend_pool_p, blend_set_p) = presenter_set(&ctx, blend_dsl, "fg blend");
-        write_sampler(device, blit_set, 1, self.sampler);
+        let (blend_pool0, blend_set0) = presenter_set(&ctx, blend_dsl, "fg blend 0");
+        let (blend_pool1, blend_set1) = presenter_set(&ctx, blend_dsl, "fg blend 1");
+        write_sampler(device, blit_set0, 1, self.sampler);
+        write_sampler(device, blit_set1, 1, self.sampler);
         write_sampler(device, present_set, 1, self.sampler);
         write_sampled(device, present_set, 0, display.view);
-        write_sampler(device, blend_set_p, 1, self.sampler);
+        write_sampler(device, blend_set0, 1, self.sampler);
+        write_sampler(device, blend_set1, 1, self.sampler);
         let cmd_pool = unsafe {
             device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
@@ -1226,10 +1231,10 @@ impl Renderer {
             blend_pipeline,
             blend_layout,
             blend_dsl,
-            blit_set,
+            blit_sets: [blit_set0, blit_set1],
             present_set,
-            blend_set: blend_set_p,
-            pools: vec![blit_pool, present_pool, blend_pool_p],
+            blend_sets: [blend_set0, blend_set1],
+            pools: vec![blit_pool0, blit_pool1, present_pool, blend_pool0, blend_pool1],
             query_pool,
         });
         // Real-frame blend sets, one per frame slot.
