@@ -1594,12 +1594,20 @@ impl Check {
             "a UI frame must never pay a blocking submission"
         );
         let unicode_extra = step.extra == Some(Extra::Unicode);
-        // CJK/emoji shape through the native (CoreText) text path, which
-        // resolves system script faces; off macOS no role faces exist and
-        // clusters are hidden by design (never boxes) — so the expected
-        // result differs per platform.
-        let unicode_native = unicode_extra && cfg!(target_os = "macos");
-        let unicode_hidden = unicode_extra && !cfg!(target_os = "macos");
+        // Emoji: on macOS they shape through the native (CoreText) path. Off
+        // macOS the portable path resolves the system emoji face lazily
+        // (Windows `seguiemj.ttf`), so emoji draw coloured when that file
+        // exists. CJK has no off-macOS face and stays hidden (never boxes).
+        // Without the emoji file, the whole string hides as before.
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let emoji_face_present = !cfg!(target_os = "macos")
+            && std::path::Path::new(&system_root)
+                .join("Fonts")
+                .join("seguiemj.ttf")
+                .exists();
+        let unicode_native = unicode_extra && (cfg!(target_os = "macos") || emoji_face_present);
+        // Only reached with no emoji face: the CJK and emoji clusters hide.
+        let unicode_hidden = unicode_extra && !cfg!(target_os = "macos") && !emoji_face_present;
         let (pixels, width, height) = renderer.capture_rgba8();
         let dir = std::path::Path::new("target/bedframe-check");
         let path = dir.join(format!("{}.png", step.name));

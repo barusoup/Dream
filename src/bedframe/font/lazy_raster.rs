@@ -8,7 +8,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use ttf_parser::{Face, GlyphId, OutlineBuilder};
+use ttf_parser::{Face, GlyphId, OutlineBuilder, Tag};
+
+/// Largest colour glyph bitmap composited on the portable path (pixels).
+/// Bigger colour glyphs fall back to their base outline's coverage.
+const MAX_COLOUR_PIXELS: usize = 1 << 22;
 
 const CURVE_SCALE: f32 = 100.0;
 
@@ -299,6 +303,73 @@ impl OutlineBuilder for GeometryBuilder {
     }
 }
 
+fn be_u16(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn be_u32(data: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize)
+}
+
+/// The COLR v0 layers of base glyph `gid`, bottom to top, as
+/// `(layer glyph, palette index)` pairs (`0xFFFF` = the text foreground).
+///
+/// Read by hand because ttf-parser 0.20 accepts only COLR version 0, while
+/// Windows 11's `seguiemj.ttf` is version 1. A version-1 table keeps the
+/// version-0 base-glyph and layer records at the front (same offsets), and
+/// its emoji all have them, so the layers come from there. The v1 paint
+/// graphs are not read.
+fn colr_v0_layers(colr: &[u8], gid: u16) -> Option<Vec<(u16, u16)>> {
+    let version = be_u16(colr, 0)?;
+    if version > 1 {
+        return None;
+    }
+    let base_count = be_u16(colr, 2)? as usize;
+    let base_off = be_u32(colr, 4)?;
+    let layer_off = be_u32(colr, 8)?;
+    let layer_count = be_u16(colr, 12)? as usize;
+    // Base records are sorted by glyph id: binary search, 6 bytes each.
+    let (mut lo, mut hi) = (0usize, base_count);
+    let record = loop {
+        if lo >= hi {
+            return None;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let at = base_off + mid * 6;
+        let found = be_u16(colr, at)?;
+        match found.cmp(&gid) {
+            std::cmp::Ordering::Equal => {
+                break (
+                    be_u16(colr, at + 2)? as usize,
+                    be_u16(colr, at + 4)? as usize,
+                );
+            }
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    };
+    let (first, count) = record;
+    if first + count > layer_count {
+        return None;
+    }
+    (first..first + count)
+        .map(|index| {
+            let at = layer_off + index * 4;
+            Some((be_u16(colr, at)?, be_u16(colr, at + 2)?))
+        })
+        .collect()
+}
+
+/// One entry of CPAL palette `palette` as straight RGBA. CPAL stores
+/// colour records as B, G, R, A.
+fn cpal_colour(cpal: &[u8], palette: u16, entry: u16) -> Option<[u8; 4]> {
+    let first = be_u16(cpal, 12 + 2 * palette as usize)? as usize;
+    let records = be_u32(cpal, 8)?;
+    let at = records + 4 * (first + entry as usize);
+    let rec = cpal.get(at..at + 4)?;
+    Some([rec[2], rec[1], rec[0], rec[3]])
+}
+
 struct CompiledGlyph {
     v_lines: Vec<Line>,
     m_lines: Vec<Line>,
@@ -468,6 +539,8 @@ pub(crate) struct LazyFont {
     default_advance: u16,
     has_legacy_kern: bool,
     gpos_first_glyphs: Vec<u64>,
+    /// The face carries a COLR table, so colour rasters are possible.
+    has_colr: bool,
     ascii_kern: OnceLock<Option<Box<[i16; 128 * 128]>>>,
     kern_cache: Mutex<HashMap<u32, i16>>,
     /// Non-ASCII `char` -> `(glyph_id, advance_units)`; glyph 0 when unmapped.
@@ -537,6 +610,8 @@ impl LazyFont {
                 }
             }
         }
+        // ttf-parser 0.20 only parses COLR version 0, so test the raw table.
+        let has_colr = face.raw_face().table(Tag::from_bytes(b"COLR")).is_some();
         Ok(Self {
             data,
             units_per_em,
@@ -546,6 +621,7 @@ impl LazyFont {
             default_advance,
             has_legacy_kern,
             gpos_first_glyphs,
+            has_colr,
             ascii_kern: OnceLock::new(),
             kern_cache: Mutex::new(HashMap::new()),
             glyph_cache: Mutex::new(HashMap::new()),
@@ -746,34 +822,136 @@ impl LazyFont {
         Some(table)
     }
 
+    /// The compiled outline for glyph `gid`, compiled and cached on a miss.
+    /// `None` when the font no longer parses.
+    fn compiled(&self, gid_u16: u16) -> Option<Arc<CompiledGlyph>> {
+        let mut map = self.compiled.lock().unwrap();
+        if let Some(existing) = map.get(&gid_u16) {
+            return Some(Arc::clone(existing));
+        }
+        let face = Face::parse(&self.data, 0).ok()?;
+        if map.len() >= 512 {
+            map.clear();
+        }
+        let gid = GlyphId(gid_u16);
+        let adv_w = face.glyph_hor_advance(gid).unwrap_or(0) as f32;
+        let adv_h = face.glyph_ver_advance(gid).unwrap_or(0) as f32;
+        let mut builder = GeometryBuilder::new(self.units_per_em);
+        face.outline_glyph(gid, &mut builder);
+        let built = Arc::new(builder.finalize(adv_w, adv_h));
+        map.insert(gid_u16, Arc::clone(&built));
+        Some(built)
+    }
+
     pub fn rasterize(&self, ch: char, px: f32) -> (fontdue::Metrics, Vec<u8>) {
         if px <= 0.0 || !px.is_finite() {
             return (fontdue::Metrics::default(), Vec::new());
         }
-        let gid_u16 = self.glyph_index(ch);
-        let gid = GlyphId(gid_u16);
-        let compiled = {
-            let mut map = self.compiled.lock().unwrap();
-            if let Some(existing) = map.get(&gid_u16) {
-                Arc::clone(existing)
-            } else {
-                let Ok(face) = Face::parse(&self.data, 0) else {
-                    return (fontdue::Metrics::default(), Vec::new());
-                };
-                if map.len() >= 512 {
-                    map.clear();
-                }
-                let adv_w = face.glyph_hor_advance(gid).unwrap_or(0) as f32;
-                let adv_h = face.glyph_ver_advance(gid).unwrap_or(0) as f32;
-                let mut builder = GeometryBuilder::new(self.units_per_em);
-                face.outline_glyph(gid, &mut builder);
-                let built = Arc::new(builder.finalize(adv_w, adv_h));
-                map.insert(gid_u16, Arc::clone(&built));
-                built
-            }
+        let Some(compiled) = self.compiled(self.glyph_index(ch)) else {
+            return (fontdue::Metrics::default(), Vec::new());
         };
+        rasterize_compiled(&compiled, px / self.units_per_em)
+    }
+
+    /// Colour raster of a COLR v0 colour glyph: straight-alpha RGBA8 (sRGB
+    /// values from palette 0), `None` when `ch` is not a colour glyph (the
+    /// caller then uses [`Self::rasterize`]).
+    ///
+    /// Each layer's outline is rasterized with the coverage rasterizer at
+    /// the same size and origin, then the layers are composited bottom to
+    /// top (source-over) into the union of their bounds. Foreground layers
+    /// (palette index 0xFFFF) are white, so the draw path can tint them.
+    /// COLR v1 paint graphs are not read.
+    pub fn rasterize_color(&self, ch: char, px: f32) -> Option<(fontdue::Metrics, Vec<u8>)> {
+        if !self.has_colr || px <= 0.0 || !px.is_finite() {
+            return None;
+        }
+        let gid = self.glyph_index(ch);
+        if gid == 0 {
+            return None;
+        }
+        let face = Face::parse(&self.data, 0).ok()?;
+        let colr = face.raw_face().table(Tag::from_bytes(b"COLR"))?;
+        let cpal = face.raw_face().table(Tag::from_bytes(b"CPAL"));
+        let layers = colr_v0_layers(colr, gid)?;
         let scale = px / self.units_per_em;
-        rasterize_compiled(&compiled, scale)
+        let mut parts = Vec::with_capacity(layers.len());
+        for (layer_gid, palette_index) in layers {
+            let Some(compiled) = self.compiled(layer_gid) else {
+                continue;
+            };
+            let (metrics, coverage) = rasterize_compiled(&compiled, scale);
+            if metrics.width == 0 || metrics.height == 0 {
+                continue;
+            }
+            let colour = if palette_index == 0xFFFF {
+                [255, 255, 255, 255]
+            } else {
+                cpal_colour(cpal?, 0, palette_index)?
+            };
+            parts.push((metrics, coverage, colour));
+        }
+        let advance = face.glyph_hor_advance(GlyphId(gid)).unwrap_or(0) as f32 * scale;
+        let empty = fontdue::Metrics {
+            advance_width: advance,
+            ..fontdue::Metrics::default()
+        };
+        if parts.is_empty() {
+            return Some((empty, Vec::new()));
+        }
+        // Union of the layer bitmaps. A bitmap's top row sits at
+        // `ymin + height` (y up), its left column at `xmin`.
+        let x0 = parts.iter().map(|p| p.0.xmin).min()?;
+        let x1 = parts.iter().map(|p| p.0.xmin + p.0.width as i32).max()?;
+        let top = parts.iter().map(|p| p.0.ymin + p.0.height as i32).max()?;
+        let bottom = parts.iter().map(|p| p.0.ymin).min()?;
+        let width = (x1 - x0) as usize;
+        let height = (top - bottom) as usize;
+        if width * height > MAX_COLOUR_PIXELS {
+            return None;
+        }
+        // Premultiplication-free accumulator: straight RGB plus alpha, 0..1.
+        let mut acc = vec![[0.0f32; 4]; width * height];
+        for (metrics, coverage, [r, g, b, a]) in parts {
+            let dx = (metrics.xmin - x0) as usize;
+            let dy = (top - (metrics.ymin + metrics.height as i32)) as usize;
+            let src_rgb = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
+            let colour_alpha = a as f32 / 255.0;
+            for row in 0..metrics.height {
+                for col in 0..metrics.width {
+                    let cov = coverage[row * metrics.width + col];
+                    if cov == 0 {
+                        continue;
+                    }
+                    let src_a = cov as f32 / 255.0 * colour_alpha;
+                    let dst = &mut acc[(dy + row) * width + dx + col];
+                    let keep = dst[3] * (1.0 - src_a);
+                    let out_a = src_a + keep;
+                    if out_a > 0.0 {
+                        for k in 0..3 {
+                            dst[k] = (src_rgb[k] * src_a + dst[k] * keep) / out_a;
+                        }
+                    }
+                    dst[3] = out_a;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(width * height * 4);
+        for px in &acc {
+            for &channel in px {
+                out.push((channel * 255.0).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+        let metrics = fontdue::Metrics {
+            xmin: x0,
+            ymin: bottom,
+            width,
+            height,
+            advance_width: advance,
+            advance_height: 0.0,
+            bounds: fontdue::OutlineBounds::default(),
+        };
+        Some((metrics, out))
     }
 
     /// Address of the font's byte storage, so tests can tell borrowed from owned.
