@@ -63,7 +63,8 @@ fn cloud_coverage_shape(shape: f32, coverage: f32) -> f32 {
 // Henyey-Greenstein phase function, normalised to 1 / (4 pi) at isotropy.
 fn cloud_hg(c: f32, g: f32) -> f32 {
     let g2 = g * g;
-    return (1.0 - g2) / (4.0 * CLOUD_PI * pow(max(1.0 + g2 - 2.0 * g * c, 1e-4), 1.5));
+    let d = max(1.0 + g2 - 2.0 * g * c, 1e-4);
+    return (1.0 - g2) / (4.0 * CLOUD_PI * d * sqrt(d));
 }
 
 // Integer hash of a lattice cell (wrapping u32 arithmetic).
@@ -176,6 +177,7 @@ struct ViewParams {
     // x: frame index, y: 1 when the history is invalid.
     state: vec4<f32>,
     // x: view march steps, the cap of the step count per ray.
+    // y: distance growth of the step size per metre along the ray.
     march: vec4<f32>,
 };
 
@@ -258,13 +260,25 @@ fn cloud_column_top(shape_tex: texture_3d<f32>, samp: sampler, xz: vec2<f32>, co
 // the noise along its y axis (shapes change in place).
 fn cloud_density(cp: CloudParams, shape_tex: texture_3d<f32>, detail_tex: texture_3d<f32>,
     samp: sampler, world: vec3<f32>, h: f32) -> f32 {
-    if h < 0.0 || h > 1.0 {
+    // The dome is exactly zero at the layer's bottom and top faces.
+    if h <= 0.0 || h >= 1.0 {
         return 0.0;
     }
     let t = cp.drift.w;
     let cov = cp.shape.x;
     let scale = cp.shape.z;
     let p = vec3<f32>(world.x + cp.drift.x * t, world.y, world.z + cp.drift.y * t);
+    let evo = vec3<f32>(0.0, cp.drift.z * t, 0.0);
+    // Low-frequency Perlin-Worley at period scale: the cloud map.
+    let base_v = textureSampleLevel(shape_tex, samp, p / scale + evo, 0.0);
+    // Cheap exact empty test: the full shape remaps `base_v.r` with a
+    // threshold in [0, 0.3] (never above the identity remap), so it is zero
+    // whenever the identity-remapped shape is, which for the coverage
+    // smoothstep means `base_v.r` at or below its low edge. The remaining
+    // samples can then be skipped.
+    if base_v.r <= (1.0 - cov) * 0.8 {
+        return 0.0;
+    }
     let top = cloud_column_top(shape_tex, samp, p.xz, cov, scale);
     if h > top {
         return 0.0;
@@ -274,9 +288,6 @@ fn cloud_density(cp: CloudParams, shape_tex: texture_3d<f32>, detail_tex: textur
     if dome <= 0.0 {
         return 0.0;
     }
-    let evo = vec3<f32>(0.0, cp.drift.z * t, 0.0);
-    // Low-frequency Perlin-Worley at period scale: the cloud map.
-    let base_v = textureSampleLevel(shape_tex, samp, p / scale + evo, 0.0);
     // Billows: Worley fbm (detail R) at period scale / 3, carving rounded lobes.
     let billow = textureSampleLevel(detail_tex, samp, p * (3.0 / scale) + evo, 0.0).r;
     let shape = cloud_remap(base_v.r, (1.0 - billow) * 0.3, 1.0, 0.0, 1.0);
@@ -316,23 +327,23 @@ fn cloud_lobes(c: f32, s: f32) -> f32 {
     return mix(cloud_hg(c, 0.8 * s), cloud_hg(c, -0.3 * s), 0.3);
 }
 
-// Multiple-scattering sun term (three octaves, each attenuated and blurred
-// toward isotropy), with the silver-lining highlight on the first octave.
-fn cloud_sun_scatter(tau: f32, c: f32, silver: f32) -> f32 {
-    var sum = 0.0;
-    var a = 1.0;
-    var b = 1.0;
-    var s = 1.0;
-    for (var n = 0; n < 3; n++) {
-        var ph = cloud_lobes(c, s);
-        if n == 0 {
-            ph += silver * cloud_hg(c, 0.95);
-        }
-        sum += a * exp(-tau * b) * ph;
-        a *= 0.5;
-        b *= 0.5;
-        s *= 0.5;
-    }
+// Phase of the three multiple-scattering octaves at view-sun cosine `c`:
+// each octave is attenuated and blurred toward isotropy, with the
+// silver-lining highlight on the first. Constant along one ray, so the march
+// computes it once instead of per sample.
+fn cloud_sun_phases(c: f32, silver: f32) -> vec3<f32> {
+    return vec3<f32>(
+        cloud_lobes(c, 1.0) + silver * cloud_hg(c, 0.95),
+        cloud_lobes(c, 0.5),
+        cloud_lobes(c, 0.25),
+    );
+}
+
+// Multiple-scattering sun term from the per-ray octave phases.
+fn cloud_sun_scatter(tau: f32, phases: vec3<f32>) -> f32 {
+    let sum = exp(-tau) * phases.x
+        + 0.5 * exp(-tau * 0.5) * phases.y
+        + 0.25 * exp(-tau * 0.25) * phases.z;
     return sum * CLOUD_SUN_GAIN;
 }
 
@@ -377,6 +388,10 @@ fn cloud_integrate(cp: CloudParams, atmo: AtmoParams, shape_tex: texture_3d<f32>
     var front = CLOUD_NO_HIT;
     var back = CLOUD_NO_HIT;
     let cos_sun = dot(dir, sun);
+    // Sun phases are constant along the ray; computed at the first sample
+    // worth lighting, so rays that miss the cloud never pay for them.
+    var sun_phases = vec3<f32>(0.0);
+    var have_phases = false;
     for (var i = 0u; i < budget; i++) {
         if t >= t1 || trans < 0.01 {
             break;
@@ -420,12 +435,16 @@ fn cloud_integrate(cp: CloudParams, atmo: AtmoParams, shape_tex: texture_3d<f32>
         // The sun term is skipped where the sample carries almost no weight.
         var sun_l = vec3<f32>(0.0);
         if w > 0.002 {
+            if !have_phases {
+                sun_phases = cloud_sun_phases(cos_sun, cp.look.x);
+                have_phases = true;
+            }
             let tau_l = cloud_light_depth(cp, shape_tex, detail_tex, samp, local, sun, o, cam);
             let tr = atmo_transmittance(atmo, tlut, lut_samp, r * 0.001, dot(local, sun) / r);
             // Beer-powder: thin edges scatter more forward than they absorb.
             let powder = mix(1.0, 1.0 - exp(-2.0 * sig * fine_t), 0.5);
             sun_l = atmo.sun_irradiance.rgb * tr
-                * cloud_sun_scatter(tau_l, cos_sun, cp.look.x) * powder;
+                * cloud_sun_scatter(tau_l, sun_phases) * powder;
         }
         let ambient = amb_zenith * cp.look.y * mix(0.6, 1.0, clamp(h, 0.0, 1.0));
         radiance += w * (sun_l + ambient);
@@ -480,6 +499,10 @@ fn cloud_sun_transmittance(cp: CloudParams, shape_tex: texture_3d<f32>,
         let h = (length(q) - rb) / cp.layer.z;
         tau += cloud_density(cp, shape_tex, detail_tex, samp, cp.cam.xyz + (q - o), h)
             * CLOUD_EXTINCTION * dt;
+        // exp(-7) is below a tenth of a percent of sun visibility.
+        if tau > 7.0 {
+            break;
+        }
     }
     return exp(-tau);
 }

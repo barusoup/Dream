@@ -58,9 +58,11 @@ pub struct CloudSettings {
     pub shadow_strength: f32,
 }
 
-/// Step counts of the view clouds. Each ray takes about one sample per 60 m of
-/// cloud it crosses, between 8 and the view steps of the level. The panorama
-/// used for reflections does not change with the level.
+/// Step counts of the view clouds. The fine step inside cloud is the layer
+/// thickness divided by about 1.1 times the view steps (clamped to 16 to 96 m,
+/// then scaled up with distance along the ray), with coarser steps through
+/// empty space. The panorama used for reflections does not change with the
+/// level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CloudQuality {
     /// 32 view steps and 3 light steps per sample.

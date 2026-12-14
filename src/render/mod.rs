@@ -136,15 +136,22 @@
 //! separately.
 //!
 //! Clouds add to the post pass (the cloud shadow map is recorded before the
-//! scene pass). Measured by `scene_check`'s view-cloud checks on the development
-//! machine with TAA, over three runs, the post-pass GPU time was as follows.
-//! Ground camera on the horizon, 1280x720: 0.08 to 0.09 ms with clouds off, 0.33
-//! to 0.37 ms with [`CloudQuality::Low`], 0.43 to 1.01 ms with `Medium` and 0.49
-//! to 0.65 ms with `High`. Inside the layer, 1280x720: 0.08 to 0.10, 0.28 to 0.30,
-//! 0.35 to 0.38 and 0.40 to 0.45 ms. Horizon at 2560x1440: 0.21 to 0.22 ms with
-//! clouds off, and 0.80 to 3.5 ms with clouds on, which varied most between runs.
-//! The view cost scales with the render size and the view steps; the panorama and
-//! the shadow map are fixed-size.
+//! scene pass). Measured by `scene_check`'s `clouds_timing` case (mean of the
+//! last 60 frames) on the development machine with TAA, ground camera on the
+//! horizon at 1280x720: 0.11 ms with clouds off, 0.33 to 0.35 ms with
+//! [`CloudQuality::Low`], 0.39 to 0.41 ms with `Medium` and 0.45 to 0.47 ms
+//! with `High`. Inside the layer at 1280x720: 0.12, 0.36 to 0.38, 0.44 to 0.46
+//! and 0.50 to 0.54 ms. At 2560x1440 the horizon view measured 0.24 ms off and
+//! 0.77 to 0.91 ms with clouds on across the qualities; inside the layer 0.26 ms
+//! off and 0.84 to 1.23 ms with clouds on. The 1440p figures are the least
+//! stable: the full-resolution resolve and composite occasionally measure
+//! several milliseconds for minutes at a time (with clouds off, TAA and blit
+//! show the same episodes), while the march, panorama and shadow map stay
+//! fast; in quiet periods the totals above apply. Per pass at 720p the march
+//! is 0.03 to 0.10 ms by quality and view, the resolve 0.07 to 0.23 ms, the
+//! panorama refresh about 0.02 ms and the cloud shadow map about 0.002 ms.
+//! The view cost scales with render size and view steps; the panorama and the
+//! shadow map are fixed-size.
 //!
 //! # Custom scene shaders
 //!

@@ -22,8 +22,8 @@ use super::SCENE_FORMAT;
 use super::clouds::{ATMO_PARAMS_SIZE, CloudParams, MarchInputs, PARAMS_SIZE, compose};
 use super::post::{BindKind, FullscreenTarget, PostPass, create_general_image, host_uniform_slots};
 use super::vulkan::{GpuBuffer, GpuContext, GpuImage};
-use crate::render::CloudSettings;
 use crate::render::quality_params;
+use crate::render::{CloudQuality, CloudSettings};
 use ash::vk;
 use glam::{Mat4, Vec3};
 use std::sync::Arc;
@@ -98,6 +98,8 @@ pub(crate) struct CloudView {
     frames: u64,
     params: Vec<GpuBuffer>,
     cloud_params: Vec<GpuBuffer>,
+    /// Bilinear clamp-to-edge sampler for the history read in the resolve.
+    hist_sampler: vk::Sampler,
     march: PostPass,
     resolve: PostPass,
     composite: PostPass,
@@ -141,6 +143,7 @@ impl CloudView {
                 BindKind::Storage(COLOUR_FORMAT),
                 BindKind::Storage(DIST_FORMAT),
                 BindKind::Sampled,
+                BindKind::Sampler,
             ],
         );
         let composite = PostPass::new_fullscreen(
@@ -178,6 +181,7 @@ impl CloudView {
             frames: 0,
             params: host_uniform_slots(ctx, "cloud view params", VIEW_PARAMS_SIZE),
             cloud_params: host_uniform_slots(ctx, "cloud view cloud params", PARAMS_SIZE),
+            hist_sampler: ctx.create_sampler("cloud view history sampler"),
             march,
             resolve,
             composite,
@@ -212,6 +216,14 @@ impl CloudView {
         let slots = self.params.len();
         let invalid = reset || !self.valid;
         let steps = quality_params(settings.quality).0 as f32;
+        // Step growth with distance along the ray, per quality: Low reaches
+        // far clouds in far fewer samples (the aerial fade hides the softer
+        // sampling at those distances); High keeps the gentlest growth.
+        let growth = match settings.quality {
+            CloudQuality::Low => 0.00040,
+            CloudQuality::Medium => 0.00028,
+            CloudQuality::High => 0.00024,
+        };
         let block = ViewParams {
             inv_vp: view.inv_vp.to_cols_array_2d(),
             prev_vp: view.prev_vp.to_cols_array_2d(),
@@ -236,7 +248,7 @@ impl CloudView {
                 0.0,
                 0.0,
             ],
-            march: [steps, 0.0, 0.0, 0.0],
+            march: [steps, growth, 0.0, 0.0],
         };
         self.params[slot % slots].write(0, bytemuck::bytes_of(&block));
         self.cloud_params[slot % slots].write(0, bytemuck::bytes_of(cp));
@@ -271,6 +283,7 @@ impl CloudView {
         r.bind_storage(slot, 4, self.hist_colour[cur].view, COLOUR_FORMAT);
         r.bind_storage(slot, 5, self.hist_dist[cur].view, DIST_FORMAT);
         r.bind_sampled(slot, 6, inputs.depth);
+        r.bind_sampler(slot, 7, self.hist_sampler);
         mark("cloud resolve");
         r.dispatch(cmd, slot, self.size.0, self.size.1);
 
@@ -302,6 +315,16 @@ impl CloudView {
 
         self.last = cur;
         self.valid = true;
+    }
+}
+
+impl Drop for CloudView {
+    fn drop(&mut self) {
+        // The passes and images drop after this; the GPU must be idle first.
+        unsafe {
+            let _ = self.ctx.device().device_wait_idle();
+            self.ctx.device().destroy_sampler(self.hist_sampler, None);
+        }
     }
 }
 
