@@ -244,6 +244,7 @@ mod clouds;
 mod fog;
 mod settings;
 mod shadows;
+mod warp;
 
 pub use atmosphere::{
     AtmosphereModel, AtmosphereSettings, SKY_ENV_MIPS, SKY_ENV_SIZE, SKYVIEW_SIZE,
@@ -260,6 +261,7 @@ pub(crate) use clouds::{
     refresh_offset,
 };
 pub use fog::{FogResolution, FogSettings};
+pub use warp::FrameWarpSettings;
 pub use settings::{
     AoSettings, GiSettings, IndirectQuality, OcclusionSettings, RayTracingSettings,
     ReflectionSettings, RenderSettings, ShadowFilter, ShadowSettings, TaaSettings, Tonemap,
