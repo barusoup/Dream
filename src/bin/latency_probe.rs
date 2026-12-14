@@ -5,7 +5,10 @@
 //! submit, plus the `queue_present` call) and the warp pass GPU time from
 //! the pass timer.
 //!
-//! Run `cargo run --release --bin latency_probe [-- --frames 300]`. The
+//! Run `cargo run --release --bin latency_probe [-- --frames 300] [--preset
+//! low]` (`off`, `low`, `medium`, `high` or `ultra`, the default). Heavy
+//! presets need free VRAM: when other processes hold most of it, the driver
+//! pages resources mid-frame and every pass timing inflates. The
 //! latch is the real [`MouseLookLatch`] over a [`RawMouse`] when raw input
 //! starts; the camera holds still, so it latches an identity view and the
 //! numbers are the warp's cost, not its visual benefit.
@@ -97,6 +100,8 @@ struct Totals {
     latch_to_present_us: f64,
     warp_ms: f64,
     warp_samples: usize,
+    /// Per-pass GPU time sums over the measured frames: (label, ms, frames).
+    passes: Vec<(&'static str, f64, usize)>,
 }
 
 fn run(loop_: &ActiveEventLoop) -> bool {
@@ -140,7 +145,22 @@ fn run(loop_: &ActiveEventLoop) -> bool {
         ui: None,
     };
 
-    renderer.set_render_settings(RenderSettings::ultra());
+    let preset = std::env::args()
+        .skip_while(|a| a != "--preset")
+        .nth(1)
+        .unwrap_or_else(|| "ultra".to_string());
+    let settings = match preset.as_str() {
+        "off" => RenderSettings::off(),
+        "low" => RenderSettings::low(),
+        "medium" => RenderSettings::medium(),
+        "high" => RenderSettings::high(),
+        "ultra" => RenderSettings::ultra(),
+        other => {
+            eprintln!("unknown preset {other}; use off, low, medium, high or ultra");
+            return false;
+        }
+    };
+    renderer.set_render_settings(settings);
     renderer.set_scene_time_scale(0.0);
     renderer.set_scene_time(10.0);
 
@@ -162,7 +182,7 @@ fn run(loop_: &ActiveEventLoop) -> bool {
         }
     };
     println!(
-        "latency probe: {W}x{H} ultra (clouds on), latch = {}",
+        "latency probe: {W}x{H} {preset}, latch = {}",
         if look.is_some() {
             "MouseLookLatch"
         } else {
@@ -188,6 +208,7 @@ fn run(loop_: &ActiveEventLoop) -> bool {
                 latch_to_present_us: 0.0,
                 warp_ms: 0.0,
                 warp_samples: 0,
+                passes: Vec::new(),
             };
             // Loop until the warmup and measured counts fill: skipped
             // frames (acquire timeouts at this scene's frame time) and
@@ -223,6 +244,15 @@ fn run(loop_: &ActiveEventLoop) -> bool {
                     totals.latch_wait_us += f64::from(phases.latch_wait_us);
                     totals.latch_to_present_us +=
                         f64::from(phases.latch_to_submit_us + phases.present_us);
+                    for (label, ms) in renderer.pass_gpu_ms() {
+                        match totals.passes.iter_mut().find(|(l, _, _)| *l == label) {
+                            Some(entry) => {
+                                entry.1 += f64::from(ms);
+                                entry.2 += 1;
+                            }
+                            None => totals.passes.push((label, f64::from(ms), 1)),
+                        }
+                    }
                 }
                 if warp
                     && let Some((_, ms)) = renderer
@@ -252,6 +282,24 @@ fn run(loop_: &ActiveEventLoop) -> bool {
             t.frame_us / n / 1e3,
             t.latch_wait_us / n,
             t.latch_to_present_us / n,
+        );
+    }
+    for (mode, warp, t) in &rows {
+        let mut passes: Vec<(&str, f64)> = t
+            .passes
+            .iter()
+            .map(|(label, ms, n)| (*label, ms / (*n).max(1) as f64))
+            .collect();
+        passes.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let list: Vec<String> = passes
+            .iter()
+            .take(10)
+            .map(|(label, ms)| format!("{label} {ms:.3}"))
+            .collect();
+        println!(
+            "passes {mode} warp {}: {}",
+            if *warp { "on" } else { "off" },
+            list.join(", ")
         );
     }
     println!("note: IMMEDIATE falls back to FIFO when the surface does not offer it.");

@@ -79,8 +79,8 @@ impl Renderer {
     }
 
     /// The frame-warp two-submission path: submit the recorded scene half,
-    /// record the late half (swapchain transition, head barrier, warp
-    /// dispatch, then the compose tail) before waiting, wait the scene
+    /// record the late half (head barrier, warp dispatch, swapchain
+    /// transition, then the compose tail) before waiting, wait the scene
     /// fence, latch the newest camera, write the warp params and submit
     /// the late half behind the scene half.
     fn compose_warp(
@@ -117,6 +117,12 @@ impl Renderer {
             jitter: record.jp,
         };
 
+        // The pass timer's "latch gap" spans the end of the scene half to
+        // the start of the late half: the GPU idles there while the CPU
+        // sees the fence, latches and submits. Without this mark the gap
+        // would be billed to the last post pass.
+        self.pass_timer.mark(&device, cmd, frame, "latch gap");
+
         // Submit the scene half alone: no swapchain image, no wait on
         // `image_available`, its own fence.
         let serial_a = unsafe {
@@ -144,7 +150,6 @@ impl Renderer {
                 )
                 .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
         }
-        self.record_swapchain_transition(&device, cmd_b, record.swapchain_image);
         // Head barrier: the scene half is an earlier submission on this
         // queue (in its first synchronization scope by submission order);
         // publish its compute writes to the warp's compute reads and to the
@@ -174,6 +179,11 @@ impl Renderer {
             .expect("warp resources just ensured")
             .record_dispatch(cmd_b, frame, &inputs);
         record.blit_source = warped;
+        // The swapchain transition waits for `image_available`; recorded
+        // after the warp so the warp runs while the image is still being
+        // acquired (the dispatch's ALL_COMMANDS pre-barrier would otherwise
+        // chain it behind that wait).
+        self.record_swapchain_transition(&device, cmd_b, record.swapchain_image);
         self.record_compose_tail(record, ui, cmd_b);
         unsafe {
             device
@@ -222,9 +232,9 @@ impl Renderer {
         let serial = {
             let wait_semaphores = [self.image_available[frame]];
             // Only COLOR_ATTACHMENT_OUTPUT: the warp reads offscreen targets
-            // from the scene half, and this driver faults on a
-            // COMPUTE_SHADER semaphore wait ahead of the swapchain
-            // transition at the head of the late buffer.
+            // from the scene half and must not wait for the image (the
+            // NVIDIA driver also faulted on an added COMPUTE_SHADER wait
+            // stage here).
             let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
             let signal_semaphores = [self.render_finished[image_index as usize]];
             let cmds = [cmd_b];

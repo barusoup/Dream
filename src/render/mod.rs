@@ -132,7 +132,8 @@
 //! 1. The slot's work splits into two submissions. The first carries
 //!    everything up to and including the post chain (scene, AA), with no
 //!    semaphores and its own fence. It never touches the swapchain image;
-//!    that transition moves to the second submission.
+//!    that transition moves to the second submission, after the warp
+//!    dispatch, so the warp runs while the image is still being acquired.
 //! 2. The second command buffer (warp dispatch, blit, UI, present pass) is
 //!    recorded completely before the CPU waits the first submission's
 //!    fence, so only the warp uniform write remains after the latch.
@@ -157,13 +158,13 @@
 //! overlapping and a GPU-bound frame runs at GPU speed with the warp pass
 //! added. [`crate::gfx::FramePhases`] reports `latch_wait_us` (the wait)
 //! and `latch_to_submit_us` (latch sample to the late submit). Measured on
-//! the development machine (RTX 5080) by `latency_probe` at 2560x1440 with
-//! the `ultra` preset and clouds, over 300 frames: the warp pass cost
-//! 3.1 to 3.4 ms GPU, latch-to-present CPU time was 0.11 to 0.21 ms, and
-//! mean frame time rose from 52 to 77 ms under FIFO (the scene itself
-//! takes about 65 ms there, so the wait dominates). Against that, camera
-//! motion arriving during those 65 ms reaches the screen in the same
-//! frame instead of the next. At 1280x720 (scene_check), an identity
+//! the development machine (RTX 5080) by `latency_probe --preset medium`
+//! at 2560x1440 over 300 frames: the warp pass costs 0.07 ms GPU,
+//! latch-to-present CPU time is 0.09 to 0.21 ms, and the GPU idles 0.4 to
+//! 1.0 ms per frame between the two halves while the CPU sees the scene
+//! fence, latches and submits (the pass timer's "latch gap"). Camera
+//! motion that arrives while the scene renders reaches the screen in the
+//! same frame instead of the next. At 1280x720 (scene_check), an identity
 //! latch reproduced the unwarped frame with mean diff 0.000/255 (max
 //! 4/255), a 3-degree yaw matched a direct render at the latched pose to
 //! 0.103/255 mean abs diff outside the newly exposed edge band, and a
