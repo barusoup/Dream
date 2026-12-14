@@ -1,0 +1,23 @@
+[package]
+name = "goose-raster"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Goose vs Rust experiment on the Dream lazy_raster coverage kernel"
+
+# Standalone project: do not inherit the Dream workspace.
+[workspace]
+
+[dependencies]
+# Only the harness uses these: ttf-parser 0.20 builds the glyph line lists,
+# fontdue 0.8 supplies the Metrics/OutlineBounds types the verbatim kernel names.
+ttf-parser = "0.20"
+fontdue = "0.8"
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
