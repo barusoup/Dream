@@ -5293,3 +5293,45 @@ fn scroll_by_during_a_glide_accumulates() {
     }
     assert_eq!(offset, 600.0);
 }
+
+/// A measured scroll view learns its content height from what is drawn
+/// inside it, culled rows included, and scrolls exactly to the end.
+#[test]
+fn scroll_auto_measures_its_content() {
+    let mut u = ui();
+    let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let tick = |u: &mut Ui, rows: usize, wheel: f32| -> (Rect, bool) {
+        u.begin(
+            UiInput {
+                mouse: rect.center(),
+                wheel,
+                dt: 0.0,
+                ..Default::default()
+            },
+            (800.0, 600.0),
+        );
+        let content = u.scroll_begin_auto("auto", rect);
+        for i in 0..rows {
+            let row = Rect::new(content.x, content.y + i as f32 * 25.0, 100.0, 20.0);
+            u.draw_list_mut().rect(row, Color::WHITE);
+        }
+        u.scroll_end();
+        let wants_frame = u.next_wake_in().is_some();
+        u.end();
+        (content, wants_frame)
+    };
+    let (first, wake) = tick(&mut u, 20, 0.0);
+    assert_eq!(first.h, 100.0, "unmeasured: the viewport");
+    assert!(wake, "a changed measurement asks for another frame");
+    let (second, wake) = tick(&mut u, 20, 0.0);
+    // 20 rows at 25 px pitch, the last ending at 19 * 25 + 20.
+    assert_eq!(second.h, 495.0);
+    assert!(!wake, "a settled measurement needs no frame");
+    let (_, _) = tick(&mut u, 20, -10_000.0);
+    let (at_end, _) = tick(&mut u, 20, 0.0);
+    assert_eq!(rect.y - at_end.y, 395.0, "scrolls exactly to the last row");
+    // Rows added later extend the range on the next frame.
+    tick(&mut u, 40, 0.0);
+    let (grown, _) = tick(&mut u, 40, 0.0);
+    assert_eq!(grown.h, 995.0);
+}

@@ -14,8 +14,6 @@ const PAD: f32 = 24.0;
 const COL_W: f32 = 440.0;
 /// Width of the Theme row's three-way selector.
 const SEG_W: f32 = 240.0;
-/// Total scrollable height of the page.
-const CONTENT_H: f32 = 340.0;
 
 /// Which palette the app should use: the Settings page's Theme row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,7 +76,7 @@ pub fn draw_settings_page(app: &mut App, area: Rect) {
         (area.w - 2.0 * PAD).max(0.0),
         (area.h - PAD).max(0.0),
     );
-    let content = app.ui.scroll_begin("settings_page", inner, CONTENT_H);
+    let content = app.ui.scroll_begin_auto("settings_page", inner);
     let x = content.x;
     let width = content.w.min(COL_W);
     let mut y = content.y;

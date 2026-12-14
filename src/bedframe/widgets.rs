@@ -404,6 +404,12 @@ pub struct Ui {
     /// Scrollbars waiting to be drawn by `scroll_end`: a scroll view paints
     /// its thumb over its content, not under it.
     pub(crate) scroll_thumbs: Vec<(u64, Rect, f32, f32)>,
+    /// One entry per open scroll view, in `scroll_thumbs` order: for a
+    /// measured view (`scroll_begin_auto`), its content top, the height it
+    /// used this frame and the enclosing measurement to restore.
+    pub(crate) scroll_measures: Vec<Option<(u64, f32, f32, Option<f32>)>>,
+    /// Content heights measured by `scroll_begin_auto` views last frame.
+    pub(crate) scroll_measured: IdMap<f32>,
     /// Wheel remainder passed from a nested scroll view to its parent
     /// (scroll chaining), with the frame it was written on: the parent picks
     /// it up on the next build, and an entry nobody claims expires.
@@ -600,6 +606,8 @@ impl Ui {
             scroll_contents: IdMap::default(),
             drags: IdMap::default(),
             scroll_thumbs: Vec::new(),
+            scroll_measures: Vec::new(),
+            scroll_measured: IdMap::default(),
             scroll_chain: IdMap::default(),
             pulses: IdMap::default(),
             menu_keyboard: IdMap::default(),
@@ -955,6 +963,7 @@ impl Ui {
         // A view whose `scroll_end` never ran (an early return in caller
         // code) leaves its thumb here; the next frame starts clean.
         self.scroll_thumbs.clear();
+        self.scroll_measures.clear();
         self.wake_in = None;
         // Swap-and-clear: the previous frame's registries swap into
         // `*_prev` (capacity preserved in both halves — no realloc).

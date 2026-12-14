@@ -32,6 +32,16 @@ the full suite is the final confirmation, not the edit loop.
 - No new dependencies without a concrete use. Comments and docs move with their code.
 - To start a new app, copy `examples/hello.rs` and run it with `dream::ui::app::run` (`src/bedframe/app.rs`); do not hand-write a winit event loop.
 
+## Building apps with BedFrame
+
+- Declarative layout (`ui.layout_root`, `ui.row`/`column`/`container`, `ui.add(adapter)`) is the default; manual `Ui::widget(rect, ..)` calls are for custom widgets.
+- Unkeyed containers are identified by call site plus occurrence, so conditional siblings never disturb a scroll view's or an animation's state. Give a container `Style::key` only when its position among same-site siblings changes (a reorderable list).
+- Never guess a scroll height: use `.scroll_y()` on a layout container, or `Ui::scroll_begin_auto(label, rect)` for manual views. `scroll_begin(label, rect, h)` is only for content whose height is known exactly.
+- Stock chrome is borderless (buttons, panels, surfaces, resting text fields); add a ring explicitly with `Paint::border`, `PanelStyle::border` or `ButtonStyle::border`.
+- Shapes and text snap to the physical pixel grid; call `DrawList::set_pixel_snap(false)` (resets each frame) only for content that must move in sub-pixel steps.
+- To see UI changes, run `cargo run --release --bin bedframe_check` and open `target/bedframe-check/gallery/{dark,light}-{1x,2x}.png`.
+- Tests that write to `std::env::temp_dir()` (audio decode, impostor archives, `dream_app --selfcheck` export) fail with PermissionDenied in sandboxes that deny `%TEMP%`; that is environmental, not a regression.
+
 ## Rendering features
 
 - `dream::render` (`src/render/mod.rs`) has the frame order, measured costs, the custom-shader contract and the known limitations. Read it before changing a pass.

@@ -312,6 +312,9 @@ pub struct DrawList {
     has_shapes: bool,
     /// Snap quads and rounded shapes to the physical pixel grid (default on).
     pixel_snap: bool,
+    /// While a measured scroll view is open: the lowest edge of everything
+    /// drawn since it opened, culled or not (see `Ui::scroll_begin_auto`).
+    measure_bottom: std::cell::Cell<Option<f32>>,
 }
 
 impl Default for DrawList {
@@ -344,6 +347,7 @@ impl DrawList {
             scale: 1.0,
             has_shapes: false,
             pixel_snap: true,
+            measure_bottom: std::cell::Cell::new(None),
         }
     }
 
@@ -357,6 +361,27 @@ impl DrawList {
         self.size = size;
         self.has_shapes = false;
         self.pixel_snap = true;
+        self.measure_bottom.set(None);
+    }
+
+    /// Start measuring the lowest edge of everything drawn from here on;
+    /// returns the measurement it replaces so nesting can restore it.
+    pub(crate) fn measure_begin(&mut self) -> Option<f32> {
+        self.measure_bottom.replace(Some(f32::NEG_INFINITY))
+    }
+
+    /// Stop the current measurement and return its lowest edge (`None`
+    /// when nothing was drawn), restoring `outer`.
+    pub(crate) fn measure_end(&mut self, outer: Option<f32>) -> Option<f32> {
+        let bottom = self.measure_bottom.replace(outer);
+        bottom.filter(|b| b.is_finite())
+    }
+
+    /// Fold `bottom` into an open measurement (a nested view's viewport).
+    pub(crate) fn measure_note(&mut self, bottom: f32) {
+        if let Some(cur) = self.measure_bottom.get() {
+            self.measure_bottom.set(Some(cur.max(bottom)));
+        }
     }
 
     /// Reclaim a finished frame's buffers: whichever allocation of the
@@ -632,6 +657,11 @@ impl DrawList {
     /// cheap on purpose (axis-aligned tests only); exact raster clipping
     /// still happens in the fragment stage.
     fn culled(&self, rect: Rect) -> bool {
+        // Measure before culling: content below a scroll view's viewport
+        // is exactly what is culled, and exactly what its extent needs.
+        if let Some(cur) = self.measure_bottom.get() {
+            self.measure_bottom.set(Some(cur.max(rect.y + rect.h)));
+        }
         if self.clipped_away() {
             return true;
         }

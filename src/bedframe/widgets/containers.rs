@@ -131,7 +131,35 @@ impl Ui {
         // view closes (and stays under the enclosing clip, which is what
         // keeps a half-covered view's bar inside the part that shows).
         self.scroll_thumbs.push((id, rect, offset, content_h));
+        self.scroll_measures.push(None);
         Rect::new(rect.x, rect.y - offset, rect.w, content_h)
+    }
+
+    /// [`Self::scroll_begin`] without a content height: the view measures
+    /// what is drawn inside it (down to the lowest edge of anything drawn,
+    /// visible or culled) and scrolls exactly that far. Prefer this to a
+    /// hand-computed height: a guessed constant drifts from the real
+    /// content as soon as a row is added, and the view then stops short of
+    /// the end or scrolls into blank space.
+    ///
+    /// The measurement lags one frame; when it changes the view asks for one
+    /// more frame, so it settles immediately. The returned rect's height is
+    /// the last measured content height (the viewport height before the
+    /// first measurement). Close it with [`Self::scroll_end`].
+    pub fn scroll_begin_auto(&mut self, label: &str, rect: Rect) -> Rect {
+        let id = self.id(label);
+        let content_h = self
+            .scroll_measured
+            .get(&id)
+            .copied()
+            .unwrap_or(rect.h)
+            .max(rect.h);
+        let content = self.scroll_begin(label, rect, content_h);
+        let outer = self.draw.measure_begin();
+        if let Some(slot) = self.scroll_measures.last_mut() {
+            *slot = Some((id, content.y, content_h, outer));
+        }
+        content
     }
 
     /// End a scroll view opened with [`Self::scroll_begin`].
@@ -141,6 +169,21 @@ impl Ui {
         let closes = matches!(self.open_clip_kind(), Some(ClipKind::Scroll) | None);
         self.end_clip_scope(&[ClipKind::Scroll]);
         if closes && let Some((id, rect, offset, content_h)) = self.scroll_thumbs.pop() {
+            if let Some(Some((mid, top, used, outer))) = self.scroll_measures.pop() {
+                let measured = self
+                    .draw
+                    .measure_end(outer)
+                    .map_or(rect.h, |bottom| (bottom - top).max(0.0))
+                    .max(rect.h);
+                // The view itself occupies its rect in the enclosing one.
+                self.draw.measure_note(rect.y + rect.h);
+                if (measured - used).abs() > 0.5 {
+                    self.request_wake(0.0);
+                }
+                self.scroll_measured.insert(mid, measured);
+            } else {
+                self.draw.measure_note(rect.y + rect.h);
+            }
             self.draw_scrollbar(id, rect, offset, content_h);
         }
     }

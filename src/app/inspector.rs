@@ -9,8 +9,6 @@ use crate::ui::Rect;
 use crate::ui::font::Align;
 use crate::ui::widgets::LabelStyle;
 
-/// Total scrollable inspector height.
-const CONTENT_H: f32 = 180.0;
 /// Height of the render section: header plus body.
 const RENDER_H: f32 = 172.0;
 /// Height of a labelled row.
@@ -37,7 +35,7 @@ pub fn inspector(app: &mut App) {
     let x = panel.x + m.pad;
     let width = panel.w - 2.0 * m.pad;
     let inner = Rect::new(x, panel.y + m.pad, width, panel.h - 2.0 * m.pad);
-    let content = app.ui.scroll_begin("inspector", inner, CONTENT_H);
+    let content = app.ui.scroll_begin_auto("inspector", inner);
     let top = content.y;
 
     let mut open = app.inspector.render_open;
