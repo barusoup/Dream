@@ -23,7 +23,7 @@ mod view_clouds;
 
 use dream::camera::Camera;
 use dream::gfx::{DEPTH_FORMAT, GpuContext, Renderer, SCENE_COLOR_FORMATS, SceneFrame};
-use dream::lighting::{Lighting, LightingEnv};
+use dream::lighting::{Lighting, LightingEnv, LocalLight};
 use dream::model::render::{ModelGpu, ModelRenderer};
 use dream::model::shapes;
 use dream::model::{AlphaMode, Material, Model, ModelInstance};
@@ -766,6 +766,44 @@ const CASES: &[Case] = &[
         time_step: 0.0,
     },
     Case {
+        name: "local_lights",
+        surface_png: "surface_local_lights.png",
+        shadows: None,
+        aa: AaMode::None,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: Some(medium_fog),
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "local_lights_off",
+        surface_png: "surface_local_lights_off.png",
+        shadows: None,
+        aa: AaMode::None,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: Some(medium_fog),
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
         name: "fog_dense",
         surface_png: "surface_fog_dense.png",
         shadows: medium(),
@@ -1382,6 +1420,8 @@ fn mirror_shot() -> Shot {
         time_origin: 0.0,
         look_up_deg: 0.0,
         sun: None,
+        local_lights: None,
+        sun_intensity: None,
         time_step: 0.0,
     }
 }
@@ -1428,6 +1468,10 @@ struct Shot {
     /// Camera pitch in degrees above the horizon; 0 keeps the look-at pose.
     look_up_deg: f32,
     sun: Option<(f32, f32)>,
+    /// Local lights the shot sets on the renderer; `None` sets none.
+    local_lights: Option<fn() -> Vec<LocalLight>>,
+    /// Sun intensity; `None` uses `SUN.2`.
+    sun_intensity: Option<f32>,
     time_step: f64,
 }
 
@@ -1508,8 +1552,10 @@ fn render_shot(
     let (azimuth, elevation, intensity) = (
         shot.sun.map_or(SUN.0, |sun| sun.0),
         shot.sun.map_or(SUN.1, |sun| sun.1),
-        SUN.2,
+        shot.sun_intensity.unwrap_or(SUN.2),
     );
+    let lights = shot.local_lights.map(|make| make());
+    renderer.set_local_lights(lights.as_deref().unwrap_or(&[]));
     let mut captured = Captured {
         last: Vec::new(),
         mean_last: Vec::new(),
@@ -1540,10 +1586,24 @@ fn render_shot(
             forward.y.asin()
         };
         camera.set_look(forward.z.atan2(forward.x), pitch);
-        let env = LightingEnv {
+        let mut env = LightingEnv {
             cam_pos: eye.extend(0.0).to_array(),
             ..LightingEnv::with_sun(azimuth, elevation, intensity)
         };
+        // A lowered sun intensity is a night shot: scale the gradient sky
+        // with it, or the ambient (and the fog's ambient term) stays day-lit.
+        if let Some(night) = shot.sun_intensity {
+            let k = night / SUN.2;
+            for sky in [
+                &mut env.sky_zenith,
+                &mut env.sky_horizon,
+                &mut env.sky_ground,
+            ] {
+                sky[0] *= k;
+                sky[1] *= k;
+                sky[2] *= k;
+            }
+        }
         let frame = SceneFrame {
             camera: &camera,
             lighting,
@@ -1769,6 +1829,85 @@ fn save_crop(path: &Path, rgba: &[u8]) {
     }
 }
 
+/// Local lights of the night cases, by case name (as `preset_for`).
+fn lights_for(name: &str) -> Option<fn() -> Vec<LocalLight>> {
+    match name {
+        "local_lights" => Some(local_lights_case),
+        _ => None,
+    }
+}
+
+/// Sun intensity of the night cases, by case name.
+fn sun_intensity_for(name: &str) -> Option<f32> {
+    match name {
+        "local_lights" | "local_lights_off" => Some(0.05),
+        _ => None,
+    }
+}
+
+/// The `local_lights` case lights: 64 coloured points in a grid over the
+/// scene plus four spots aimed at landmarks (white cube, red wall, the
+/// sphere row, green wall) so cones read in the fog.
+fn local_lights_case() -> Vec<LocalLight> {
+    const COLOURS: [[f32; 3]; 4] = [
+        [1.0, 0.22, 0.15],
+        [0.25, 1.0, 0.4],
+        [0.3, 0.45, 1.0],
+        [1.0, 0.75, 0.25],
+    ];
+    let mut lights = Vec::with_capacity(68);
+    for i in 0..64u32 {
+        let x = -7.0 + (i % 8) as f32 * 2.0;
+        let z = -3.5 + (i / 8) as f32 * 1.0;
+        let mut light =
+            LocalLight::point(Vec3::new(x, 1.4, z), COLOURS[(i % 4) as usize], 5.5, 7.0);
+        light.source_radius = 0.25;
+        lights.push(light);
+    }
+    let spot = |from: Vec3, to: Vec3, color: [f32; 3], intensity: f32, range: f32| {
+        let mut light = LocalLight::spot(
+            from,
+            (to - from).normalize(),
+            color,
+            intensity,
+            range,
+            0.24,
+            0.48,
+        );
+        light.source_radius = 0.4;
+        light
+    };
+    lights.push(spot(
+        Vec3::new(3.5, 4.2, 1.5),
+        Vec3::new(3.5, 0.5, 0.0),
+        [1.0, 0.9, 0.75],
+        24.0,
+        12.0,
+    ));
+    lights.push(spot(
+        Vec3::new(-5.2, 3.8, 0.5),
+        Vec3::new(-5.2, 1.2, -2.6),
+        [1.0, 0.3, 0.2],
+        20.0,
+        12.0,
+    ));
+    lights.push(spot(
+        Vec3::new(-1.0, 4.5, 2.5),
+        Vec3::new(0.0, 0.5, -0.5),
+        [0.5, 0.7, 1.0],
+        22.0,
+        14.0,
+    ));
+    lights.push(spot(
+        Vec3::new(4.2, 3.6, 0.8),
+        Vec3::new(4.2, 1.25, -2.4),
+        [0.3, 1.0, 0.45],
+        20.0,
+        12.0,
+    ));
+    lights
+}
+
 fn shot_of(case: &Case) -> Shot {
     Shot {
         preset: preset_for(case.name),
@@ -1788,6 +1927,8 @@ fn shot_of(case: &Case) -> Shot {
         time_origin: case.time_origin,
         look_up_deg: case.look_up_deg,
         sun: case.sun,
+        local_lights: lights_for(case.name),
+        sun_intensity: sun_intensity_for(case.name),
         time_step: case.time_step,
     }
 }
@@ -2565,6 +2706,8 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 time_origin: 0.0,
                 look_up_deg: 0.0,
                 sun: shot.sun,
+                local_lights: shot.local_lights,
+                sun_intensity: shot.sun_intensity,
                 time_step: shot.time_step,
             };
             let ref_captured = render_shot(
@@ -2608,6 +2751,8 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 time_origin: 0.0,
                 look_up_deg: 0.0,
                 sun: shot.sun,
+                local_lights: shot.local_lights,
+                sun_intensity: shot.sun_intensity,
                 time_step: shot.time_step,
             };
             let ref_captured = render_shot(
@@ -2656,6 +2801,8 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 time_origin: 0.0,
                 look_up_deg: 0.0,
                 sun: shot.sun,
+                local_lights: shot.local_lights,
+                sun_intensity: shot.sun_intensity,
                 time_step: shot.time_step,
             };
             let ref_captured = render_shot(
@@ -2695,6 +2842,8 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 time_origin: 0.0,
                 look_up_deg: 0.0,
                 sun: None,
+                local_lights: None,
+                sun_intensity: None,
                 time_step: 0.0,
             };
             let ref_captured = render_shot(

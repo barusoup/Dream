@@ -328,6 +328,35 @@ fn app_runner_paths_are_public() {
 }
 
 #[test]
+fn local_light_paths_are_public() {
+    use dream::gfx::Renderer;
+    use dream::lighting::{LightShape, LocalLight, MAX_LOCAL_LIGHTS};
+    assert_eq!(MAX_LOCAL_LIGHTS, 4096);
+    let point = LocalLight::point(glam::Vec3::ONE, [1.0, 0.5, 0.25], 10.0, 8.0);
+    assert_eq!(point.shape, LightShape::Point);
+    assert!(point.shadows);
+    assert_eq!(point.volumetric, 1.0);
+    let spot = LocalLight::spot(
+        glam::Vec3::ZERO,
+        glam::Vec3::NEG_Y,
+        [1.0; 3],
+        20.0,
+        12.0,
+        0.2,
+        0.5,
+    );
+    assert_eq!(
+        spot.shape,
+        LightShape::Spot {
+            inner: 0.2,
+            outer: 0.5
+        }
+    );
+    let _: fn(&mut Renderer, &[LocalLight]) = Renderer::set_local_lights;
+    let _: fn(&Renderer) -> &[LocalLight] = Renderer::local_lights;
+}
+
+#[test]
 fn backdrop_paths_are_public() {
     use dream::ui::draw::{CmdTexture, DrawList};
 

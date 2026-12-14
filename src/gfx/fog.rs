@@ -223,6 +223,10 @@ pub(crate) struct Fog {
     dummy_shadow: GpuImage,
     /// Stand-in for the cloud shadow map while clouds are off (never sampled then).
     dummy_cloud: GpuImage,
+    /// Zeroed stand-ins for the local light/cluster buffers while no local
+    /// lights are set (never read past the light-count gate then).
+    dummy_lights: GpuBuffer,
+    dummy_clusters: GpuBuffer,
     params: Vec<GpuBuffer>,
     lighting: Vec<GpuBuffer>,
 }
@@ -237,6 +241,10 @@ pub(crate) struct FogTargets {
     pub shadow: Option<vk::ImageView>,
     /// Cloud shadow map of this frame slot, when clouds shadow the sun.
     pub cloud_shadow: Option<vk::ImageView>,
+    /// Local light records and cluster indices of this frame slot, when
+    /// local lights are set; the fog's zeroed dummies otherwise.
+    pub lights: Option<vk::Buffer>,
+    pub clusters: Option<vk::Buffer>,
 }
 
 /// Target of the apply pass: scene colour, blended.
@@ -266,6 +274,8 @@ impl Fog {
             BindKind::ComparisonSampler,
             BindKind::Uniform,
             BindKind::Sampled,
+            BindKind::StorageBuffer,
+            BindKind::StorageBuffer,
         ];
         let inject = PostPass::new(
             ctx,
@@ -328,6 +338,17 @@ impl Fog {
             (1, 1),
             vk::Format::R32_SFLOAT,
         );
+        // One zeroed 64-byte light record and zeroed cluster headers.
+        let mut dummy_lights = ctx.create_host_storage_buffer("fog dummy lights", 64);
+        dummy_lights.write(0, &[0u8; 64]);
+        let mut dummy_clusters = ctx.create_host_storage_buffer(
+            "fog dummy clusters",
+            crate::lighting::CLUSTER_COUNT as u64 * 2 * 4,
+        );
+        dummy_clusters.write(
+            0,
+            &vec![0u8; crate::lighting::CLUSTER_COUNT as usize * 2 * 4],
+        );
         Self {
             ctx: Arc::clone(ctx),
             built_for: settings,
@@ -343,6 +364,8 @@ impl Fog {
             shadow_compare,
             dummy_shadow,
             dummy_cloud,
+            dummy_lights,
+            dummy_clusters,
             params: host_uniform_slots(ctx, "fog params", PARAMS_SIZE),
             lighting: host_uniform_slots(ctx, "fog lighting", LIGHTING_SIZE),
         }
@@ -420,6 +443,16 @@ impl Fog {
             7,
             targets.cloud_shadow.unwrap_or(self.dummy_cloud.view),
         );
+        inject.bind_storage_buffer_handle(
+            slot,
+            8,
+            targets.lights.unwrap_or(self.dummy_lights.buffer),
+        );
+        inject.bind_storage_buffer_handle(
+            slot,
+            9,
+            targets.clusters.unwrap_or(self.dummy_clusters.buffer),
+        );
         inject.dispatch_layers(cmd, slot, w, h, n);
 
         mark("fog integrate");
@@ -495,8 +528,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(FogParams, tan_fov), 160);
         assert_eq!(std::mem::offset_of!(FogParams, cam_to_world), 176);
         assert_eq!(std::mem::offset_of!(FogParams, prev_view_proj), 240);
-        // The shadow lighting block is the scene's LightingFrame: 512 bytes.
-        assert_eq!(LIGHTING_SIZE, 512);
+        // The shadow lighting block is the scene's LightingFrame: 560 bytes.
+        assert_eq!(LIGHTING_SIZE, 560);
     }
 
     #[test]

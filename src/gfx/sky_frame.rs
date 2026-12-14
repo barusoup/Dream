@@ -360,11 +360,18 @@ impl Renderer {
         } else {
             None
         };
+        let (lights, clusters) = self
+            .local_light_gpu
+            .as_ref()
+            .map(|gpu| gpu.slot_buffers(frame))
+            .map_or((None, None), |(l, c)| (Some(l), Some(c)));
         let targets = FogTargets {
             colour: self.targets.color.view,
             depth: self.targets.depth.view,
             shadow,
             cloud_shadow,
+            lights,
+            clusters,
         };
         if let Some(fog) = self.fog.as_mut() {
             fog.record(device, cmd, frame, &block, &targets, region, &mut |label| {

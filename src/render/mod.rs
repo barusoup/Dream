@@ -182,6 +182,24 @@
 //! pulled draws) do nothing in the transparent pass, because they bind the
 //! opaque scene pipeline; `DrawCtx::raw` does not check the pass.
 //!
+//! # Local lights
+//!
+//! Besides the sun, a scene can carry local point and spot lights
+//! ([`crate::lighting::LocalLight`]), set for the coming frames with
+//! [`crate::gfx::Renderer::set_local_lights`](crate::gfx::Renderer::set_local_lights).
+//! They shade by clustered forward shading: a compute pass before the scene
+//! pass assigns each light to the clusters of a 16 x 9 x 24 froxel grid over
+//! the render target (at most 128 lights per cluster, at most
+//! [`MAX_LOCAL_LIGHTS`](crate::lighting::MAX_LOCAL_LIGHTS) lights in all),
+//! and the forward shading adds each cluster's lights with the sun's GGX
+//! BRDF and a windowed inverse-square falloff. Local lights also scatter in
+//! the volumetric fog (scaled per light by its `volumetric` multiplier). They
+//! are unshadowed unless ray-traced lighting is on; the shading routes every
+//! light through a visibility hook the ray-traced pass will fill. With no
+//! local lights set, nothing is allocated or dispatched for them. The light
+//! records and cluster indices reach shaders at set 3 bindings 11 and 12
+//! (see the binding table on [`crate::lighting::Lighting`]).
+//!
 //! # Known limitations
 //!
 //! - The default screen-space AO, GI and reflections only see what is on screen. Off-screen
@@ -219,7 +237,6 @@
 //! - Inside the layer the cloud in front of a surface is treated as homogeneous
 //!   between the front and back distances, so the in-scatter of a short path
 //!   is an approximation of the marched radiance.
-//! - Only one directional light, the sun. There are no point or spot lights.
 //! - Skinned meshes use the simple non-PBR path ([`crate::model::render::ModelRenderer::draw`]).
 //!   [`crate::model::render::ModelRenderer::draw_pbr`] and its instanced form
 //!   skip them.

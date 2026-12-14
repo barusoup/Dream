@@ -448,6 +448,26 @@ impl Renderer {
             self.render_size.1.max(1) as f32,
         );
         frame.screen = [w, h, 1.0 / w, 1.0 / h];
+        let (cluster_near, cam_far) = camera.clip_planes();
+        let cluster_far = cam_far
+            .min(crate::lighting::CLUSTER_FAR_MAX)
+            .max(cluster_near * 1.001);
+        frame.clusters = [
+            self.local_lights.len() as f32,
+            cluster_near,
+            cluster_far,
+            (cluster_far / cluster_near).ln(),
+        ];
+        frame.cluster_grid = [
+            crate::lighting::CLUSTER_X as f32,
+            crate::lighting::CLUSTER_Y as f32,
+            crate::lighting::CLUSTER_Z as f32,
+            crate::lighting::MAX_LIGHTS_PER_CLUSTER as f32,
+        ];
+        let forward = (camera.view().inverse() * glam::Vec4::new(0.0, 0.0, -1.0, 0.0))
+            .truncate()
+            .normalize_or_zero();
+        frame.view_forward = [forward.x, forward.y, forward.z, 0.0];
         // Later phases read these; neutral strengths until they exist.
         // The shadow filter's noise is animated only under temporal AA, which
         // integrates it; without that the index stays 0 so penumbrae do not flicker.
