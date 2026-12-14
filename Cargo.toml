@@ -5,6 +5,9 @@ edition = "2024"
 license-file = "LICENSE"
 publish = false
 
+[features]
+media = []
+
 [dependencies]
 ash = "0.38"
 ash-window = "0.13"
