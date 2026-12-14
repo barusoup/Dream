@@ -5,6 +5,7 @@ pub mod cull;
 pub mod fsr3;
 pub mod gfx;
 pub mod impostor;
+pub mod latency;
 pub mod lighting;
 #[cfg(feature = "media")]
 pub mod media;
