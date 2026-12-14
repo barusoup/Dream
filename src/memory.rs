@@ -147,45 +147,52 @@ impl Default for IdleTrim {
 }
 
 /// Resident set / working set size of this process in bytes; 0 where the platform offers no cheap query.
-#[allow(clippy::needless_return)] // cfg'd tail blocks need explicit returns
 pub fn resident_bytes() -> u64 {
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct ProcessMemoryCounters {
+    process_memory_info().map_or(0, |(current, _)| current)
+}
+
+/// Peak resident set / working set size of this process in bytes; 0 where the platform offers no cheap query.
+pub fn peak_resident_bytes() -> u64 {
+    process_memory_info().map_or(0, |(_, peak)| peak)
+}
+
+/// `(current, peak)` working set sizes, or `None` where the platform offers no cheap query.
+#[cfg(windows)]
+fn process_memory_info() -> Option<(u64, u64)> {
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            counters: *mut ProcessMemoryCounters,
             cb: u32,
-            page_fault_count: u32,
-            peak_working_set_size: usize,
-            working_set_size: usize,
-            quota_peak_paged_pool_usage: usize,
-            quota_paged_pool_usage: usize,
-            quota_peak_non_paged_pool_usage: usize,
-            quota_non_paged_pool_usage: usize,
-            pagefile_usage: usize,
-            peak_pagefile_usage: usize,
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> *mut core::ffi::c_void;
-            fn K32GetProcessMemoryInfo(
-                process: *mut core::ffi::c_void,
-                counters: *mut ProcessMemoryCounters,
-                cb: u32,
-            ) -> i32;
-        }
-        let mut counters = unsafe { core::mem::zeroed::<ProcessMemoryCounters>() };
-        counters.cb = core::mem::size_of::<ProcessMemoryCounters>() as u32;
-        let ok =
-            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-        if ok != 0 {
-            return counters.working_set_size as u64;
-        }
-        0
+        ) -> i32;
     }
-    #[cfg(not(windows))]
-    {
-        0
-    }
+    let mut counters = unsafe { core::mem::zeroed::<ProcessMemoryCounters>() };
+    counters.cb = core::mem::size_of::<ProcessMemoryCounters>() as u32;
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    (ok != 0).then_some((
+        counters.working_set_size as u64,
+        counters.peak_working_set_size as u64,
+    ))
+}
+
+#[cfg(not(windows))]
+fn process_memory_info() -> Option<(u64, u64)> {
+    None
 }
 
 #[cfg(test)]
@@ -268,5 +275,7 @@ mod tests {
     fn memory_resident_bytes_reports_something_on_supported_platforms() {
         #[cfg(windows)]
         assert!(resident_bytes() > 0);
+        #[cfg(windows)]
+        assert!(peak_resident_bytes() >= resident_bytes());
     }
 }
