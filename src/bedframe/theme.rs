@@ -175,17 +175,19 @@ impl Theme {
         static DARK: std::sync::LazyLock<Theme> = std::sync::LazyLock::new(|| {
             Theme {
                 dark: true,
-                bg: Color::rgb(0x18, 0x18, 0x18),
+                // Surfaces separate by tone, not outlines: each step up
+                // (bg, g1, g2, g3) is wide enough to read without a ring.
+                bg: Color::rgb(0x13, 0x13, 0x13),
                 fg: Color::rgb(0xe8, 0xe8, 0xe8),
                 muted: Color::rgb(0x9a, 0x9a, 0x9a),
                 faint: Color::rgb(0x8a, 0x8a, 0x8a),
                 border: Color::rgb(0x34, 0x34, 0x34),
-                g1: Color::rgb(0x1e, 0x1e, 0x1e),
-                g2: Color::rgb(0x28, 0x28, 0x28),
-                g3: Color::rgb(0x33, 0x33, 0x33),
-                pressed: Color::rgb(0x23, 0x23, 0x23),
-                pane: Color::rgb(0x1e, 0x1e, 0x1e),
-                pane_alpha_bg: Color::rgb(0x1e, 0x1e, 0x1e),
+                g1: Color::rgb(0x1f, 0x1f, 0x1f),
+                g2: Color::rgb(0x2a, 0x2a, 0x2a),
+                g3: Color::rgb(0x35, 0x35, 0x35),
+                pressed: Color::rgb(0x24, 0x24, 0x24),
+                pane: Color::rgb(0x1f, 0x1f, 0x1f),
+                pane_alpha_bg: Color::rgb(0x1f, 0x1f, 0x1f),
                 pane_alpha_g2: Color::rgb(0x28, 0x28, 0x28),
                 wave: [
                     Color::rgb(0x18, 0x18, 0x18),
@@ -239,7 +241,9 @@ impl Theme {
     pub fn panel(&self) -> PanelStyle {
         PanelStyle {
             background: self.g1,
-            border: Some((self.metrics.border, self.border)),
+            // Surfaces separate by fill; a stock ring on every panel reads as
+            // wireframe chrome. Elevated overlays carry their own outline.
+            border: None,
             corner_radius: self.tokens.radius(Radius::Lg),
         }
     }
@@ -306,15 +310,14 @@ impl Theme {
         }
     }
 
-    /// Segmented selector: quiet `g1` track with a hairline border, the
-    /// pill in the button's `normal` colour. The track border width is a
-    /// runtime hairline — [`Ui::segmented`](crate::ui::widgets::Ui::segmented)
-    /// fills it in from the current scale when it builds this style.
+    /// Segmented selector: a quiet borderless `g1` track with the pill in the
+    /// button's `normal` colour. A `track_border` with width `0.0` is drawn as
+    /// a runtime hairline by [`Ui::segmented`](crate::ui::widgets::Ui::segmented).
     pub fn segmented(&self, font: super::font::FontId) -> super::widgets::SegmentedStyle {
         let button = self.button(font);
         super::widgets::SegmentedStyle {
             track: self.g1,
-            track_border: Some((0.0, self.border)),
+            track_border: None,
             pill: button.normal,
             inset: super::tokens::Space::S0_5,
             text: button.text_disabled,
@@ -563,7 +566,8 @@ impl Theme {
         }
     }
 
-    /// Themed text input style (recessed fill, hairline border, accent focus ring).
+    /// Themed text input style: a recessed fill with no resting border and an
+    /// accent ring only while focused.
     pub fn text_field(&self, font: super::font::FontId) -> super::widgets::TextFieldStyle {
         super::widgets::TextFieldStyle {
             font,

@@ -735,15 +735,8 @@ impl Ui {
         font: crate::ui::font::FontId,
         size: f32,
     ) {
-        let radius = rect.h * 0.5;
-        let border = mix_color(bg, fg, 0.22);
-        self.draw.rounded_frame(
-            rect,
-            radius,
-            crate::ui::layout::hairline(self.scale),
-            bg,
-            border,
-        );
+        // A pill reads by its fill; a ring around a 20px badge is noise.
+        self.draw.round_rect(rect, rect.h * 0.5, bg);
         self.label(
             rect,
             text,
@@ -810,12 +803,12 @@ impl Ui {
         style: ButtonStyle,
     ) -> Option<usize> {
         // Legacy entry: a SegmentedStyle derived from the theme + the
-        // caller's ButtonStyle, identical to the old baked-in look.
+        // caller's ButtonStyle, matching `Theme::segmented` (borderless track).
         let theme = self.theme;
         let seg = super::SegmentedStyle {
             button: style,
             track: theme.g1,
-            track_border: Some((crate::ui::layout::hairline(self.scale), theme.border)),
+            track_border: None,
             pill: style.normal,
             inset: crate::ui::tokens::Space::S0_5,
             text: style.text_disabled,

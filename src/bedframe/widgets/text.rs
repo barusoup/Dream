@@ -149,15 +149,20 @@ impl Ui {
             style.hover,
             if focused { 1.0 } else { hover * 0.5 },
         );
-        let border = if focused { style.accent } else { style.hover };
-        // A stock 1px border is a hairline: one physical pixel.
+        // A resting field is its recessed fill alone; the ring appears only
+        // with focus, so a form is not a grid of outlines. A stock 1px border
+        // is a hairline: one physical pixel.
         let border_width = if style.border_width == 1.0 {
             crate::ui::layout::hairline(self.scale)
         } else {
             style.border_width
         };
-        self.draw
-            .rounded_frame(rect, style.corner_radius, border_width, bg, border);
+        if focused && border_width > 0.0 {
+            self.draw
+                .rounded_frame(rect, style.corner_radius, border_width, bg, style.accent);
+        } else {
+            self.draw.round_rect(rect, style.corner_radius, bg);
+        }
         // Clip so long text scrolls instead of spilling over neighbours.
         self.draw.push_clip(rect);
 

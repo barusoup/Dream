@@ -524,7 +524,9 @@ fn build_gallery_frame(ui: &mut Ui, scale: f32, logical: (f32, f32), light: bool
                     .w_px(296.0)
                     .fill_h()
                     .key("gal_panel"),
-                Paint::surface(&theme),
+                // Explicit hairline: the stock surface is borderless, and
+                // this panel's edge is the hairline-width probe below.
+                Paint::surface(&theme).border(1.0, theme.border),
                 |ui| {
                     ui.add(Text::new("Controls").role(TypeRole::Heading));
                     ui.row(Style::row().gap(8.0).h_px(28.0).key("gal_row1"), |ui| {
@@ -767,6 +769,9 @@ fn build_circle_frame(ui: &mut Ui, scale: f32, screen: (f32, f32)) -> UiFrame {
     ui.set_scale(scale);
     ui.begin(UiInput::default(), screen);
     let (width, height) = screen;
+    // The probes sit at fractional centres on purpose: they measure the
+    // shader's analytic coverage, so they opt out of pixel snapping.
+    ui.draw_list_mut().set_pixel_snap(false);
     ui.draw_list_mut()
         .round_rect(Rect::new(0.0, 0.0, width, height), 0.0, Color::BLACK);
     for &(cx, cy, r) in CIRCLE_PROBES {

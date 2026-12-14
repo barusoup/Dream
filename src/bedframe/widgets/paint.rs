@@ -57,12 +57,9 @@ pub fn button(ui: &mut Ui, rect: Rect, style: &ButtonStyle, state: State, label:
         style.pressed,
         if state.pressed { 1.0 } else { 0.0 },
     );
+    // Fill only: a stock button separates by its surface, not a ring. Set
+    // `ButtonStyle::border` for outlined chrome.
     ui.draw.round_rect(rect, style.corner_radius, bg);
-    if style.normal.a > 0 && style.corner_radius > 0.0 && style.normal != style.hover {
-        let border = mix_color(style.normal, style.hover, 0.55 + hover * 0.45);
-        ui.draw
-            .round_ring(rect, style.corner_radius, hairline(ui.scale), border);
-    }
     if let Some(border) = style.border {
         ui.draw
             .round_ring(rect, style.corner_radius, hairline(ui.scale), border);
@@ -99,12 +96,9 @@ pub fn button_with_icon(
         style.pressed,
         if state.pressed { 1.0 } else { 0.0 },
     );
+    // Fill only: a stock button separates by its surface, not a ring. Set
+    // `ButtonStyle::border` for outlined chrome.
     ui.draw.round_rect(rect, style.corner_radius, bg);
-    if style.normal.a > 0 && style.corner_radius > 0.0 && style.normal != style.hover {
-        let border = mix_color(style.normal, style.hover, 0.55 + hover * 0.45);
-        ui.draw
-            .round_ring(rect, style.corner_radius, hairline(ui.scale), border);
-    }
     let tint = if style.disabled {
         style.text_disabled
     } else {

@@ -26,11 +26,12 @@ impl Paint {
         Self::default()
     }
 
-    /// The panel look.
+    /// The panel look: the raised `g1` fill, no outline. Add
+    /// [`Self::border`] where a surface must separate from an identical one.
     pub fn surface(theme: &Theme) -> Self {
         Self {
             bg: Some(theme.g1),
-            border: Some((1.0, theme.border)),
+            border: None,
             radius: theme.tokens.radius(crate::ui::tokens::Radius::Lg),
             elevation: Elevation::Flat,
             clip: true,

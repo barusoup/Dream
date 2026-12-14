@@ -310,6 +310,8 @@ pub struct DrawList {
     scale: f32,
     /// True once any vertex with non-zero `params[3]` (SDF/gradient/rounded clip) is emitted.
     has_shapes: bool,
+    /// Snap quads and rounded shapes to the physical pixel grid (default on).
+    pixel_snap: bool,
 }
 
 impl Default for DrawList {
@@ -341,6 +343,7 @@ impl DrawList {
             size: (0.0, 0.0),
             scale: 1.0,
             has_shapes: false,
+            pixel_snap: true,
         }
     }
 
@@ -353,6 +356,7 @@ impl DrawList {
         self.scissor_stack.clear();
         self.size = size;
         self.has_shapes = false;
+        self.pixel_snap = true;
     }
 
     /// Reclaim a finished frame's buffers: whichever allocation of the
@@ -395,6 +399,47 @@ impl DrawList {
     /// The scale [`Self::finish`] applies (see [`Self::set_scale`]).
     pub fn scale(&self) -> f32 {
         self.scale
+    }
+
+    /// Whether quads and rounded shapes snap to the physical pixel grid.
+    /// On by default: each shape's origin lands on a device pixel and its
+    /// size rounds to whole device pixels, the same rule text follows, so
+    /// text never drifts a pixel away from its box, edges stay sharp, and a
+    /// moving shape keeps a constant width instead of shimmering between
+    /// two. Turn it off around content that must move in sub-pixel steps
+    /// (a slow chart pan, a custom transition); returns the previous value.
+    /// [`Self::begin`] turns it back on, so an opt-out never leaks into the
+    /// next frame.
+    pub fn set_pixel_snap(&mut self, snap: bool) -> bool {
+        std::mem::replace(&mut self.pixel_snap, snap)
+    }
+
+    /// See [`Self::set_pixel_snap`].
+    pub fn pixel_snap(&self) -> bool {
+        self.pixel_snap
+    }
+
+    /// `rect` on the physical grid: the origin snapped, the size rounded on
+    /// its own (never below one device pixel when it had any extent).
+    #[inline]
+    fn snapped(&self, rect: Rect) -> Rect {
+        if !self.pixel_snap {
+            return rect;
+        }
+        let s = self.scale;
+        let size = |v: f32| {
+            if v > 0.0 {
+                (v * s).round().max(1.0) / s
+            } else {
+                v
+            }
+        };
+        Rect::new(
+            (rect.x * s).round() / s,
+            (rect.y * s).round() / s,
+            size(rect.w),
+            size(rect.h),
+        )
     }
 
     /// Outward grow of an SDF quad, in logical units: one physical pixel.
@@ -603,6 +648,7 @@ impl DrawList {
 
     /// Axis-aligned quad. `uv` is `(u0, v0, u1, v1)`; `None` samples white.
     pub fn quad(&mut self, rect: Rect, uv: Option<[f32; 4]>, color: Color, texture: CmdTexture) {
+        let rect = self.snapped(rect);
         if color.a == 0 || self.culled(rect) {
             return;
         }
@@ -689,6 +735,7 @@ impl DrawList {
     /// Shared quad emit for filled rounded shapes (`mode` 1) and rings
     /// (`mode` 3 + thickness); see `ui.wgsl`.
     fn push_round(&mut self, rect: Rect, radius: f32, color: Color, mode: f32) {
+        let rect = self.snapped(rect);
         let pad = self.aa_pad();
         let quad = rect.expand(pad);
         if color.a == 0 || rect.w <= 0.0 || rect.h <= 0.0 || self.culled(quad) {
@@ -1975,6 +2022,29 @@ fn snap_rect(rect: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Quads land on the physical grid with a size that does not depend on
+    /// where they start: a 1-logical-px bar at 1.25x is 1 device pixel at
+    /// every fractional x, so it never shimmers between widths as it moves.
+    #[test]
+    fn pixel_snap_keeps_origin_on_grid_and_width_constant() {
+        for x in [3.1f32, 3.4, 3.6, 3.9] {
+            let mut d = DrawList::new();
+            d.begin((100.0, 100.0));
+            d.set_scale(1.25);
+            d.rect(Rect::new(x, 2.3, 0.8, 10.0), Color::WHITE);
+            let frame = d.finish((100.0, 100.0));
+            let xs: Vec<f32> = frame.vertices.iter().map(|v| v.pos[0]).collect();
+            assert_eq!(xs[0], xs[0].round(), "x={x}: origin on a device pixel");
+            assert_eq!(xs[1] - xs[0], 1.0, "x={x}: constant one-pixel width");
+        }
+        // Opting out keeps the exact geometry.
+        let mut d = DrawList::new();
+        d.begin((100.0, 100.0));
+        assert!(d.set_pixel_snap(false));
+        d.rect(Rect::new(3.4, 0.0, 2.0, 2.0), Color::WHITE);
+        assert_eq!(d.finish((100.0, 100.0)).vertices[0].pos[0], 3.4);
+    }
 
     #[test]
     fn partial_offscreen_quads_still_emit() {
