@@ -113,6 +113,80 @@
 //! fast change in the camera or the light by one frame, and the indirect
 //! results converge over several frames.
 //!
+//! # Frame Warp
+//!
+//! Frame warp (NVIDIA Reflex 2 calls the technique Frame Warp) closes the
+//! last stretch of camera latency: the camera sampled when the app built
+//! the frame is stale by the whole GPU render, so motion that arrives
+//! during rendering normally shows up a frame late. With warp on, the
+//! finished, anti-aliased frame is re-projected to the newest camera just
+//! before it is displayed.
+//!
+//! Enable it with
+//! [`crate::gfx::Renderer::set_frame_warp`] and supply where the newest
+//! camera comes from with
+//! [`crate::gfx::Renderer::set_view_latch`] (see [`crate::latency`] for the
+//! mouse-look latch). The execution model, only on frames with a scene
+//! while a latch is set and answering:
+//!
+//! 1. The slot's work splits into two submissions. The first carries
+//!    everything up to and including the post chain (scene, AA), with no
+//!    semaphores and its own fence. It never touches the swapchain image;
+//!    that transition moves to the second submission.
+//! 2. The second command buffer (warp dispatch, blit, UI, present pass) is
+//!    recorded completely before the CPU waits the first submission's
+//!    fence, so only the warp uniform write remains after the latch.
+//! 3. The CPU waits the scene fence (100 ms bound; on a timeout it latches
+//!    anyway, since the second buffer queues behind the first), samples
+//!    the latch, writes the warp parameters from the latched view composed
+//!    with the rendered camera's projection, submits the late buffer
+//!    behind the first, and presents.
+//!
+//! The warp itself is a gather solve per output pixel at blit-source
+//! resolution: from the point at infinity inward, then from the nearest
+//! depth around that guess, it finds the source pixel whose surface lands
+//! on the output pixel, falling back to the previous warped output in
+//! disocclusions. Rotation about the camera centre is exact at every
+//! depth. The colour it reads is the post chain's blit source (after TAA
+//! or FSR), the depth and velocity are the scene targets at render
+//! resolution, and its output becomes the blit source. The UI overlay is
+//! drawn after the warp, unwarped.
+//!
+//! This is a low-latency mode with a serialisation cost: the CPU blocks
+//! until the scene GPU work finishes before presenting, so frames stop
+//! overlapping and a GPU-bound frame runs at GPU speed with the warp pass
+//! added. [`crate::gfx::FramePhases`] reports `latch_wait_us` (the wait)
+//! and `latch_to_submit_us` (latch sample to the late submit). Measured on
+//! the development machine (RTX 5080) by `latency_probe` at 2560x1440 with
+//! the `ultra` preset and clouds, over 300 frames: the warp pass cost
+//! 3.1 to 3.4 ms GPU, latch-to-present CPU time was 0.11 to 0.21 ms, and
+//! mean frame time rose from 52 to 77 ms under FIFO (the scene itself
+//! takes about 65 ms there, so the wait dominates). Against that, camera
+//! motion arriving during those 65 ms reaches the screen in the same
+//! frame instead of the next. At 1280x720 (scene_check), an identity
+//! latch reproduced the unwarped frame with mean diff 0.000/255 (max
+//! 4/255), a 3-degree yaw matched a direct render at the latched pose to
+//! 0.103/255 mean abs diff outside the newly exposed edge band, and a
+//! 0.3 m strafe to 0.194/255.
+//!
+//! Limitations:
+//!
+//! - Rotation is exact; translation is only as good as the depth buffer.
+//!   Pixels no source texel can land on (disocclusions beside foreground
+//!   edges, content the camera turned toward that was never rendered) are
+//!   filled from the previous warped output, then the background or the
+//!   clamped edge; [`FrameWarpSettings::debug_holes`] tints them magenta.
+//! - The UI is not warped. HUD elements stay put while the scene moves
+//!   under them, which is usually what a HUD wants.
+//! - Transparent surfaces warp with the depth behind them: they write no
+//!   depth, so a blended surface is carried by the opaque surface it was
+//!   composited over. The same applies to anything else the depth buffer
+//!   does not describe, such as the sky (which warps correctly only
+//!   because rotation is exact) and the clouds.
+//! - A latch answering `None` shows the frame as rendered. Without a
+//!   latch, or with warp off (the default), the frame is the ordinary
+//!   single submission, unchanged.
+//!
 //! # Cost
 //!
 //! Measured with the `preset_*` cases of `cargo run --release --bin

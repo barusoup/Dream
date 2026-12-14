@@ -91,6 +91,16 @@ pub(super) struct FrameRecord {
     pub(super) scene_set: vk::DescriptorSet,
     pub(super) pulling: Option<(vk::Pipeline, vk::PipelineLayout)>,
     pub(super) frame_id: u64,
+    /// Frame warp's two-submission path was chosen for this frame at begin
+    /// (warp on, latch set and answering, scene enabled). The swapchain
+    /// transition is then deferred to the late command buffer.
+    pub(super) warp_path: bool,
+    /// The rendered camera's unjittered projection (view-projection times
+    /// inverse view), for composing the latched view-projection.
+    pub(super) projection: glam::Mat4,
+    /// The unjittered view-projection the velocity buffer is relative to
+    /// (see `write_uniforms`).
+    pub(super) prev_view_projection: glam::Mat4,
     pub(super) scene_pass_begun: bool,
     pub(super) visible: usize,
     /// The image and view the blit samples, produced by the post chain in one place.

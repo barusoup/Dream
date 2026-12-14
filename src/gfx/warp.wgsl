@@ -99,22 +99,38 @@ fn warp(p: vec2<f32>) -> vec4<f32> {
 fn solve(q: vec2<f32>, seed: vec2<f32>) -> Solve {
     var s: Solve;
     s.p = seed;
+    s.depth = 1.0;
     s.err = 1e9;
     let iterations = u32(W.params.z);
+    var done = false;
     for (var i = 0u; i < iterations; i++) {
         let r = warp(s.p);
         s.depth = r.z;
         if r.w < 0.5 {
+            s.err = 1e9;
+            done = true;
             break;
         }
         let e = q - r.xy;
         s.err = length(e * W.out_size.xy);
         if s.err < W.params.w * 0.25 {
+            done = true;
             break;
         }
         // Damped step: the Jacobian of warp is close to identity for small
         // camera moves; damping keeps depth edges from oscillating.
         s.p = s.p + e * select(1.0, 0.7, i > 3u);
+    }
+    if !done {
+        // The last step moved s.p past the last evaluated point; score the
+        // point that will actually be sampled.
+        let r = warp(s.p);
+        s.depth = r.z;
+        if r.w < 0.5 {
+            s.err = 1e9;
+        } else {
+            s.err = length((q - r.xy) * W.out_size.xy);
+        }
     }
     return s;
 }

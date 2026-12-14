@@ -9,6 +9,35 @@ use crate::camera::Camera;
 use ash::vk;
 
 impl Renderer {
+    /// Swapchain image: undefined -> color attachment (the blit overwrites
+    /// every pixel, so the previous contents do not matter). The image was
+    /// acquired by `image_available`, which the submit carrying this waits
+    /// on at COLOR_ATTACHMENT_OUTPUT. The transition must be ordered after
+    /// that wait, so its source stage has to include that stage;
+    /// TOP_OF_PIPE runs before the wait (SYNC-HAZARD-WRITE-AFTER-READ vs
+    /// vkAcquireNextImageKHR).
+    pub(super) fn record_swapchain_transition(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        swapchain_image: vk::Image,
+    ) {
+        unsafe {
+            vulkan::image_barrier(
+                device,
+                cmd,
+                swapchain_image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::ImageAspectFlags::COLOR,
+            );
+        }
+    }
+
     /// The scene viewport and scissor, the swapchain image transition, and
     /// the main scene pass. The regions and targets the later stages draw
     /// into are kept on the record.
@@ -55,27 +84,14 @@ impl Renderer {
         };
 
         // Swapchain image: undefined -> color attachment (the blit overwrites
-        // every pixel, so the previous contents do not matter).
+        // every pixel, so the previous contents do not matter). On the
+        // frame-warp path the transition is deferred to the late command
+        // buffer, which waits `image_available`; the scene half must not
+        // touch the swapchain image.
         let swapchain_image = self.swapchain.images[image_index as usize];
         let swapchain_view = self.swapchain.views[image_index as usize];
-        unsafe {
-            // The image was acquired by `image_available`, which this submit
-            // waits on at COLOR_ATTACHMENT_OUTPUT. The transition must be ordered
-            // after that wait, so its source stage has to include that stage;
-            // TOP_OF_PIPE runs before the wait (SYNC-HAZARD-WRITE-AFTER-READ vs
-            // vkAcquireNextImageKHR).
-            vulkan::image_barrier(
-                &device,
-                cmd,
-                swapchain_image,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags::empty(),
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::ImageAspectFlags::COLOR,
-            );
+        if !record.warp_path {
+            self.record_swapchain_transition(&device, cmd, swapchain_image);
         }
 
         // Direct composition: the blit and UI passes draw into the swapchain

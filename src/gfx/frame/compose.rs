@@ -1,12 +1,23 @@
 //! Composition: the blit of the post chain's output, the UI overlay, the
 //! present pass, then submit, present and the frame bookkeeping.
+//!
+//! Frame warp splits this in two: the scene half (already recorded into the
+//! slot's command buffer) is submitted alone, the late half (warp dispatch,
+//! this tail) is recorded into the slot's second buffer before the CPU
+//! waits for the scene fence, latches the newest camera and submits it.
 
 use super::super::pipeline::{attachment_in, general_barrier, map_surface_error};
 use super::super::vulkan;
+use super::super::warp::{FrameWarp, WarpCameras, WarpInputs};
 use super::super::{Renderer, SurfaceError};
 use super::{BlitPush, FrameRecord};
 use ash::vk;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How long the latch waits for the scene half before latching anyway. The
+/// late buffer queues behind the scene half, so ordering still holds on a
+/// timeout; the wait only decides how fresh the latch sample is.
+const LATCH_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 
 impl Renderer {
     /// The blit pass, the UI overlay and the present pass, then the end of
@@ -18,13 +29,235 @@ impl Renderer {
         record: &mut FrameRecord,
         ui: Option<&crate::ui::draw::UiFrame>,
     ) -> Result<usize, SurfaceError> {
+        let warp_final = record.warp_path
+            && record.scene_enabled
+            && record.scene_pass_begun
+            && self.targets_ready
+            && self.frame_warp_settings.is_some()
+            && self.view_latch.is_some();
+        if warp_final {
+            return self.compose_warp(record, ui);
+        }
+        let device = record.device.clone();
+        let frame = record.frame;
+        let cmd = record.cmd;
+        if record.warp_path {
+            // The swapchain transition was deferred for a warp that did not
+            // happen (no scene pass began); record it now, ahead of the
+            // blit, in this single submission.
+            self.record_swapchain_transition(&device, cmd, record.swapchain_image);
+        }
+        self.record_compose_tail(record, ui, cmd);
+        let serial = unsafe {
+            device
+                .end_command_buffer(cmd)
+                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+            self.phases.record_us = record.mark.elapsed().as_secs_f32() * 1e6;
+
+            let wait_semaphores = [self.image_available[frame]];
+            let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+            // Keyed by swapchain image, not frame slot: see `Renderer::render_finished`
+            // (VUID-vkQueueSubmit-pSignalSemaphores-00067).
+            let signal_semaphores = [self.render_finished[record.image_index as usize]];
+            let cmds = [cmd];
+            let submit = vk::SubmitInfo::default()
+                .wait_semaphores(&wait_semaphores)
+                .wait_dst_stage_mask(&wait_stages)
+                .command_buffers(&cmds)
+                .signal_semaphores(&signal_semaphores);
+            // A failed submit gets no serial; the frame's serial slot only
+            // records submissions that actually entered the queue.
+            let mark = Instant::now();
+            let serial = self
+                .ctx
+                .try_submit_tracked(&submit, self.in_flight[frame])
+                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+            self.phases.submit_us = mark.elapsed().as_secs_f32() * 1e6;
+            serial
+        };
+        self.present_and_bookkeep(record, serial)
+    }
+
+    /// The frame-warp two-submission path: submit the recorded scene half,
+    /// record the late half (swapchain transition, head barrier, warp
+    /// dispatch, then the compose tail) before waiting, wait the scene
+    /// fence, latch the newest camera, write the warp params and submit
+    /// the late half behind the scene half.
+    fn compose_warp(
+        &mut self,
+        record: &mut FrameRecord,
+        ui: Option<&crate::ui::draw::UiFrame>,
+    ) -> Result<usize, SurfaceError> {
         let device = record.device.clone();
         let frame = record.frame;
         let image_index = record.image_index;
         let cmd = record.cmd;
-        let mark = record.mark;
+        let cmd_b = self.cmd_late[frame];
+        let settings = self.frame_warp_settings.expect("warp path checked");
+        // Warp resources at the blit-source size, rebuilt on size change
+        // (the drop waits the GPU idle, so this precedes the scene submit).
+        let color_size = if self.temporal && self.targets_ready {
+            record.display_size
+        } else {
+            record.render_size
+        };
+        if self
+            .frame_warp
+            .as_ref()
+            .is_none_or(|warp| warp.size() != color_size)
+        {
+            self.frame_warp = Some(FrameWarp::new(&self.ctx, color_size));
+        }
+        let inputs = WarpInputs {
+            color: record.blit_source.1,
+            color_size,
+            depth: self.targets.depth.view,
+            velocity: self.targets.velocity.view,
+            depth_size: record.render_size,
+            jitter: record.jp,
+        };
+
+        // Submit the scene half alone: no swapchain image, no wait on
+        // `image_available`, its own fence.
+        let serial_a = unsafe {
+            device
+                .end_command_buffer(cmd)
+                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+            device
+                .reset_fences(&[self.scene_done[frame]])
+                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+            let cmds = [cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            self.ctx
+                .try_submit_tracked(&submit, self.scene_done[frame])
+                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?
+        };
+
+        // Record the late half completely before waiting, so only the
+        // uniform write remains after the latch.
+        unsafe {
+            device
+                .begin_command_buffer(
+                    cmd_b,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+        }
+        self.record_swapchain_transition(&device, cmd_b, record.swapchain_image);
+        // Head barrier: the scene half is an earlier submission on this
+        // queue (in its first synchronization scope by submission order);
+        // publish its compute writes to the warp's compute reads and to the
+        // blit's fragment reads. The warp dispatch's own pre-barrier covers
+        // the compute side as well.
+        {
+            let memory = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    cmd_b,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &memory,
+                    &[],
+                    &[],
+                );
+            }
+        }
+        self.pass_timer.mark(&device, cmd_b, frame, "frame warp");
+        let warped = self
+            .frame_warp
+            .as_mut()
+            .expect("warp resources just ensured")
+            .record_dispatch(cmd_b, frame, &inputs);
+        record.blit_source = warped;
+        self.record_compose_tail(record, ui, cmd_b);
+        unsafe {
+            device
+                .end_command_buffer(cmd_b)
+                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+        }
+        self.phases.record_us = record.mark.elapsed().as_secs_f32() * 1e6;
+
+        // Wait for the scene GPU work, then latch the newest camera. On a
+        // timeout (or a latch answering None) latch immediately/show the
+        // frame as rendered; the late buffer still queues behind the scene
+        // half, so it reads the finished buffers either way.
+        let wait_start = Instant::now();
+        let waited = unsafe {
+            device.wait_for_fences(
+                &[self.scene_done[frame]],
+                true,
+                LATCH_WAIT_TIMEOUT.as_nanos() as u64,
+            )
+        }
+        .is_ok();
+        if waited {
+            self.ctx.confirm_completed(serial_a);
+        }
+        self.phases.latch_wait_us = wait_start.elapsed().as_secs_f32() * 1e6;
+        let latch_mark = Instant::now();
+        let latched_view = self
+            .view_latch
+            .as_mut()
+            .and_then(|latch| latch.latest_view());
+        let latched = match latched_view {
+            Some(view) => record.projection * view,
+            None => record.curr_view_projection,
+        };
+        let cameras = WarpCameras {
+            rendered: record.curr_view_projection,
+            rendered_prev: record.prev_view_projection,
+            latched,
+            extrapolate: 0.0,
+        };
+        self.frame_warp
+            .as_mut()
+            .expect("warp resources just ensured")
+            .write_params(frame, &cameras, &settings);
+
+        let serial = {
+            let wait_semaphores = [self.image_available[frame]];
+            // Only COLOR_ATTACHMENT_OUTPUT: the warp reads offscreen targets
+            // from the scene half, and this driver faults on a
+            // COMPUTE_SHADER semaphore wait ahead of the swapchain
+            // transition at the head of the late buffer.
+            let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+            let signal_semaphores = [self.render_finished[image_index as usize]];
+            let cmds = [cmd_b];
+            let submit = vk::SubmitInfo::default()
+                .wait_semaphores(&wait_semaphores)
+                .wait_dst_stage_mask(&wait_stages)
+                .command_buffers(&cmds)
+                .signal_semaphores(&signal_semaphores);
+            let mark = Instant::now();
+            let serial = self
+                .ctx
+                .try_submit_tracked(&submit, self.in_flight[frame])
+                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+            self.phases.submit_us = mark.elapsed().as_secs_f32() * 1e6;
+            serial
+        };
+        self.phases.latch_to_submit_us = latch_mark.elapsed().as_secs_f32() * 1e6;
+        self.present_and_bookkeep(record, serial)
+    }
+
+    /// The post-work end timestamp, the blit, the UI overlay and the
+    /// present pass, ending with the swapchain image's transition to
+    /// PRESENT_SRC. Recorded into `cmd` (the only buffer, or the late one
+    /// on the warp path); the caller ends and submits it.
+    fn record_compose_tail(
+        &mut self,
+        record: &FrameRecord,
+        ui: Option<&crate::ui::draw::UiFrame>,
+        cmd: vk::CommandBuffer,
+    ) {
+        let device = record.device.clone();
+        let frame = record.frame;
         let scene_enabled = record.scene_enabled;
-        let scene_pass_begun = record.scene_pass_begun;
         let display_size = record.display_size;
         let swapchain_image = record.swapchain_image;
         let swapchain_view = record.swapchain_view;
@@ -36,10 +269,6 @@ impl Renderer {
         let target_scissor = record.target_scissor;
         let swap_viewport = record.swap_viewport;
         let swap_scissor = record.swap_scissor;
-        let dt = record.dt;
-        let curr_view_projection = record.curr_view_projection;
-        let suboptimal = record.suboptimal;
-        let visible = record.visible;
         // The post work ends where the blit starts.
         if self.ctx.timestamp_valid_bits() > 0 {
             unsafe {
@@ -233,69 +462,66 @@ impl Renderer {
                 vk::AccessFlags::empty(),
                 vk::ImageAspectFlags::COLOR,
             );
-            device
-                .end_command_buffer(cmd)
-                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
-            self.phases.record_us = mark.elapsed().as_secs_f32() * 1e6;
+        }
+    }
 
-            let wait_semaphores = [self.image_available[frame]];
-            let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-            // Keyed by swapchain image, not frame slot: see `Renderer::render_finished`
-            // (VUID-vkQueueSubmit-pSignalSemaphores-00067).
-            let signal_semaphores = [self.render_finished[image_index as usize]];
-            let cmds = [cmd];
-            let submit = vk::SubmitInfo::default()
-                .wait_semaphores(&wait_semaphores)
-                .wait_dst_stage_mask(&wait_stages)
-                .command_buffers(&cmds)
-                .signal_semaphores(&signal_semaphores);
-            // A failed submit gets no serial; the frame's serial slot only
-            // records submissions that actually entered the queue.
+    /// Bookkeeping for a frame whose submission carrying `serial` entered
+    /// the queue, then the present and the next-acquire request. A failed
+    /// present reports before the acquire request and the scene-time
+    /// advance, exactly as the single-submission path always has.
+    fn present_and_bookkeep(
+        &mut self,
+        record: &mut FrameRecord,
+        serial: u64,
+    ) -> Result<usize, SurfaceError> {
+        let frame = record.frame;
+        let image_index = record.image_index;
+        let dt = record.dt;
+        let curr_view_projection = record.curr_view_projection;
+        let suboptimal = record.suboptimal;
+        let visible = record.visible;
+        let scene_enabled = record.scene_enabled;
+        self.frame_serials[frame] = serial;
+        self.scene_recorded[frame] = record.scene_pass_begun;
+        self.occlusion_pending[frame] = record.occlusion_meta.take();
+        // The submitted frame owns this id now; a failed present below
+        // must not reuse it for slot bookkeeping.
+        self.frame_id += 1;
+        self.frame = (frame + 1) % self.ctx.max_frames_in_flight();
+
+        let signal_semaphores = [self.render_finished[image_index as usize]];
+        let swapchains = [self.swapchain.swapchain];
+        let indices = [image_index];
+        let present = vk::PresentInfoKHR::default()
+            .wait_semaphores(&signal_semaphores)
+            .swapchains(&swapchains)
+            .image_indices(&indices);
+        // Present on the same queue must be serialized with submits so
+        // the serial tracker mirrors real queue order.
+        {
             let mark = Instant::now();
-            let serial = self
-                .ctx
-                .try_submit_tracked(&submit, self.in_flight[frame])
-                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
-            self.phases.submit_us = mark.elapsed().as_secs_f32() * 1e6;
-            self.frame_serials[frame] = serial;
-            self.scene_recorded[frame] = scene_pass_begun;
-            self.occlusion_pending[frame] = record.occlusion_meta.take();
-            // The submitted frame owns this id now; a failed present below
-            // must not reuse it for slot bookkeeping.
-            self.frame_id += 1;
-            self.frame = (frame + 1) % self.ctx.max_frames_in_flight();
-
-            let swapchains = [self.swapchain.swapchain];
-            let indices = [image_index];
-            let present = vk::PresentInfoKHR::default()
-                .wait_semaphores(&signal_semaphores)
-                .swapchains(&swapchains)
-                .image_indices(&indices);
-            // Present on the same queue must be serialized with submits so
-            // the serial tracker mirrors real queue order.
-            {
-                let mark = Instant::now();
-                let _queue = self.ctx.queue_lock.lock().unwrap();
-                // Present reports the same resize/loss conditions as
-                // acquire: `OUT_OF_DATE` means the surface moved on while
-                // this frame was recorded, so callers must be able to resize
-                // and retry rather than see an undiagnosable `Other`.
+            let _queue = self.ctx.queue_lock.lock().unwrap();
+            // Present reports the same resize/loss conditions as
+            // acquire: `OUT_OF_DATE` means the surface moved on while
+            // this frame was recorded, so callers must be able to resize
+            // and retry rather than see an undiagnosable `Other`.
+            unsafe {
                 self.ctx
                     .swapchain_loader
                     .queue_present(self.ctx.queue(), &present)
-                    .map_err(map_surface_error)?;
-                self.phases.present_us = mark.elapsed().as_secs_f32() * 1e6;
             }
-            // Request the next acquire only AFTER presenting. The image this
-            // frame just presented is what frees the swapchain image the next
-            // acquire needs: requesting earlier over-commits the pool (this
-            // frame still holds its recording image, the presentation engine
-            // holds the queued ones) and the acquire then throttles to the
-            // compositor's latch cadence, dragging the whole loop with it.
-            // The request still resolves on the worker while the app runs its
-            // next update.
-            self.request_acquire();
+            .map_err(map_surface_error)?;
+            self.phases.present_us = mark.elapsed().as_secs_f32() * 1e6;
         }
+        // Request the next acquire only AFTER presenting. The image this
+        // frame just presented is what frees the swapchain image the next
+        // acquire needs: requesting earlier over-commits the pool (this
+        // frame still holds its recording image, the presentation engine
+        // holds the queued ones) and the acquire then throttles to the
+        // compositor's latch cadence, dragging the whole loop with it.
+        // The request still resolves on the worker while the app runs its
+        // next update.
+        self.request_acquire();
 
         if scene_enabled {
             self.scene_time += f64::from(dt) * f64::from(self.scene_time_scale);

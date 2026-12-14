@@ -186,6 +186,14 @@ pub struct FramePhases {
     pub record_us: f32,
     pub submit_us: f32,
     pub present_us: f32,
+    /// CPU time spent waiting for the scene GPU work to finish before the
+    /// frame-warp latch sampled the newest camera, in microseconds. Zero
+    /// when frame warp did not run this frame.
+    pub latch_wait_us: f32,
+    /// CPU time from the frame-warp latch sample to the late (second)
+    /// submission entering the queue, in microseconds: the warp parameters
+    /// write plus the submit. Zero when frame warp did not run.
+    pub latch_to_submit_us: f32,
 }
 
 struct SceneTargets {
@@ -281,6 +289,22 @@ pub struct Renderer {
     // Per-frame resources.
     frame_pool: vk::CommandPool,
     cmd: Vec<vk::CommandBuffer>,
+    /// Second primary command buffer per slot: the late half of a
+    /// frame-warped frame (warp dispatch, blit, UI, present pass), recorded
+    /// before the latch and submitted after it. Idle on the non-warp path.
+    cmd_late: Vec<vk::CommandBuffer>,
+    /// Per-slot fence the scene half of a frame-warped frame signals when
+    /// its GPU work is done; the CPU waits it before latching.
+    scene_done: Vec<vk::Fence>,
+    /// Frame-warp settings in effect; `None` (the default) is the ordinary
+    /// single-submission frame.
+    frame_warp_settings: Option<crate::render::FrameWarpSettings>,
+    /// Warp resources at the current blit-source size, built lazily on the
+    /// first warped frame and dropped when warp is turned off.
+    frame_warp: Option<warp::FrameWarp>,
+    /// Newest-camera source sampled at the latch point, when frame warp
+    /// has one.
+    view_latch: Option<Box<dyn crate::latency::ViewLatch>>,
     image_available: Vec<vk::Semaphore>,
     /// One per SWAPCHAIN IMAGE (indexed by the acquired image index), not per
     /// frame slot: a presented image's semaphore stays referenced by the
