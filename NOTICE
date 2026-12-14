@@ -17,6 +17,7 @@ original licenses:
   Khronos glTF sample model — CC BY 4.0
   https://github.com/KhronosGroup/glTF-Sample-Assets
 
-The FSR 3.1 upscaler port in src/fsr3*.rs reimplements shaders and host
-logic from AMD FidelityFX SDK 1.1.4, which is MIT licensed
-(copyright (c) AMD).
+The FSR 3.1 upscaler port in src/fsr3.rs and src/fsr3_*.wgsl reimplements
+shaders and host logic from AMD FidelityFX SDK 1.1.4, which is MIT licensed,
+Copyright (C) 2024 Advanced Micro Devices, Inc. The full MIT notice is in
+licenses/FidelityFX-SDK-MIT.txt.

@@ -23,6 +23,18 @@ cargo test --all-targets
 
 Contributor conventions: [`AGENTS.md`](AGENTS.md). BedFrame guide: [`docs/bedframe-cookbook.md`](docs/bedframe-cookbook.md). Runtime media (FFmpeg stills, video and audio) lives in the separate [`dream-media`](https://github.com/barusoup/dream-media) crate; Dream does not depend on it.
 
+## Upscaling, frame warp and their licenses
+
+Dream ships these anti-aliasing, upscaling and latency features. Each is either Dream's own code or a port that keeps its original license.
+
+| Feature | What it is | Origin and license |
+| --- | --- | --- |
+| TAA (`AaMode::Taa`) | Temporal anti-aliasing at native resolution | Dream's own implementation, under Dream's license |
+| FSR 3.1 upscaler (`AaMode::Fsr`) | Temporal upscaling from a lower render resolution | Hand port to WGSL and Rust of the AMD FidelityFX Super Resolution 3.1 upscaler from the AMD FidelityFX SDK 1.1.4. MIT License, Copyright (C) 2024 Advanced Micro Devices, Inc. The full notice is in [`licenses/FidelityFX-SDK-MIT.txt`](licenses/FidelityFX-SDK-MIT.txt) and must ship with any copy or substantial portion of the port (`src/fsr3.rs`, `src/fsr3_*.wgsl`). Only the upscaler is ported, not FSR frame generation. |
+| Frame Warp (`Renderer::set_frame_warp`) | Late-latched reprojection: the finished frame is warped to the newest camera just before present, which cuts camera latency | Dream's own implementation, under Dream's license. It is the same technique NVIDIA calls Frame Warp in Reflex 2, but it uses no NVIDIA code, SDK or driver feature, and it runs on any Vulkan 1.3 GPU. The warp is a depth-aware gather solve in the style of published iterative image warping (Bowles et al., 2012). |
+
+Dream does not include or link NVIDIA DLSS, NVIDIA Reflex, Intel XeSS or any other proprietary upscaling or frame-generation SDK. NVIDIA and Reflex are trademarks of NVIDIA Corporation, and AMD, FidelityFX and FSR are trademarks of Advanced Micro Devices, Inc. They are named here only to identify the techniques and sources.
+
 ## License
 
 AGPL-3.0 with additional attribution and commercial-license terms. See [`LICENSE`](LICENSE). Third-party assets: [`NOTICE`](NOTICE).
