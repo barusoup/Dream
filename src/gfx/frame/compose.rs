@@ -221,10 +221,11 @@ impl Renderer {
 
         let serial = {
             let wait_semaphores = [self.image_available[frame]];
-            let wait_stages = [
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-            ];
+            // Only COLOR_ATTACHMENT_OUTPUT: the warp reads offscreen targets
+            // from the scene half, and this driver faults on a
+            // COMPUTE_SHADER semaphore wait ahead of the swapchain
+            // transition at the head of the late buffer.
+            let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
             let signal_semaphores = [self.render_finished[image_index as usize]];
             let cmds = [cmd_b];
             let submit = vk::SubmitInfo::default()

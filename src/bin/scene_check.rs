@@ -12,6 +12,8 @@
 mod clouds;
 #[path = "scene_check/env_map.rs"]
 mod env_map;
+#[path = "scene_check/frame_warp.rs"]
+mod frame_warp;
 #[path = "scene_check/ray_tracing.rs"]
 mod ray_tracing;
 #[path = "scene_check/reference.rs"]
@@ -2291,6 +2293,9 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
     if only == Some("view_clouds") {
         return view_clouds::run(&mut renderer, &mut models, &lighting, &ctx, &window);
     }
+    if only == Some("frame_warp") {
+        return frame_warp::run(&mut renderer, &mut models, &lighting, &ctx);
+    }
     let mut objects = build_scene(&ctx);
     objects.push(blend_probe(&ctx, BlendProbe::Quad));
     objects.push(blend_probe(&ctx, BlendProbe::Sphere));
@@ -2761,6 +2766,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
     );
     save(&dir.join("mirror_fallback.png"), &captured.last);
     passed &= env_map::check_mirror(&captured, top_first);
+    passed &= frame_warp::run(&mut renderer, &mut models, &lighting, &ctx);
     passed &= ray_tracing::run(&mut renderer, top_first);
     // Per-pixel view clouds: stability, fly-through, depth, shadows and timing.
     passed &= view_clouds::run(&mut renderer, &mut models, &lighting, &ctx, &window);
@@ -2791,7 +2797,7 @@ fn main() {
     let names: Vec<&str> = CASES
         .iter()
         .map(|case| case.name)
-        .chain(["rt", "view_clouds"])
+        .chain(["rt", "view_clouds", "frame_warp"])
         .collect();
     let only = match args.iter().position(|arg| arg == "--only") {
         Some(index) => match args.get(index + 1) {
