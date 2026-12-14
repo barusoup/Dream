@@ -85,12 +85,10 @@ fn render_still(
 /// Abs diff of two frames, amplified x4 and clamped for visibility.
 fn diff_image(a: &[u8], b: &[u8]) -> Vec<u8> {
     let mut out = vec![255u8; a.len()];
-    for (o, (x, y)) in out
-        .chunks_exact_mut(4)
-        .zip(a.chunks_exact(4).zip(b.chunks_exact(4)))
-    {
+    for i in (0..a.len()).step_by(4) {
         for c in 0..3 {
-            o[c] = (x[c].abs_diff(y[c]) * 4).min(255);
+            let d = u32::from(a[i + c].abs_diff(b[i + c])) * 4;
+            out[i + c] = d.min(255) as u8;
         }
     }
     out
