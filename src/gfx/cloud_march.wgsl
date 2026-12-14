@@ -1,11 +1,15 @@
-// Panorama cloud march: fills the sky environment panorama for this frame. Each
-// texel of the panorama is written every frame: the texels of this frame's
-// refresh block are marched and blended into the previous panorama, and the rest
-// carry their previous value. A full refresh (first fill, settings change, history
-// reset) replaces every texel. Writes rgb = in-scattered cloud radiance and
-// a = transmittance through the layer. The panorama feeds the sky environment map
-// only; the view clouds are marched per pixel (cloud_view_march.wgsl). Prepended
-// with atmo_common.wgsl and cloud_common.wgsl, which hold the density and march core.
+// Panorama cloud march: fills the sky environment panorama for this frame. The
+// dispatch covers only this frame's refresh block (one texel in each
+// `stride x stride` block, or every texel on a full refresh), so no thread idles
+// through a warp that marches for one lane. The Rust side first copies the
+// previous panorama into the write image (`cloud_panorama_copy.wgsl`), so
+// refreshed texels march and blend over their previous value while the rest
+// carry over. A full refresh (first fill, settings change, history reset)
+// replaces every texel.
+// Writes rgb = in-scattered cloud radiance and a = transmittance through the
+// layer. The panorama feeds the sky environment map only; the view clouds are
+// marched per pixel (cloud_view_march.wgsl). Prepended with atmo_common.wgsl
+// and cloud_common.wgsl, which hold the density and march core.
 
 @group(0) @binding(0) var<uniform> atmo: AtmoParams;
 @group(0) @binding(1) var<uniform> cp: CloudParams;
@@ -49,30 +53,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= size.x || gid.y >= size.y {
         return;
     }
-    let texel = gid.xy;
-    let prev = textureLoad(prev_panorama, vec2<i32>(texel), 0);
     let full = cp.panorama.z > 0.5;
-    // This texel is refreshed when it lies in the frame's block of the refresh stride.
     let stride = u32(cp.refresh.x);
-    let refreshed = full || (texel.x % stride == u32(cp.refresh.y) && texel.y % stride == u32(cp.refresh.z));
-    var out = prev;
-    if refreshed {
-        let sun = atmo.sun_dir.xyz;
-        let zenith_uv = atmo_skyview_uv(atmo, vec3<f32>(0.0, 1.0, 0.0), sun);
-        let amb_zenith = textureSampleLevel(skyview, lut_sampler, zenith_uv, 0.0).rgb * atmo.camera.w;
-        let uv = (vec2<f32>(texel) + 0.5) / vec2<f32>(size);
-        let dir = cloud_panorama_dir(uv);
-        // Full-frame resets use midpoint sampling to avoid freezing per-texel
-        // dither noise into unrefreshed tiles; incremental refreshes dither in
-        // time with golden-ratio offsets so they converge smoothly.
-        let temporal_jitter = fract(cp.refresh.w * 0.6180339887 + cloud_ign(vec2<f32>(texel)));
-        let jitter = select(temporal_jitter, 0.5, full);
-        let sample = cloud_march(dir, texel, amb_zenith, jitter);
-        if full {
-            out = sample;
-        } else {
-            out = mix(prev, sample, PANORAMA_BLEND);
-        }
+    let texel = gid.xy * stride + vec2<u32>(u32(cp.refresh.y), u32(cp.refresh.z));
+    if texel.x >= size.x || texel.y >= size.y {
+        return;
     }
+    let prev = textureLoad(prev_panorama, vec2<i32>(texel), 0);
+    let sun = atmo.sun_dir.xyz;
+    let zenith_uv = atmo_skyview_uv(atmo, vec3<f32>(0.0, 1.0, 0.0), sun);
+    let amb_zenith = textureSampleLevel(skyview, lut_sampler, zenith_uv, 0.0).rgb * atmo.camera.w;
+    let uv = (vec2<f32>(texel) + 0.5) / vec2<f32>(size);
+    let dir = cloud_panorama_dir(uv);
+    // Full-frame resets use midpoint sampling to avoid freezing per-texel
+    // dither noise into unrefreshed tiles; incremental refreshes dither in
+    // time with golden-ratio offsets so they converge smoothly.
+    let temporal_jitter = fract(cp.refresh.w * 0.6180339887 + cloud_ign(vec2<f32>(texel)));
+    let jitter = select(temporal_jitter, 0.5, full);
+    let sample = cloud_march(dir, texel, amb_zenith, jitter);
+    let out = select(mix(prev, sample, PANORAMA_BLEND), sample, full);
     textureStore(panorama, vec2<i32>(texel), out);
 }

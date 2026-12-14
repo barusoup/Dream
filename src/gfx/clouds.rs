@@ -6,7 +6,9 @@
 //! Each frame the panorama march refreshes one texel in each `N x N` block of the
 //! panorama, so a texel is refreshed every `N * N` frames. A full refresh (on
 //! creation, on a settings change and after a history reset) marches every texel
-//! in one dispatch.
+//! in one dispatch. The panorama is ping-ponged: a copy dispatch carries the
+//! previous panorama into the write image, then the march dispatch covers only
+//! the refreshed texels.
 
 use super::atmosphere::LUT_FORMAT;
 use super::cloud_shadow::{CloudShadow, ShadowGrid};
@@ -28,6 +30,7 @@ const COMMON_WGSL: &str = include_str!("cloud_common.wgsl");
 const NOISE_BASE_WGSL: &str = include_str!("cloud_noise_base.wgsl");
 const NOISE_DETAIL_WGSL: &str = include_str!("cloud_noise_detail.wgsl");
 const MARCH_WGSL: &str = include_str!("cloud_march.wgsl");
+const COPY_WGSL: &str = include_str!("cloud_panorama_copy.wgsl");
 
 /// Base shape volume size (texels per side).
 const BASE_SIZE: (u32, u32, u32) = (96, 96, 96);
@@ -125,6 +128,7 @@ pub(crate) struct Clouds {
     repeat: vk::Sampler,
     params: Vec<GpuBuffer>,
     march: PostPass,
+    copy: PostPass,
     /// Next dispatch refreshes every texel.
     pending_full: bool,
     /// Panorama frames recorded so far: the refresh offset of the next frame.
@@ -195,6 +199,13 @@ impl Clouds {
                 BindKind::Sampled,
             ],
         );
+        let copy = PostPass::new(
+            ctx,
+            "cloud panorama copy",
+            &compose(COPY_WGSL),
+            c"main",
+            &[BindKind::Sampled, BindKind::Storage(LUT_FORMAT)],
+        );
         Self {
             ctx: Arc::clone(ctx),
             settings,
@@ -205,6 +216,7 @@ impl Clouds {
             repeat,
             params,
             march,
+            copy,
             pending_full: true,
             frame: 0,
             view: CloudView::new(ctx, render_size),
@@ -369,9 +381,19 @@ impl Clouds {
         pass.bind_sampled(slot, 6, atmo.skyview);
         pass.bind_sampler(slot, 7, atmo.lut_sampler);
         let write = 1 - self.last;
+        if !full {
+            // Carry the previous panorama into the write image; the march
+            // dispatch below then covers only the refreshed texels.
+            let copy = &self.copy;
+            copy.bind_sampled(slot, 0, self.panorama[self.last].view);
+            copy.bind_storage(slot, 1, self.panorama[write].view, LUT_FORMAT);
+            copy.dispatch(cmd, slot, w, h);
+        }
         pass.bind_storage(slot, 8, self.panorama[write].view, LUT_FORMAT);
         pass.bind_sampled(slot, 9, self.panorama[self.last].view);
-        pass.dispatch(cmd, slot, w, h);
+        // Only the refreshed texels are dispatched (the shader maps each
+        // thread to `gid * stride + offset`); a full refresh uses stride 1.
+        pass.dispatch(cmd, slot, w / stride, h / stride);
         self.last = write;
     }
 }

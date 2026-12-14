@@ -28,7 +28,12 @@ fn fs_main(in: CompVsOut) -> @location(0) vec4<f32> {
     let pix = min(vec2<u32>(in.pos.xy), full - 1u);
     let px = vec2<f32>(pix) + 0.5;
     let dims = vec2<u32>(textureDimensions(scene_depth));
-    let zl = textureLoad(scene_depth, vec2<i32>(min(pix * dims / full, dims - 1u)), 0).r;
+    var zl: f32;
+    if (all(dims == full)) {
+        zl = textureLoad(scene_depth, vec2<i32>(pix), 0).r;
+    } else {
+        zl = textureLoad(scene_depth, vec2<i32>(min(pix * dims / full, dims - 1u)), 0).r;
+    }
     let sky = zl >= CLOUD_SKY_DEPTH;
     let dir = cloud_view_ray(vp, px);
     // Distance along this pixel's ray (sky is at infinity: k = 1 below).

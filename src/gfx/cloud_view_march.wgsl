@@ -24,6 +24,11 @@
 fn view_depth_at(q: vec2<u32>) -> f32 {
     let dims = vec2<u32>(textureDimensions(scene_depth));
     let full = vec2<u32>(vp.screen.xy);
+    // Uniform branch: the linear depth is full resolution whenever clouds
+    // are on, so the rescaling division is skipped in that case.
+    if (all(dims == full)) {
+        return textureLoad(scene_depth, vec2<i32>(q), 0).r;
+    }
     let t = min(q * dims / full, dims - 1u);
     return textureLoad(scene_depth, vec2<i32>(t), 0).r;
 }
@@ -62,8 +67,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if cp.shape.x > 0.0 && span.y > span.x {
         // Near-camera fine/coarse steps scaled with distance in `cloud_integrate`
         // so close/inside views stay finely sampled without overflowing budget on
-        // 60 km horizon rays.
-        let fine = clamp(cp.layer.z / max(vp.march.x * 1.1, 24.0), 16.0, 48.0);
+        // 60 km horizon rays. The fine cap sits above every quality's step for
+        // the default layer, so Low really is coarser than Medium (with the
+        // old 48 m cap Low and Medium sampled identically).
+        let fine = clamp(cp.layer.z / max(vp.march.x * 1.1, 24.0), 16.0, 96.0);
         let coarse = fine * 2.5;
         let budget = u32(vp.march.x) * 5u;
         let jitter = fract(
@@ -72,7 +79,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 + 0.61803398875 * f32(frame / 4u),
         );
         hit = cloud_integrate(cp, atmo, cloud_base, cloud_detail, cloud_samp, tlut, skyview,
-            lut_sampler, dir, span.x, span.y, fine, coarse, budget, jitter, amb_zenith, 0.00018);
+            lut_sampler, dir, span.x, span.y, fine, coarse, budget, jitter, amb_zenith,
+            vp.march.y);
     }
 
     var back = max(hit.back, 1.0);

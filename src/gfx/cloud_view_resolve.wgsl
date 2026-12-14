@@ -11,6 +11,7 @@
 @group(0) @binding(4) var out_colour: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(5) var out_dist: texture_storage_2d<rg32float, write>;
 @group(0) @binding(6) var scene_depth: texture_2d<f32>;
+@group(0) @binding(7) var hist_samp: sampler;
 
 const CLAMP_WIDEN: f32 = 1.15;
 const HISTORY_WEIGHT_SKY: f32 = 0.92;
@@ -20,21 +21,17 @@ const HISTORY_WEIGHT_MARKED: f32 = 0.72;
 fn view_depth_at(q: vec2<u32>) -> f32 {
     let dims = vec2<u32>(textureDimensions(scene_depth));
     let full = vec2<u32>(vp.screen.xy);
+    if (all(dims == full)) {
+        return textureLoad(scene_depth, vec2<i32>(q), 0).r;
+    }
     let t = min(q * dims / full, dims - 1u);
     return textureLoad(scene_depth, vec2<i32>(t), 0).r;
 }
 
-// Bilinear read of a full-resolution history texture at pixel coordinates pp.
-fn hist_bilinear(tex: texture_2d<f32>, pp: vec2<f32>, full: vec2<i32>) -> vec4<f32> {
-    let p0 = floor(pp);
-    let f = pp - p0;
-    let i0 = clamp(vec2<i32>(p0), vec2<i32>(0), full - 1);
-    let i1 = clamp(vec2<i32>(p0) + 1, vec2<i32>(0), full - 1);
-    let c00 = textureLoad(tex, vec2<i32>(i0.x, i0.y), 0);
-    let c10 = textureLoad(tex, vec2<i32>(i1.x, i0.y), 0);
-    let c01 = textureLoad(tex, vec2<i32>(i0.x, i1.y), 0);
-    let c11 = textureLoad(tex, vec2<i32>(i1.x, i1.y), 0);
-    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+// Bilinear read of a full-resolution history texture at pixel coordinates pp
+// (integer coordinates are texel centres), through the texture unit.
+fn hist_bilinear(tex: texture_2d<f32>, samp: sampler, pp: vec2<f32>, full: vec2<u32>) -> vec4<f32> {
+    return textureSampleLevel(tex, samp, (pp + 0.5) / vec2<f32>(full), 0.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -159,7 +156,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if inside {
                 let mid = (mn + mx) * 0.5;
                 let range = max((mx - mn) * CLAMP_WIDEN, vec4<f32>(0.015));
-                let hist = clamp(hist_bilinear(hist_prev, pp, full_i), mid - range, mid + range);
+                let hist = clamp(hist_bilinear(hist_prev, hist_samp, pp, full), mid - range, mid + range);
                 let base_w = select(HISTORY_WEIGHT_SKY, HISTORY_WEIGHT_GEOM, !sky_now);
                 let w = select(base_w, HISTORY_WEIGHT_MARKED, marked);
                 colour = mix(colour, hist, w);
