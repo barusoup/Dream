@@ -33,10 +33,10 @@ mod shader;
 mod shadow;
 mod sky_frame;
 mod taa;
-mod warp;
 mod thumbnail;
 mod timing;
 pub mod vulkan;
+mod warp;
 
 pub(crate) use pipeline::{create_shadow_pipeline, create_shadow_pipeline_cull};
 pub use present::{GpuPreference, PresentMode};

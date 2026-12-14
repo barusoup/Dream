@@ -261,10 +261,10 @@ pub(crate) use clouds::{
     refresh_offset,
 };
 pub use fog::{FogResolution, FogSettings};
-pub use warp::FrameWarpSettings;
 pub use settings::{
     AoSettings, GiSettings, IndirectQuality, OcclusionSettings, RayTracingSettings,
     ReflectionSettings, RenderSettings, ShadowFilter, ShadowSettings, TaaSettings, Tonemap,
 };
 #[cfg(not(target_os = "macos"))]
 pub(crate) use shadows::{CascadeFit, fit_cascades};
+pub use warp::FrameWarpSettings;
