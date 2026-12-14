@@ -13,6 +13,7 @@ pub mod model;
 pub mod png;
 pub mod render;
 pub mod settings;
+pub(crate) mod startup_trace;
 pub mod temporal;
 pub mod texture;
 pub mod threads;

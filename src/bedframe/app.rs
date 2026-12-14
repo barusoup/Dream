@@ -439,9 +439,11 @@ impl std::error::Error for RunError {}
 /// The app's [`UiApp::view`] runs only when the frame needs one (see the
 /// module docs), so a still screen costs nothing.
 pub fn run<A: UiApp + 'static>(options: AppOptions, app: A) -> Result<(), RunError> {
+    crate::startup_trace::mark("app run");
     let event_loop = EventLoop::<WakeEvent>::with_user_event()
         .build()
         .map_err(|err| RunError::EventLoop(err.to_string()))?;
+    crate::startup_trace::mark("event loop");
     let exit_at = autoclose_deadline(
         Instant::now(),
         std::env::var("DREAM_APP_AUTOCLOSE_MS").ok().as_deref(),
@@ -534,6 +536,8 @@ struct Runner<A> {
     /// Last time `is_minimized` was polled.
     last_window_poll: Option<Instant>,
     window_minimised: bool,
+    /// The cold-start trace has printed its "first present" line.
+    startup_trace_done: bool,
     /// The handle [`AppContext::waker`] clones from.
     waker: AppWaker,
 }
@@ -587,6 +591,7 @@ impl<A: UiApp> Runner<A> {
             timeout_until: None,
             last_window_poll: None,
             window_minimised: false,
+            startup_trace_done: false,
         }
     }
 
@@ -793,6 +798,11 @@ impl<A: UiApp> Runner<A> {
         }
         self.consecutive_timeouts = 0;
         self.timeout_until = None;
+        if !self.startup_trace_done {
+            self.startup_trace_done = true;
+            crate::startup_trace::mark("first present");
+            crate::startup_trace::finish();
+        }
         self.last_presented_sig = frame_sig;
         let done = Instant::now();
         if was_dirty {
@@ -898,6 +908,7 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
                 return;
             }
         };
+        crate::startup_trace::mark("window created");
         // IME stays off until a text field actually holds focus.
         window.set_ime_allowed(false);
         self.ime_allowed = false;
@@ -912,7 +923,9 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
             self.options.gpu_preference,
         );
         renderer.set_present_mode(self.options.present_mode);
+        crate::startup_trace::mark("renderer ready");
         let mut ui = Ui::new(Fonts::bundled(), AtlasConfig::default());
+        crate::startup_trace::mark("ui + fonts");
         ui.set_scale(self.scale);
         ui.set_focus_rings(true);
         let theme = resolve_theme(self.options.theme, self.system_dark);
@@ -924,6 +937,7 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
         });
         self.dirty = true;
         self.with_app(|app, ui, cx| app.init(ui, cx));
+        crate::startup_trace::mark("app init");
         if self.exit_requested {
             event_loop.exit();
         }

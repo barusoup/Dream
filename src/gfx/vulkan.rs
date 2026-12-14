@@ -219,6 +219,7 @@ impl GpuContext {
     unsafe fn new_unchecked(window: &Window, preference: GpuPreference) -> Arc<Self> {
         let (entry, loader_note) = load_vulkan_entry();
         eprintln!("Vulkan loader: {loader_note}");
+        crate::startup_trace::mark("vk loader");
 
         let surface_exts =
             ash_window::enumerate_required_extensions(window.display_handle().unwrap().as_raw())
@@ -254,6 +255,7 @@ impl GpuContext {
             .enabled_extension_names(&ext_ptrs);
         let instance =
             unsafe { entry.create_instance(&instance_info, None) }.expect("create Vulkan instance");
+        crate::startup_trace::mark("vk instance");
 
         let surface = unsafe {
             ash_window::create_surface(
@@ -265,11 +267,13 @@ impl GpuContext {
             )
         }
         .expect("create window surface");
+        crate::startup_trace::mark("vk surface");
 
         let surface_loader = khr::surface::Instance::new(&entry, &instance);
 
         let (physical_device, queue_family, portability_subset) =
             unsafe { pick_physical_device(&instance, &surface_loader, surface, preference) };
+        crate::startup_trace::mark("vk physical device");
 
         let mut device_ext_names = vec![c"VK_KHR_swapchain".as_ptr()];
         // Required on MoltenVK: the subset extension gates the non-portable
@@ -328,6 +332,7 @@ impl GpuContext {
 
         let device = unsafe { instance.create_device(physical_device, &device_info, None) }
             .expect("create logical device");
+        crate::startup_trace::mark("vk device");
         let device_depth_clamp = supported_features.depth_clamp == vk::TRUE;
         let shadow_format = pick_shadow_format(&instance, physical_device);
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
@@ -394,6 +399,7 @@ impl GpuContext {
             .unwrap_or_default();
         let pipeline_cache_seed_len = seed_bytes.len();
         let pipeline_cache = create_device_pipeline_cache(&device, &seed_bytes);
+        crate::startup_trace::mark("vk pipeline cache");
 
         let ctx = Arc::new(Self {
             _entry: entry,
@@ -431,6 +437,7 @@ impl GpuContext {
             rt,
         });
         ctx.print_adapter();
+        crate::startup_trace::mark("gpu context");
         ctx
     }
 
