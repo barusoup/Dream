@@ -34,13 +34,14 @@ const TRACE_WGSL: &str = include_str!("pt_trace.wgsl");
 const TEMPORAL_WGSL: &str = include_str!("pt_temporal.wgsl");
 const SPATIAL_WGSL: &str = include_str!("pt_spatial.wgsl");
 const REFERENCE_WGSL: &str = include_str!("pt_reference.wgsl");
+const ATMO_COMMON_WGSL: &str = include_str!("atmo_common.wgsl");
 const ACCUMULATE_WGSL: &str = include_str!("pt_accumulate.wgsl");
 const TARGET_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const ACC_FORMAT: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
 /// Widest spatial filter the settings allow (`spatial_passes <= 5`).
 const MAX_SPATIAL: usize = 5;
 
-/// CPU mirror of `PtParams` in the `pt_*.wgsl` files (368 bytes: 23 vec4s).
+/// CPU mirror of `PtParams` in the `pt_*.wgsl` files (384 bytes: 24 vec4s).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct PtParams {
@@ -70,6 +71,10 @@ pub(crate) struct PtParams {
     pub misc: [f32; 4],
     /// World-space camera position (reference primary rays).
     pub cam_pos: [f32; 4],
+    /// x: the sky-view LUT primary sky is bound (reference mode), y: sun
+    /// disk angular radius in radians (0 when there is no disk to exclude
+    /// from escaped rays), z/w: unused.
+    pub sky_extra: [f32; 4],
 }
 
 /// Everything the camera, environment and settings contribute to one frame.
@@ -87,6 +92,12 @@ pub(crate) struct PtFrameSetup {
     pub env_valid: bool,
     pub cam_pos: Vec3,
     pub light_count: u32,
+    /// The atmosphere's sky-view LUT binds are available this frame, so
+    /// reference primary misses sample the sky pass's sky directly.
+    pub primary_sky_lut: bool,
+    /// Angular radius of the sun disk to exclude from escaped BSDF rays
+    /// after a sun-NEE vertex (0 when the atmosphere draws no disk).
+    pub sun_disk_radius: f32,
 }
 
 impl PtParams {
@@ -135,6 +146,12 @@ impl PtParams {
             ],
             misc: [setup.light_count as f32, 1.0, 0.0, 0.0],
             cam_pos: [setup.cam_pos.x, setup.cam_pos.y, setup.cam_pos.z, 0.0],
+            sky_extra: [
+                if setup.primary_sky_lut { 1.0 } else { 0.0 },
+                setup.sun_disk_radius.max(0.0),
+                0.0,
+                0.0,
+            ],
         }
     }
 }
@@ -149,6 +166,20 @@ pub(crate) struct PtInputs<'a> {
     /// Local light records, or `None` for the zeroed dummy (count is then 0
     /// in the params, so the buffer is never read).
     pub lights: Option<&'a GpuBuffer>,
+    /// The atmosphere's per-frame sky resources (reference primary sky),
+    /// or `None` for the dummies (the shader then keeps the env/gradient
+    /// sky, gated by `PtParams::sky_extra.x`).
+    pub sky_lut: Option<PtSkyBinds<'a>>,
+}
+
+/// The atmosphere resources the reference primary sky reads: this frame's
+/// `AtmoParams` block, sky-view and transmittance LUTs and their sampler
+/// (the same inputs the cloud march reads).
+pub(crate) struct PtSkyBinds<'a> {
+    pub params: &'a GpuBuffer,
+    pub skyview: vk::ImageView,
+    pub transmittance: vk::ImageView,
+    pub sampler: vk::Sampler,
 }
 
 /// Path-tracing resources for one working size and mode. Real-time images
@@ -171,6 +202,11 @@ pub(crate) struct PathTrace {
     ref_display: Option<GpuImage>,
     sampler: vk::Sampler,
     dummy_lights: GpuBuffer,
+    /// Zeroed stand-ins for the atmosphere binds, used when no atmosphere
+    /// is on (the reference shader's LUT branch is then off).
+    dummy_atmo: GpuBuffer,
+    dummy_lut: GpuImage,
+    dummy_lut_sampler: vk::Sampler,
     params: Vec<GpuBuffer>,
     spatial_params: Vec<GpuBuffer>,
     ref_trace_params: Vec<GpuBuffer>,
@@ -239,6 +275,9 @@ impl PathTrace {
         ];
         let mut dummy_lights = ctx.create_host_storage_buffer("path tracing lights dummy", 64);
         dummy_lights.write(0, &[0u8; 64]);
+        let atmo_size = std::mem::size_of::<super::atmosphere::AtmoParams>() as u64;
+        let mut dummy_atmo = ctx.create_host_buffer("path tracing atmosphere dummy", atmo_size);
+        dummy_atmo.write(0, &vec![0u8; atmo_size as usize]);
         let image = |ctx: &Arc<GpuContext>, label: &str| {
             Some(create_general_image(ctx, label, working, TARGET_FORMAT))
         };
@@ -334,6 +373,14 @@ impl PathTrace {
             }),
             sampler: ctx.create_sampler("path trace history sampler"),
             dummy_lights,
+            dummy_atmo,
+            dummy_lut: create_general_image(
+                ctx,
+                "path trace lut dummy",
+                (1, 1),
+                super::atmosphere::LUT_FORMAT,
+            ),
+            dummy_lut_sampler: ctx.create_sampler("path trace lut dummy sampler"),
             params: host_uniform_slots(ctx, "path trace params", size),
             spatial_params: (0..slots * MAX_SPATIAL)
                 .map(|i| ctx.create_host_buffer(&format!("path trace spatial params {i}"), size))
@@ -558,11 +605,18 @@ impl PathTrace {
                 BindKind::Sampled,
                 BindKind::Sampler,
                 BindKind::StorageBuffer,
+                BindKind::Uniform,
+                BindKind::Sampled,
+                BindKind::Sampled,
+                BindKind::Sampler,
             ];
+            // The primary sky replicates the atmosphere sky pass, so the
+            // shader takes the shared atmosphere maths, as build.rs does.
+            let source = format!("{ATMO_COMMON_WGSL}\n{REFERENCE_WGSL}");
             self.ref_trace_pass = Some(PostPass::new(
                 &self.ctx,
                 "path trace reference",
-                REFERENCE_WGSL,
+                &source,
                 c"trace_reference",
                 &kinds,
             ));
@@ -603,6 +657,20 @@ impl PathTrace {
         trace_pass.bind_sampled(slot, 6, inputs.rt.env_view);
         trace_pass.bind_sampler(slot, 7, inputs.rt.env_sampler);
         trace_pass.bind_storage_buffer(slot, 8, lights);
+        match &inputs.sky_lut {
+            Some(sky) => {
+                trace_pass.bind_uniform(slot, 9, sky.params, sky.params.size);
+                trace_pass.bind_sampled(slot, 10, sky.skyview);
+                trace_pass.bind_sampled(slot, 11, sky.transmittance);
+                trace_pass.bind_sampler(slot, 12, sky.sampler);
+            }
+            None => {
+                trace_pass.bind_uniform(slot, 9, &self.dummy_atmo, self.dummy_atmo.size);
+                trace_pass.bind_sampled(slot, 10, self.dummy_lut.view);
+                trace_pass.bind_sampled(slot, 11, self.dummy_lut.view);
+                trace_pass.bind_sampler(slot, 12, self.dummy_lut_sampler);
+            }
+        }
         trace_pass.dispatch(cmd, slot, ww, wh);
 
         let w = self.ref_acc_write;
@@ -636,6 +704,9 @@ impl Drop for PathTrace {
         unsafe {
             let _ = self.ctx.device().device_wait_idle();
             self.ctx.device().destroy_sampler(self.sampler, None);
+            self.ctx
+                .device()
+                .destroy_sampler(self.dummy_lut_sampler, None);
         }
     }
 }
@@ -776,7 +847,7 @@ mod tests {
 
     #[test]
     fn path_trace_params_block_matches_wgsl_layout() {
-        assert_eq!(std::mem::size_of::<PtParams>(), 368);
+        assert_eq!(std::mem::size_of::<PtParams>(), 384);
         assert_eq!(std::mem::offset_of!(PtParams, full), 16);
         assert_eq!(std::mem::offset_of!(PtParams, depth), 32);
         assert_eq!(std::mem::offset_of!(PtParams, proj), 48);
@@ -788,6 +859,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PtParams, denoise), 320);
         assert_eq!(std::mem::offset_of!(PtParams, misc), 336);
         assert_eq!(std::mem::offset_of!(PtParams, cam_pos), 352);
+        assert_eq!(std::mem::offset_of!(PtParams, sky_extra), 368);
     }
 
     #[test]

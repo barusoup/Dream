@@ -379,6 +379,12 @@ impl Atmosphere {
         &self.built_for
     }
 
+    /// The build generation (see `NEXT_GENERATION`): changes whenever the
+    /// atmosphere is rebuilt, so signatures can tell two builds apart.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// The sky-view image of frame `slot`.
     pub(crate) fn skyview_image(&self, slot: usize) -> vk::Image {
         self.skyview[slot % self.skyview.len()].image

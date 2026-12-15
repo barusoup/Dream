@@ -5,7 +5,7 @@
 
 use super::super::indirect::{IndirectFrameSetup, IndirectInputs, IndirectParams};
 use super::super::linear_depth::{DepthParams, DepthViews};
-use super::super::path_trace::{PtFrameSetup, PtInputs, PtParams};
+use super::super::path_trace::{PtFrameSetup, PtInputs, PtParams, PtSkyBinds};
 use super::super::pipeline::{attachment, general_barrier};
 use super::super::reflection::{ReflectionFrameSetup, ReflectionInputs, ReflectionParams};
 use super::super::taa::TaaInputs;
@@ -374,12 +374,24 @@ impl Renderer {
                                 .as_ref()
                                 .map(|gpu| gpu.lights_buffer(frame))
                         };
+                        // This frame's sky LUTs (recorded by the sky pass
+                        // above) for the reference primary sky.
+                        let sky_lut = self.atmosphere.as_ref().map(|atmosphere| {
+                            let march = atmosphere.march_inputs(frame);
+                            PtSkyBinds {
+                                params: march.params,
+                                skyview: march.skyview,
+                                transmittance: march.transmittance,
+                                sampler: march.lut_sampler,
+                            }
+                        });
                         let inputs = PtInputs {
                             surface: self.targets.surface.view,
                             velocity: self.targets.velocity.view,
                             depth: depth_views.map(|views| views.now),
                             rt: rt_binds,
                             lights,
+                            sky_lut,
                         };
                         let setup = PtFrameSetup {
                             view: camera.view(),
@@ -395,6 +407,14 @@ impl Renderer {
                                 .map_or_else(crate::lighting::LightingEnv::default, |s| s.env),
                             env_valid: self.atmosphere.as_ref().is_some_and(|a| a.has_env_map()),
                             cam_pos: camera.position,
+                            primary_sky_lut: inputs.sky_lut.is_some(),
+                            sun_disk_radius: self
+                                .atmosphere
+                                .as_ref()
+                                .filter(|atmosphere| atmosphere.built_for().sun_disk)
+                                .map_or(0.0, |atmosphere| {
+                                    atmosphere.built_for().sun_angular_radius
+                                }),
                             light_count: if lights.is_some() {
                                 self.local_lights.len() as u32
                             } else {
@@ -544,6 +564,14 @@ fn pt_signature(
     if let Some(rt) = renderer.rt_scene.as_ref() {
         mix(rt.last_instances() as u64 * 1_000_003 + rt.instance_count() as u64);
         mix(rt.instances_content_hash());
+    }
+    // The reference primary sky reads the atmosphere build (its LUTs, sun
+    // disk and horizon treatment), so a rebuild restarts accumulation.
+    if let Some(atmosphere) = renderer.atmosphere.as_ref() {
+        mix(atmosphere.generation());
+        let built = atmosphere.built_for();
+        mix(built.sun_angular_radius.to_bits() as u64 * 31 + built.sun_disk as u64);
+        mix(built.show_ground as u64 * 131 + built.sky_intensity.to_bits() as u64);
     }
     hash
 }

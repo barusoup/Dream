@@ -13,7 +13,7 @@ struct PtParams {
     sun_direction: vec4<f32>, sun_color: vec4<f32>, sky_zenith: vec4<f32>,
     sky_horizon: vec4<f32>, sky_ground: vec4<f32>, env_valid: vec4<f32>,
     trace: vec4<f32>, opt: vec4<f32>, denoise: vec4<f32>, misc: vec4<f32>,
-    cam_pos: vec4<f32>,
+    cam_pos: vec4<f32>, sky_extra: vec4<f32>,
 };
 struct RtMaterial { base: vec4<f32>, emissive: vec4<f32>, params: vec4<f32> };
 struct LightRecord {
@@ -28,6 +28,10 @@ struct LightRecord {
 @group(0) @binding(6) var environment: texture_2d<f32>;
 @group(0) @binding(7) var env_sampler: sampler;
 @group(0) @binding(8) var<storage, read> lights: array<LightRecord>;
+@group(0) @binding(9) var<uniform> atmo: AtmoParams;
+@group(0) @binding(10) var skyview: texture_2d<f32>;
+@group(0) @binding(11) var tlut: texture_2d<f32>;
+@group(0) @binding(12) var lut_sampler: sampler;
 const PI: f32 = 3.14159265359;
 const SKY_DEPTH: f32 = 65000.0;
 fn decode_normal(s: vec4<f32>) -> vec3<f32> {
@@ -44,6 +48,54 @@ fn sky(d: vec3<f32>) -> vec3<f32> {
     if P.env_valid.x > 0.5 { return textureSampleLevel(environment, env_sampler, env_uv(d), 0.0).rgb; }
     if d.y >= 0.0 { return mix(P.sky_horizon.rgb, P.sky_zenith.rgb, pow(clamp(d.y, 0.0, 1.0), 0.65)); }
     return mix(P.sky_horizon.rgb, P.sky_ground.rgb, clamp(-d.y * 1.5, 0.0, 1.0));
+}
+// Primary-miss sky: the sky the forward sky pass draws (atmo_sky.wgsl),
+// horizon haze and sun disk included, read from this frame's sky-view LUT.
+// Without an atmosphere (sky_extra.x off) this is the env/gradient sky.
+fn sky_primary(d: vec3<f32>) -> vec3<f32> {
+    if P.sky_extra.x < 0.5 { return sky(d); }
+    let sun = atmo.sun_dir.xyz;
+    var sdir = d;
+    var haze = 1.0;
+    if atmo.ground.w < 0.5 && d.y < 0.0 {
+        let hd = vec3<f32>(d.x, 0.0, d.z);
+        let hl = length(hd);
+        var az = vec3<f32>(1.0, 0.0, 0.0);
+        if hl > 1e-6 { az = hd / hl; }
+        sdir = normalize(vec3<f32>(az.x, 0.0005, az.z));
+        let below = asin(clamp(-d.y, 0.0, 1.0));
+        haze = mix(1.0, 0.6, smoothstep(0.0, 0.10471976, below));
+    }
+    var radiance = atmo_sky_view_radiance(atmo, skyview, lut_sampler, sdir, sun) * haze
+        + atmo_night(atmo);
+    if atmo.camera.y > 0.5 {
+        let ang = acos(clamp(dot(d, sun), -1.0, 1.0));
+        let rad = atmo.camera.z;
+        if ang < rad {
+            let x = ang / rad;
+            let limb = 1.0 - 0.6 * (1.0 - sqrt(max(1.0 - x * x, 0.0)));
+            let t = atmo_transmittance(atmo, tlut, lut_sampler, atmo.camera.x, sun.y);
+            let disk = atmo.sun_irradiance.rgb * t * limb / (ATMO_PI * rad * rad);
+            radiance += min(disk, vec3<f32>(256.0));
+        }
+    }
+    return radiance;
+}
+// Direction just outside the sun disk along the same azimuth from the sun:
+// sampling the sky there keeps the non-disk sky (the glow around the sun)
+// while excluding the disk itself. Identity outside the disk, and when no
+// disk radius is configured.
+fn sun_disk_pushout(d: vec3<f32>) -> vec3<f32> {
+    let rad = P.sky_extra.y;
+    if rad <= 0.0 { return d; }
+    let sun = normalize(P.sun_direction.xyz);
+    let cosang = dot(d, sun);
+    let cosr = cos(rad);
+    if cosang <= cosr { return d; }
+    let tang = d - sun * cosang;
+    let tl = length(tang);
+    if tl < 1e-6 { return d; }
+    return sun * cosr + (tang / tl) * sin(rad);
 }
 fn pcg(state: ptr<function, u32>) -> f32 {
     let old = *state;
@@ -270,12 +322,23 @@ fn trace_path(origin: vec3<f32>, dir_in: vec3<f32>, primary_normal: vec3<f32>, p
     var radiance = vec3<f32>(0.0);
     var pos = origin;
     var dir = dir_in;
+    // The previous vertex estimated the sun by next-event estimation, so
+    // this leg's escaped sky must not count the sun disk a second time.
+    var exclude_disk = false;
+    let sun_dir = normalize(P.sun_direction.xyz);
     let bounces = clamp(u32(P.trace.x + 0.5), 1u, 8u);
     let rr_start = u32(P.trace.z + 0.5);
     for (var bounce = 0u; bounce < bounces; bounce++) {
         var hit = trace_ray(pos, dir, P.trace.w);
         if !hit.hit {
-            radiance += throughput * sky(dir);
+            if bounce == 0u {
+                // Primary miss: the sky pass's sky, disk included (no
+                // vertex has estimated the sun yet).
+                radiance += throughput * sky_primary(dir);
+            } else {
+                let esc = select(dir, sun_disk_pushout(dir), exclude_disk);
+                radiance += throughput * sky(esc);
+            }
             break;
         }
         // Reference primary hits may substitute the G-buffer's
@@ -283,9 +346,11 @@ fn trace_path(origin: vec3<f32>, dir_in: vec3<f32>, primary_normal: vec3<f32>, p
         if bounce == 0u && use_primary_normal && abs(length(hit.pos - pos) - primary_depth) <= max(0.05, primary_depth * 0.02) { hit.n = primary_normal; }
         let wo = -dir;
         if P.opt.z > 0.5 { radiance += throughput * hit.emissive; }
+        let did_sun_nee = P.opt.x > 0.5 && dot(hit.n, sun_dir) > 0.0;
         if P.opt.x > 0.5 { radiance += throughput * nee(hit.pos, hit.n, wo, hit.base, hit.rough, hit.metal, rng); }
         if bounce + 1u >= bounces { break; }
         let s = sample_bsdf(hit.base, hit.rough, hit.metal, hit.n, wo, rng);
+        exclude_disk = did_sun_nee;
         throughput *= s.weight;
         if dot(throughput, vec3<f32>(0.2126, 0.7152, 0.0722)) < 1e-5 { break; }
         if bounce >= rr_start {
