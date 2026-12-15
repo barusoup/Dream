@@ -47,6 +47,62 @@
 //! hit agrees with its depth. Other hits use material factors, emission, sky
 //! and a shadow-tested sun. Both tiers feed the next frame's forward shading.
 //!
+//! # Ray-traced shadows
+//!
+//! Direct-light shadows can also be ray-traced: set
+//! [`RayTracingSettings::shadows`] to a [`RtShadowSettings`] (presets
+//! [`RtShadowSettings::low`], [`RtShadowSettings::medium`] and
+//! [`RtShadowSettings::high`]) and the sun and local point/spot lights test
+//! visibility with ray queries against the same acceleration structures,
+//! inline in the forward scene pass. Dream shades forward and has no depth
+//! prepass, so there is no screen-space shadow mask; the rays leave from each
+//! shaded point, offset by [`RtShadowSettings::normal_bias`] plus
+//! [`RtShadowSettings::distance_bias`] times the camera distance.
+//!
+//! The sun term traces toward the sun (averaged over
+//! [`RtShadowSettings::soft_samples`] directions in a cone of
+//! [`RtShadowSettings::sun_angular_radius_deg`] when soft), falling back to
+//! the cascade shadow beyond [`RtShadowSettings::sun_max_distance`]. Local
+//! lights trace only the [`RtShadowSettings::max_local_shadow_rays`] lights
+//! with the largest unshadowed luminance contribution at the pixel among
+//! those whose record asks for shadows, skipping contributions below
+//! [`RtShadowSettings::local_min_contribution`]; soft local shadows sample
+//! the light's source radius. Soft patterns rotate with the frame index and
+//! integrate under temporal AA, like the cascade filter noise.
+//!
+//! Pipelines are built once per device: on a ray-tracing device the built-in
+//! PBR and impostor pipelines carry the ray-query lighting variant (set 3
+//! binding 13, the scene TLAS, bound per frame slot with a dummy structure
+//! when no scene is registered), and the `LightingFrame` RT fields gate the
+//! tracing at runtime. With RT shadows off the output is identical to the
+//! stub variant every shader gets from [`crate::lighting::SHADER`]. The TLAS
+//! is built whenever RT shadows are on, even with reflections and ambient
+//! off, and [`crate::world::World`] registers its mesh levels for shadow
+//! rays exactly as for reflections; manual owners register through
+//! [`crate::gfx::Renderer::ray_tracing_scene_mut`] as usual.
+//!
+//! With [`RtShadowSettings::skip_cascades`] on (the default) and RT sun
+//! shadows tracing, the cascade passes are skipped unless volumetric fog is
+//! on, because fog samples the cascade map directly and does not trace. If
+//! no instances are registered the RT trace is gated off and the cascades
+//! (when configured) shadow the sun as before.
+//!
+//! Limitations: traced geometry is opaque, so alpha masks cast as solid
+//! triangles; occluders are limited to the
+//! [`RayTracingSettings::distance`] registration radius; impostor cards are
+//! not traced (they receive RT shadows at their reconstructed positions,
+//! and a `World` impostor's mesh level is what casts). Measured scene-pass
+//! GPU time on the primary dev machine (RTX 5080, `scene_check`, minimum of
+//! three runs; the machine had about 15 of 16 GB of VRAM in use by other
+//! jobs, which did not move the repeats): at 1280x720 the cascade baseline
+//! is 0.033 ms plus 0.020 ms of cascade rendering, hard RT sun is 0.042 ms
+//! plus 0.045 ms for the TLAS build interval, 4-sample soft sun is 0.099 ms,
+//! and RT local shadows over the 68-light night scene are 0.654 ms against
+//! 0.242 ms unshadowed. At 2560x1440 the same numbers are 0.118 + 0.030,
+//! 0.137 + 0.049, 0.378 (one contended run reached 0.890) and 2.051 against
+//! 0.752 unshadowed. The TLAS rebuild is the fixed cost; the rays scale with
+//! pixels and traced lights.
+//!
 //! # The frame
 //!
 //! [`crate::gfx::Renderer::render_scene`] runs these stages in order. Each
@@ -57,6 +113,8 @@
 //! 1. **Shadow cascades** ([`RenderSettings::shadows`]): the scene is drawn
 //!    depth-only once per cascade that updates this frame, with
 //!    [`crate::gfx::DrawCtx::pass`] returning [`crate::gfx::ScenePass::Shadow`].
+//!    Skipped when ray-traced sun shadows trace and fog does not need the map
+//!    (see the ray-traced shadows section).
 //! 2. **Scene pass** ([`ScenePass::Main`](crate::gfx::ScenePass::Main)): opaque
 //!    and alpha-masked geometry is drawn into the scene colour, velocity and
 //!    surface attachments and the depth buffer. Alpha-blended geometry waits for
@@ -249,7 +307,10 @@
 //!
 //! `lighting_eval` reads the sky environment map through set 3 bindings 8 (the
 //! map) and 9 (its sampler), so a shader that includes the lighting module needs
-//! no change for it. The binding table is on [`crate::lighting::Lighting`]. When
+//! no change for it. Binding 13 is the scene TLAS the ray-query variant traces
+//! shadow rays against (see the ray-traced shadows section); the public
+//! `SHADER` stub never reads it. The binding table is on
+//! [`crate::lighting::Lighting`]. When
 //! the atmosphere drives the lighting, the sky colours are irradiance over pi,
 //! and diffuse ambient uses them through `sky_irradiance`.
 //!
@@ -276,8 +337,8 @@
 //! and the forward shading adds each cluster's lights with the sun's GGX
 //! BRDF and a windowed inverse-square falloff. Local lights also scatter in
 //! the volumetric fog (scaled per light by its `volumetric` multiplier). They
-//! are unshadowed unless ray-traced lighting is on; the shading routes every
-//! light through a visibility hook the ray-traced pass will fill. With no
+//! are shadowed only when ray-traced shadows are on (see above); the shading
+//! routes every light through a visibility hook that traces in that case. With no
 //! local lights set, nothing is allocated or dispatched for them. The light
 //! records and cluster indices reach shaders at set 3 bindings 11 and 12
 //! (see the binding table on [`crate::lighting::Lighting`]).
@@ -289,8 +350,10 @@
 //!   Where a reflection ray leaves the screen or misses, the result falls back
 //!   to the sky environment map (or the gradient with no atmosphere).
 //! - The feedback is one frame late (see above).
-//! - Impostors receive sun shadows but do not cast them. [`crate::world::World`]
-//!   draws a mesh level in shadow passes instead.
+//! - Impostors receive sun shadows but their cards do not cast them.
+//!   [`crate::world::World`] draws a mesh level in shadow passes instead, and
+//!   registers that mesh level in the TLAS, so a traced shadow is cast by the
+//!   mesh even while the card is on screen.
 //! - The cloud shadow map covers a 16 km square around the camera at 62.5 m a
 //!   texel, with one sun path of 12 samples per texel. It is redrawn every frame.
 //!   Clouds beyond the square, and shadows of geometry on clouds, are not
@@ -362,7 +425,8 @@ pub(crate) use clouds::{
 pub use fog::{FogResolution, FogSettings};
 pub use settings::{
     AoSettings, GiSettings, IndirectQuality, OcclusionSettings, RayTracingSettings,
-    ReflectionSettings, RenderSettings, ShadowFilter, ShadowSettings, TaaSettings, Tonemap,
+    ReflectionSettings, RenderSettings, RtShadowSettings, ShadowFilter, ShadowSettings,
+    TaaSettings, Tonemap,
 };
 #[cfg(not(target_os = "macos"))]
 pub(crate) use shadows::{CascadeFit, fit_cascades};

@@ -31,6 +31,9 @@ struct LightingFrame {
     clusters: vec4<f32>,     // x: local light count (0 = none), y: cluster near (m), z: cluster far (m), w: log(far / near)
     cluster_grid: vec4<f32>, // x, y, z: grid dimensions (16, 9, 24), w: max lights per cluster (128)
     view_forward: vec4<f32>, // xyz: world-space camera forward
+    rt_shadow: vec4<f32>, // x: RT sun shadows on, y: RT local shadows on, z: max local shadow rays, w: soft samples
+    rt_sun: vec4<f32>,    // x: sun angular radius (rad), y: sun RT max camera distance (m), z: local min contribution, w: unused
+    rt_bias: vec4<f32>,   // x: RT origin normal bias (m), y: RT distance bias (per metre), z, w: unused
 };
 @group(3) @binding(1) var<uniform> lighting_frame: LightingFrame;
 // Cascaded sun shadow map: one depth layer per cascade. Uv follows the scene
@@ -145,6 +148,60 @@ fn shadow_vogel(i: u32, n: u32, phi: f32) -> vec2<f32> {
     let r = sqrt((f32(i) + 0.5) / f32(n));
     let theta = f32(i) * 2.39996323 + phi;
     return vec2<f32>(cos(theta), sin(theta)) * r;
+}
+
+// Origin of a ray-traced shadow ray leaving a surface: pushed along the
+// normal by the RT bias, scaled up with camera distance so distant grazing
+// surfaces do not self-intersect. Offsets are `rt_bias.x + rt_bias.y * dist`.
+fn lighting_rt_origin(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let cam_dist = distance(world_pos, lighting_env.cam_pos.xyz);
+    let offset = lighting_frame.rt_bias.x + lighting_frame.rt_bias.y * cam_dist;
+    return world_pos + n * offset;
+}
+
+// Soft-shadow ray count from the RT settings, clamped to the shader loops.
+fn lighting_rt_samples() -> u32 {
+    return clamp(u32(lighting_frame.rt_shadow.w + 0.5), 1u, 4u);
+}
+
+// Orthonormal basis (t, b) around unit axis `a`, deterministic in `a`.
+fn lighting_axis_basis(a: vec3<f32>) -> vec3<f32> {
+    let helper = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(a.y) > 0.95);
+    return normalize(cross(helper, a));
+}
+
+// Unit direction inside the cone of half-angle `radius_rad` around `axis`,
+// at Vogel disk point `disk` (|disk| <= 1): the polar angle is
+// |disk| * radius_rad, so the direction stays within the cone.
+fn lighting_cone_dir(axis: vec3<f32>, radius_rad: f32, disk: vec2<f32>) -> vec3<f32> {
+    if radius_rad <= 0.0 {
+        return axis;
+    }
+    let t = lighting_axis_basis(axis);
+    let b = cross(axis, t);
+    let theta = length(disk) * radius_rad;
+    return normalize(axis * cos(theta) + (t * disk.x + b * disk.y) * sin(theta));
+}
+
+// Ray-traced visibility of the sun at a point, averaged over the soft
+// samples in the sun disc (`rt_sun.x`). One central ray when the disc is
+// hard or a single sample is requested. Calls `lighting_trace_visibility`,
+// which the stub (non-RT shaders) defines as 1 and the RT variant traces
+// against the scene TLAS.
+fn lighting_rt_sun_visibility(world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
+    let sun_dir = normalize(lighting_env.sun_direction.xyz);
+    let origin = lighting_rt_origin(world_pos, n);
+    let samples = lighting_rt_samples();
+    if lighting_frame.rt_sun.x <= 0.0 || samples <= 1u {
+        return lighting_trace_visibility(origin, sun_dir, 10000.0);
+    }
+    let phi = shadow_noise() * SHADOW_TAU;
+    var sum = 0.0;
+    for (var i = 0u; i < samples; i++) {
+        let dir = lighting_cone_dir(sun_dir, lighting_frame.rt_sun.x, shadow_vogel(i, samples, phi));
+        sum += lighting_trace_visibility(origin, dir, 10000.0);
+    }
+    return sum / f32(samples);
 }
 
 // Light-space coordinates of a world point in cascade c: uv (0..1, matching the
@@ -481,16 +538,37 @@ fn lighting_cluster_index(frag: vec2<f32>, view_depth: f32) -> u32 {
 }
 
 // Visibility (0..1) of local light `index` at a shaded point: `l` is the unit
-// direction to the light, `d` the distance to it. Local lights are unshadowed
-// in this task, so this is 1; the ray-traced lighting pass replaces it (the
-// record's `params.y` says whether the light wants shadows at all).
+// direction to the light, `d` the distance to it. Returns 1 unless RT local
+// shadows are on and the record asks for shadows (`params.y`). With a source
+// radius and several soft samples, rays target points on the source disc
+// perpendicular to `l` and are averaged. The caller (`lighting_local_lights`)
+// decides which lights are traced at all (the largest contributors).
 fn lighting_light_visibility(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, d: f32, index: u32) -> f32 {
-    _ = world_pos;
-    _ = n;
-    _ = l;
-    _ = d;
-    _ = index;
-    return 1.0;
+    if lighting_frame.rt_shadow.y <= 0.5 {
+        return 1.0;
+    }
+    let rec = lighting_lights.lights[index];
+    if rec.params.y <= 0.5 {
+        return 1.0;
+    }
+    let origin = lighting_rt_origin(world_pos, n);
+    let radius = rec.color.w;
+    let samples = lighting_rt_samples();
+    if radius <= 1e-6 || samples <= 1u {
+        return lighting_trace_visibility(origin, l, d);
+    }
+    let t = lighting_axis_basis(l);
+    let b = cross(l, t);
+    let phi = shadow_noise() * SHADOW_TAU;
+    var sum = 0.0;
+    for (var i = 0u; i < samples; i++) {
+        let disk = shadow_vogel(i, samples, phi);
+        let aim_point = rec.pos_range.xyz + (t * disk.x + b * disk.y) * radius;
+        let to_target = aim_point - origin;
+        let td = length(to_target);
+        sum += lighting_trace_visibility(origin, to_target / max(td, 1e-6), td);
+    }
+    return sum / f32(samples);
 }
 
 // Windowed inverse-square falloff of a local light at distance `d` (already
@@ -515,9 +593,64 @@ fn lighting_spot_factor(rec: LightRecord, l: vec3<f32>) -> f32 {
     return select(0.0, 1.0, cosl >= rec.dir_cos.w);
 }
 
+// Unshadowed term of one local light, with the direction and distance to it
+// for the visibility hook. `ok` is false when the light cannot contribute
+// (out of range, outside the spot cone, or facing away).
+struct LocalLightTerm {
+    rgb: vec3<f32>,
+    l: vec3<f32>,
+    d: f32,
+    ok: bool,
+};
+
+fn lighting_light_term(
+    rec: LightRecord,
+    albedo: vec3<f32>,
+    metal: f32,
+    rough: f32,
+    f0: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    nov: f32,
+    world_pos: vec3<f32>,
+) -> LocalLightTerm {
+    var term: LocalLightTerm;
+    let to_light = rec.pos_range.xyz - world_pos;
+    let d = length(to_light);
+    let range = rec.pos_range.w;
+    if d > range || d < 1e-6 {
+        return term;
+    }
+    let l = to_light / d;
+    let dc = max(d, rec.color.w);
+    let falloff = lighting_light_falloff(dc, range);
+    let spot = lighting_spot_factor(rec, l);
+    if spot <= 0.0 {
+        return term;
+    }
+    let nol = clamp(dot(n, l), 0.0, 1.0);
+    if nol <= 0.0 {
+        return term;
+    }
+    let h = normalize(v + l);
+    let noh = clamp(dot(n, h), 0.0, 1.0);
+    let f = f_schlick(f0, clamp(dot(h, v), 0.0, 1.0));
+    let spec = d_ggx(noh, rough) * g_smith(nov, nol, rough) * f;
+    let diffuse = albedo * (vec3<f32>(1.0) - f) * (1.0 - metal) / PI;
+    term.rgb = (diffuse + spec) * rec.color.rgb * (falloff * spot * nol);
+    term.l = l;
+    term.d = d;
+    term.ok = true;
+    return term;
+}
+
 // Local point/spot light contribution at a point, with the sun's GGX BRDF:
 // only the lights the point's cluster holds are tested. Zero (one branch)
-// when no local lights are set.
+// when no local lights are set. With RT local shadows on, a first pass over
+// the cluster keeps the largest unshadowed luminance contributions among
+// the lights that ask for shadows; only those (at or above the smallest of
+// the kept set and the minimum contribution) are traced in the adding pass,
+// and the rest stay unshadowed.
 fn lighting_local_lights(
     albedo: vec3<f32>,
     metal: f32,
@@ -536,34 +669,52 @@ fn lighting_local_lights(
     let offset = lighting_clusters.data[cid * 2u];
     let count = lighting_clusters.data[cid * 2u + 1u];
     let nov = clamp(dot(n, v), 1e-4, 1.0);
+    let rt_local = lighting_frame.rt_shadow.y > 0.5;
+    var threshold = 0.0;
+    if rt_local {
+        let n_max = clamp(u32(lighting_frame.rt_shadow.z + 0.5), 1u, 16u);
+        var top: array<f32, 16>;
+        for (var k = 0u; k < 16u; k++) {
+            top[k] = 0.0;
+        }
+        for (var i = 0u; i < count; i++) {
+            let index = lighting_clusters.data[offset + i];
+            let rec = lighting_lights.lights[index];
+            if rec.params.y <= 0.5 {
+                continue;
+            }
+            let term = lighting_light_term(rec, albedo, metal, rough, f0, n, v, nov, world_pos);
+            if !term.ok {
+                continue;
+            }
+            let lum = dot(term.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            if lum > top[n_max - 1u] {
+                var pos = n_max - 1u;
+                while (pos > 0u && top[pos - 1u] < lum) {
+                    top[pos] = top[pos - 1u];
+                    pos -= 1u;
+                }
+                top[pos] = lum;
+            }
+        }
+        threshold = top[n_max - 1u];
+    }
     var sum = vec3<f32>(0.0);
     for (var i = 0u; i < count; i++) {
         let index = lighting_clusters.data[offset + i];
         let rec = lighting_lights.lights[index];
-        let to_light = rec.pos_range.xyz - world_pos;
-        let d = length(to_light);
-        let range = rec.pos_range.w;
-        if d > range || d < 1e-6 {
+        let term = lighting_light_term(rec, albedo, metal, rough, f0, n, v, nov, world_pos);
+        if !term.ok {
             continue;
         }
-        let l = to_light / d;
-        let dc = max(d, rec.color.w);
-        let falloff = lighting_light_falloff(dc, range);
-        let spot = lighting_spot_factor(rec, l);
-        if spot <= 0.0 {
-            continue;
+        var vis = 1.0;
+        if rt_local && rec.params.y > 0.5 {
+            let lum = dot(term.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            if lum >= max(threshold, lighting_frame.rt_sun.z) && lum > 0.0 {
+                vis = lighting_light_visibility(world_pos, n, term.l, term.d, index);
+            }
         }
-        let nol = clamp(dot(n, l), 0.0, 1.0);
-        if nol <= 0.0 {
-            continue;
-        }
-        let h = normalize(v + l);
-        let noh = clamp(dot(n, h), 0.0, 1.0);
-        let f = f_schlick(f0, clamp(dot(h, v), 0.0, 1.0));
-        let spec = d_ggx(noh, rough) * g_smith(nov, nol, rough) * f;
-        let diffuse = albedo * (vec3<f32>(1.0) - f) * (1.0 - metal) / PI;
-        let vis = lighting_light_visibility(world_pos, n, l, d, index);
-        sum += (diffuse + spec) * rec.color.rgb * (falloff * spot * nol * vis);
+        sum += term.rgb * vis;
     }
     return sum;
 }
@@ -593,7 +744,15 @@ fn lighting_eval(
         let f = f_schlick(f0, clamp(dot(h, v), 0.0, 1.0));
         let spec = d_ggx(noh, rough) * g_smith(nov, nol, rough) * f;
         let diffuse = albedo * (vec3<f32>(1.0) - f) * (1.0 - metal) / PI;
-        let sun_visibility = mix(1.0, shadow_visibility(world_pos, n), lighting_frame.shadow2.z)
+        var sun_vis = shadow_visibility(world_pos, n);
+        if lighting_frame.rt_shadow.x > 0.5 {
+            let cam_dist = distance(world_pos, lighting_env.cam_pos.xyz);
+            let maxd = lighting_frame.rt_sun.y;
+            let rt_vis = lighting_rt_sun_visibility(world_pos, n);
+            let w = 1.0 - smoothstep(maxd * 0.9, maxd, cam_dist);
+            sun_vis = mix(sun_vis, rt_vis, w);
+        }
+        let sun_visibility = mix(1.0, sun_vis, lighting_frame.shadow2.z)
             * lighting_cloud_visibility(world_pos);
         color += (diffuse + spec) * lighting_env.sun_color.rgb * nol * sun_visibility;
     }

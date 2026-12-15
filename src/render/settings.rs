@@ -106,6 +106,11 @@ pub struct RayTracingSettings {
     pub reflection_distance: f32,
     /// Longest ambient (GI) ray, in metres, clamped to `0.5..=500`. Default `30.0`.
     pub ambient_distance: f32,
+    /// Ray-traced direct-light shadows (sun and local lights), evaluated in
+    /// the forward scene pass against the same acceleration structures.
+    /// `None` (the default, and in every preset) keeps cascaded sun shadows
+    /// and unshadowed local lights. See [`RtShadowSettings`].
+    pub shadows: Option<RtShadowSettings>,
 }
 
 impl Default for RayTracingSettings {
@@ -116,6 +121,7 @@ impl Default for RayTracingSettings {
             distance: 150.0,
             reflection_distance: 150.0,
             ambient_distance: 30.0,
+            shadows: None,
         }
     }
 }
@@ -133,7 +139,160 @@ impl RayTracingSettings {
                 .clamp(1.0, 2000.0),
             ambient_distance: finite(self.ambient_distance, default.ambient_distance)
                 .clamp(0.5, 500.0),
+            shadows: self.shadows.map(|s| s.sanitised()),
         }
+    }
+}
+
+/// Ray-traced shadows for direct lighting: the sun and local point/spot
+/// lights test visibility with ray queries against the scene's acceleration
+/// structures, inline in the forward scene pass.
+///
+/// This is separate from a full path tracer: indirect light and reflections
+/// stay as configured by [`RayTracingSettings::reflections`] and
+/// [`RayTracingSettings::ambient`], and these shadows need no prepass because
+/// Dream shades forward. They take effect only on devices that support ray
+/// tracing and only while the scene has registered instances (see
+/// [`crate::world::World`] or [`crate::gfx::Renderer::ray_tracing_scene_mut`]);
+/// elsewhere the cascaded sun shadows and unshadowed local lights run
+/// unchanged. Registered geometry is traced opaque, so alpha masks cast as
+/// solid triangles. Occluders are limited to the
+/// [`RayTracingSettings::distance`] registration radius.
+///
+/// Build from a preset ([`Self::low`], [`Self::medium`], [`Self::high`]) or
+/// [`Default::default`] (medium), and assign the fields you change. The
+/// struct is `#[non_exhaustive]`. Values are clamped by
+/// [`crate::gfx::Renderer::set_render_settings`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct RtShadowSettings {
+    /// Trace shadow rays to the sun. Default `true`. Beyond
+    /// [`Self::sun_max_distance`] the cascade shadow (when rendered) is used.
+    pub sun: bool,
+    /// Angular radius of the sun disc in degrees, `0..=5`: `0` is a hard ray
+    /// along the sun direction; larger values widen penumbrae with the
+    /// distance from the occluder (with [`Self::soft_samples`] > 1). The real
+    /// sun is about `0.27` degrees. Default `0.27`.
+    pub sun_angular_radius_deg: f32,
+    /// Camera distance in metres beyond which sun shadow rays are replaced
+    /// by the cascade shadow, `1..=2000`. Blended over the last tenth of the
+    /// range. Default `500`.
+    pub sun_max_distance: f32,
+    /// Trace shadow rays to local lights whose record asks for shadows
+    /// (`shadows == true`). Default `true`.
+    pub local_lights: bool,
+    /// Maximum shadow rays per pixel for local lights, `1..=16`: at each
+    /// pixel only the lights with the largest unshadowed contribution (among
+    /// those with `shadows == true`) are traced; the rest stay unshadowed.
+    /// Default `4`.
+    pub max_local_shadow_rays: u32,
+    /// Skip a local light's shadow ray when its unshadowed luminance
+    /// contribution at the pixel is below this, `0..=10`. Default `0.002`.
+    pub local_min_contribution: f32,
+    /// Shadow-ray origin offset along the surface normal, in metres,
+    /// `0..=2`, plus [`Self::distance_bias`] times the camera distance.
+    /// Prevents self-intersection acne. Default `0.02`.
+    pub normal_bias: f32,
+    /// Extra origin offset per metre of camera distance, `0..=0.1`, added to
+    /// [`Self::normal_bias`]. Scales the self-intersection offset with
+    /// distance so distant grazing surfaces do not acquire acne. Default
+    /// `0.001`.
+    pub distance_bias: f32,
+    /// Rays per light per pixel for soft shadows, `1..=4`: the sun uses its
+    /// angular radius, a local light uses its source radius. The per-pixel
+    /// pattern rotates with the frame index, which temporal AA integrates
+    /// (the same arrangement as the cascade filter noise); without temporal
+    /// accumulation the samples are still averaged within the pixel.
+    /// Default `1`.
+    pub soft_samples: u32,
+    /// When ray-traced sun shadows are on and nothing else needs the cascade
+    /// map, skip rendering it. Volumetric fog samples the cascade map, so
+    /// cascades are still rendered while fog is on. Default `true`.
+    pub skip_cascades: bool,
+}
+
+impl RtShadowSettings {
+    /// Cheapest preset: hard sun shadows only (one ray), no local-light
+    /// shadows, cascades skipped when ray-traced sun shadows trace.
+    pub fn low() -> Self {
+        Self {
+            sun: true,
+            sun_angular_radius_deg: 0.0,
+            sun_max_distance: 300.0,
+            local_lights: false,
+            max_local_shadow_rays: 1,
+            local_min_contribution: 0.002,
+            normal_bias: 0.02,
+            distance_bias: 0.001,
+            soft_samples: 1,
+            skip_cascades: true,
+        }
+    }
+
+    /// Balanced preset: the real sun's angular size with one ray (hard
+    /// edges, no penumbra), up to 4 traced local lights per pixel, cascades
+    /// skipped when ray-traced sun shadows trace. The default.
+    pub fn medium() -> Self {
+        Self {
+            sun: true,
+            sun_angular_radius_deg: 0.27,
+            sun_max_distance: 500.0,
+            local_lights: true,
+            max_local_shadow_rays: 4,
+            local_min_contribution: 0.002,
+            normal_bias: 0.02,
+            distance_bias: 0.001,
+            soft_samples: 1,
+            skip_cascades: true,
+        }
+    }
+
+    /// Soft preset: 4-sample soft sun penumbrae, up to 8 traced local lights
+    /// per pixel with 2 soft samples each.
+    pub fn high() -> Self {
+        Self {
+            soft_samples: 4,
+            max_local_shadow_rays: 8,
+            ..Self::medium()
+        }
+    }
+
+    /// Copy with every field clamped to its documented range.
+    pub(crate) fn sanitised(&self) -> Self {
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let default = Self::default();
+        Self {
+            sun: self.sun,
+            sun_angular_radius_deg: finite(
+                self.sun_angular_radius_deg,
+                default.sun_angular_radius_deg,
+            )
+            .clamp(0.0, 5.0),
+            sun_max_distance: finite(self.sun_max_distance, default.sun_max_distance)
+                .clamp(1.0, 2000.0),
+            local_lights: self.local_lights,
+            max_local_shadow_rays: self.max_local_shadow_rays.clamp(1, 16),
+            local_min_contribution: finite(
+                self.local_min_contribution,
+                default.local_min_contribution,
+            )
+            .clamp(0.0, 10.0),
+            normal_bias: finite(self.normal_bias, default.normal_bias).clamp(0.0, 2.0),
+            distance_bias: finite(self.distance_bias, default.distance_bias).clamp(0.0, 0.1),
+            soft_samples: self.soft_samples.clamp(1, 4),
+            skip_cascades: self.skip_cascades,
+        }
+    }
+
+    /// Whether any direct-light shadow ray is traced.
+    pub(crate) fn active(&self) -> bool {
+        self.sun || self.local_lights
+    }
+}
+
+impl Default for RtShadowSettings {
+    fn default() -> Self {
+        Self::medium()
     }
 }
 
@@ -848,6 +1007,51 @@ mod tests {
         assert_eq!(clean.ambient_distance, 0.5);
         wild.distance = 0.0;
         assert_eq!(wild.sanitised().distance, 10.0);
+    }
+
+    #[test]
+    fn rt_shadow_settings_default_off_and_sanitise_clamp() {
+        assert!(RayTracingSettings::default().shadows.is_none());
+        let defaults = RtShadowSettings::default();
+        assert_eq!(defaults, RtShadowSettings::medium());
+        assert!(defaults.sun && defaults.local_lights && defaults.active());
+        assert_eq!(defaults.sun_angular_radius_deg, 0.27);
+        assert_eq!(defaults.sun_max_distance, 500.0);
+        assert_eq!(defaults.max_local_shadow_rays, 4);
+        assert_eq!(defaults.local_min_contribution, 0.002);
+        assert_eq!(defaults.soft_samples, 1);
+        assert!(defaults.skip_cascades);
+        assert!(
+            !RtShadowSettings {
+                sun: false,
+                local_lights: false,
+                ..RtShadowSettings::default()
+            }
+            .active()
+        );
+        let wild = RtShadowSettings {
+            sun_angular_radius_deg: 90.0,
+            sun_max_distance: f32::NAN,
+            max_local_shadow_rays: 0,
+            local_min_contribution: -1.0,
+            normal_bias: 99.0,
+            distance_bias: f32::INFINITY,
+            soft_samples: 99,
+            ..RtShadowSettings::default()
+        }
+        .sanitised();
+        assert_eq!(wild.sun_angular_radius_deg, 5.0);
+        assert_eq!(wild.sun_max_distance, 500.0);
+        assert_eq!(wild.max_local_shadow_rays, 1);
+        assert_eq!(wild.local_min_contribution, 0.0);
+        assert_eq!(wild.normal_bias, 2.0);
+        assert_eq!(wild.distance_bias, 0.001);
+        assert_eq!(wild.soft_samples, 4);
+        let low = RtShadowSettings::low();
+        assert!(low.sun && !low.local_lights && low.sun_angular_radius_deg == 0.0);
+        let high = RtShadowSettings::high();
+        assert_eq!(high.soft_samples, 4);
+        assert_eq!(high.max_local_shadow_rays, 8);
     }
 
     #[test]

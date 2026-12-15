@@ -261,7 +261,10 @@ impl ModelGpu {
     /// Register the static, non-blended meshes for ray queries. Mesh node
     /// transforms are applied per TLAS instance by `World`; skinned and
     /// alpha-blended geometry has no stable opaque BLAS representation.
-    pub(crate) fn register_rt_meshes(
+    /// Returns one handle per mesh (`None` where a mesh cannot be traced);
+    /// place them with [`crate::gfx::RayTracingScene::set_instances`].
+    /// `World` calls this itself for its own instances.
+    pub fn register_rt_meshes(
         &self,
         scene: &mut crate::gfx::RayTracingScene,
     ) -> Vec<Option<crate::gfx::RtMeshHandle>> {

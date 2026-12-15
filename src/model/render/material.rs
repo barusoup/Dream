@@ -385,7 +385,7 @@ impl PbrState {
         let shader = ctx.compile_shader(
             &format!(
                 "{}{}",
-                crate::lighting::SHADER,
+                crate::lighting::shader_variant(ctx),
                 include_str!("../model_pbr.wgsl")
             ),
             "model_pbr",

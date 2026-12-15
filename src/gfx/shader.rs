@@ -91,6 +91,25 @@ mod tests {
             precompiled_wgsl(&impostor).is_some(),
             "impostor.wgsl must hit precompiled SPIR-V"
         );
+        // The RT lighting variants precompile too (pipelines on RT devices).
+        let pbr_rt = format!(
+            "{}{}",
+            crate::lighting::SHADER_RT,
+            include_str!("../model/model_pbr.wgsl")
+        );
+        assert!(
+            precompiled_wgsl(&pbr_rt).is_some(),
+            "RT model_pbr.wgsl must hit precompiled SPIR-V"
+        );
+        let impostor_rt = format!(
+            "{}{}",
+            crate::lighting::SHADER_RT,
+            include_str!("../impostor/impostor.wgsl")
+        );
+        assert!(
+            precompiled_wgsl(&impostor_rt).is_some(),
+            "RT impostor.wgsl must hit precompiled SPIR-V"
+        );
         let fsr_prepare = format!(
             "{}\n{}",
             include_str!("../fsr3_common.wgsl"),

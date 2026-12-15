@@ -357,6 +357,21 @@ fn local_light_paths_are_public() {
 }
 
 #[test]
+fn rt_shadow_paths_are_public() {
+    use dream::render::{RayTracingSettings, RtShadowSettings};
+    let defaults = RtShadowSettings::default();
+    assert!(defaults.sun && defaults.local_lights);
+    assert_eq!(defaults.sun_angular_radius_deg, 0.27);
+    let _ = RtShadowSettings::low();
+    let _ = RtShadowSettings::medium();
+    let _ = RtShadowSettings::high();
+    let mut rt = RayTracingSettings::default();
+    assert!(rt.shadows.is_none());
+    rt.shadows = Some(RtShadowSettings::medium());
+    assert!(rt.shadows.is_some_and(|s| s.sun));
+}
+
+#[test]
 fn backdrop_paths_are_public() {
     use dream::ui::draw::{CmdTexture, DrawList};
 

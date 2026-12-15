@@ -21,6 +21,7 @@ pub(super) fn build(frame: &mut Frame<'_>, renderer: &mut Renderer) {
     let rt_active = render_settings.ray_tracing.filter(|rt| {
         (rt.reflections && render_settings.reflections.is_some())
             || (rt.ambient && (render_settings.ao.is_some() || render_settings.gi.is_some()))
+            || rt.shadows.is_some_and(|shadows| shadows.active())
     });
     if let Some(rt_settings) = rt_active
         && let Some(rt_scene) = renderer.ray_tracing_scene_mut()

@@ -51,6 +51,9 @@ struct LightingFrame {
     clusters: vec4<f32>,
     cluster_grid: vec4<f32>,
     view_forward: vec4<f32>,
+    rt_shadow: vec4<f32>,
+    rt_sun: vec4<f32>,
+    rt_bias: vec4<f32>,
 };
 
 // Sun transmittance through the clouds at a world point (see

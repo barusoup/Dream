@@ -24,14 +24,16 @@ mod sky_fog;
 mod view_clouds;
 
 use dream::camera::Camera;
-use dream::gfx::{DEPTH_FORMAT, GpuContext, Renderer, SCENE_COLOR_FORMATS, SceneFrame};
+use dream::gfx::{
+    DEPTH_FORMAT, GpuContext, Renderer, RtInstance, RtMeshHandle, SCENE_COLOR_FORMATS, SceneFrame,
+};
 use dream::lighting::{Lighting, LightingEnv, LocalLight};
 use dream::model::render::{ModelGpu, ModelRenderer};
 use dream::model::shapes;
 use dream::model::{AlphaMode, Material, Model, ModelInstance};
 use dream::render::{
-    AoSettings, GiSettings, IndirectQuality, ReflectionSettings, RenderSettings, ShadowFilter,
-    ShadowSettings, TaaSettings, Tonemap,
+    AoSettings, GiSettings, IndirectQuality, RayTracingSettings, ReflectionSettings,
+    RenderSettings, RtShadowSettings, ShadowFilter, ShadowSettings, TaaSettings, Tonemap,
 };
 use dream::render::{AtmosphereSettings, CloudSettings, FogSettings};
 use dream::settings::{AaMode, Settings, UpscalePreset};
@@ -1185,6 +1187,82 @@ const CASES: &[Case] = &[
         sun: None,
         time_step: 0.0,
     },
+    Case {
+        name: "rt_shadows_sun_hard",
+        surface_png: "surface_rt_shadows_sun_hard.png",
+        shadows: Some(hard_shadows),
+        aa: AaMode::None,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "rt_shadows_sun_soft",
+        surface_png: "surface_rt_shadows_sun_soft.png",
+        shadows: medium(),
+        aa: AaMode::Taa,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "rt_shadows_local",
+        surface_png: "surface_rt_shadows_local.png",
+        shadows: None,
+        aa: AaMode::None,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: Some(medium_fog),
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "rt_shadows_off_ref",
+        surface_png: "surface_rt_shadows_off_ref.png",
+        shadows: Some(hard_shadows),
+        aa: AaMode::None,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
 ];
 
 /// Pixel boxes of the reflective floor patches (the small mirror, the glossy
@@ -1296,6 +1374,8 @@ struct Object {
     instance: ModelInstance,
     /// Set on the alpha-blended probes, which only their own case draws.
     probe: Option<BlendProbe>,
+    /// RT mesh handles registered for the ray-traced shadow cases.
+    rt_handles: Option<Vec<Option<RtMeshHandle>>>,
 }
 
 /// Alpha-blended probes for the `blend_*` cases.
@@ -1374,6 +1454,7 @@ fn object(ctx: &Arc<GpuContext>, model: Model, position: [f32; 3]) -> Object {
         gpu,
         instance,
         probe: None,
+        rt_handles: None,
     }
 }
 
@@ -1425,6 +1506,7 @@ fn mirror_shot() -> Shot {
         local_lights: None,
         sun_intensity: None,
         time_step: 0.0,
+        rt_shadows: None,
     }
 }
 
@@ -1475,6 +1557,8 @@ struct Shot {
     /// Sun intensity; `None` uses `SUN.2`.
     sun_intensity: Option<f32>,
     time_step: f64,
+    /// Ray-traced shadow settings; `None` leaves them off.
+    rt_shadows: Option<fn() -> RtShadowSettings>,
 }
 
 /// An RGBA8 diagnostic image with its size, as `capture_*_rgba8` returns it.
@@ -1545,10 +1629,45 @@ fn render_shot(
             settings.atmosphere = shot.atmosphere.map(|make| make());
             settings.fog = shot.fog.map(|make| make());
             settings.clouds = shot.clouds.map(|make| make());
+            settings.ray_tracing = shot.rt_shadows.map(|make| {
+                let mut rt = RayTracingSettings::default();
+                rt.reflections = false;
+                rt.ambient = false;
+                rt.shadows = Some(make());
+                rt
+            });
             settings
         }
     };
     renderer.set_render_settings(settings);
+    // The analytic scene draws through ModelRenderer, not World, so register
+    // its meshes with the RT scene by hand for the ray-traced shadow cases
+    // (the TLAS is rebuilt per frame from these instances).
+    if shot.rt_shadows.is_some() && renderer.context().ray_tracing_supported() {
+        let mut instances = Vec::new();
+        if let Some(rt_scene) = renderer.ray_tracing_scene_mut() {
+            for object in objects.iter_mut() {
+                if object.probe.is_some() {
+                    continue;
+                }
+                if object.rt_handles.is_none() {
+                    object.rt_handles = Some(object.gpu.register_rt_meshes(rt_scene));
+                }
+                let handles = object.rt_handles.as_ref().expect("registered above");
+                let model = object.gpu.model();
+                for (mesh_index, handle) in handles.iter().enumerate() {
+                    if let Some(handle) = handle {
+                        instances.push(RtInstance {
+                            mesh: *handle,
+                            transform: object.instance.motion_matrices().0
+                                * model.mesh_node_transform(mesh_index),
+                        });
+                    }
+                }
+            }
+            rt_scene.set_instances(&instances);
+        }
+    }
     renderer.reset_history();
 
     let (azimuth, elevation, intensity) = (
@@ -1834,7 +1953,38 @@ fn save_crop(path: &Path, rgba: &[u8]) {
 /// Local lights of the night cases, by case name (as `preset_for`).
 fn lights_for(name: &str) -> Option<fn() -> Vec<LocalLight>> {
     match name {
-        "local_lights" => Some(local_lights_case),
+        "local_lights" | "rt_shadows_local" => Some(local_lights_case),
+        _ => None,
+    }
+}
+
+fn rt_sun_hard() -> RtShadowSettings {
+    RtShadowSettings::low()
+}
+
+fn rt_sun_soft() -> RtShadowSettings {
+    let mut settings = RtShadowSettings::low();
+    settings.sun_angular_radius_deg = 1.5;
+    settings.soft_samples = 4;
+    settings.local_lights = false;
+    settings
+}
+
+fn rt_local() -> RtShadowSettings {
+    let mut settings = RtShadowSettings::medium();
+    settings.sun = false;
+    settings.local_lights = true;
+    settings.max_local_shadow_rays = 4;
+    settings.soft_samples = 2;
+    settings
+}
+
+/// Ray-traced shadow settings of the `rt_shadows_*` cases, by case name.
+fn rt_shadows_for(name: &str) -> Option<fn() -> RtShadowSettings> {
+    match name {
+        "rt_shadows_sun_hard" => Some(rt_sun_hard),
+        "rt_shadows_sun_soft" => Some(rt_sun_soft),
+        "rt_shadows_local" => Some(rt_local),
         _ => None,
     }
 }
@@ -1842,7 +1992,7 @@ fn lights_for(name: &str) -> Option<fn() -> Vec<LocalLight>> {
 /// Sun intensity of the night cases, by case name.
 fn sun_intensity_for(name: &str) -> Option<f32> {
     match name {
-        "local_lights" | "local_lights_off" => Some(0.05),
+        "local_lights" | "local_lights_off" | "rt_shadows_local" => Some(0.05),
         _ => None,
     }
 }
@@ -1932,6 +2082,7 @@ fn shot_of(case: &Case) -> Shot {
         local_lights: lights_for(case.name),
         sun_intensity: sun_intensity_for(case.name),
         time_step: case.time_step,
+        rt_shadows: rt_shadows_for(case.name),
     }
 }
 
@@ -2089,6 +2240,65 @@ fn interior(scene: &Scene, view: &View, size: (u32, u32), centre: &Hit, x: i64, 
             primary_at(scene, view, size, nx, ny)
                 .is_some_and(|neighbour| neighbour.object_index == centre.object_index)
         })
+}
+
+/// CPU agreement check for the hard RT sun shadows: at each sampled interior
+/// pixel the analytic scene casts the sun shadow ray from the reference hit
+/// (offset along the normal like the GPU bias), and the GPU pixel is called
+/// lit when it keeps at least 75% of the unshadowed (`base`) luminance. At
+/// least 2000 samples and 98% agreement are required.
+fn check_rt_sun_shadow(
+    scene: &Scene,
+    view: &View,
+    composed: &[u8],
+    lit_ref: &[u8],
+    sun_dir: Vec3,
+) -> bool {
+    let sun = glam::DVec3::new(
+        f64::from(sun_dir.x),
+        f64::from(sun_dir.y),
+        f64::from(sun_dir.z),
+    )
+    .normalize();
+    let eye = view.eye;
+    let lum = |rgba: &[u8], x: u32, y: u32| -> f64 {
+        let i = ((y * W + x) * 4) as usize;
+        (f64::from(rgba[i]) + f64::from(rgba[i + 1]) + f64::from(rgba[i + 2])) / 3.0
+    };
+    let (mut count, mut agree, mut lit_count) = (0u64, 0u64, 0u64);
+    for y in (0..H).step_by(6) {
+        for x in (0..W).step_by(6) {
+            let Some(hit) = primary_at(scene, view, (W, H), i64::from(x), i64::from(y)) else {
+                continue;
+            };
+            if !interior(scene, view, (W, H), &hit, i64::from(x), i64::from(y)) {
+                continue;
+            }
+            if hit.normal.dot(sun) < 0.25 {
+                continue;
+            }
+            let base_lum = lum(lit_ref, x, y);
+            if base_lum < 8.0 {
+                continue;
+            }
+            let bias = 0.02 + 0.001 * (hit.position - eye).length();
+            let origin = hit.position + hit.normal * bias;
+            let cpu_lit = scene
+                .trace(reference::Ray { origin, dir: sun }, f64::INFINITY)
+                .is_none();
+            let gpu_lit = lum(composed, x, y) / base_lum >= 0.75;
+            count += 1;
+            lit_count += u64::from(cpu_lit);
+            agree += u64::from(gpu_lit == cpu_lit);
+        }
+    }
+    let pct = agree as f64 / count.max(1) as f64 * 100.0;
+    println!(
+        "rt_shadows_sun_hard: CPU agreement {pct:.2}% over {count} samples \
+         ({lit_count} lit, {} shadowed)",
+        count - lit_count
+    );
+    count >= 2000 && pct >= 98.0
 }
 
 /// Compares the GPU ambient visibility (alpha of the indirect dump) with the
@@ -2717,6 +2927,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 local_lights: shot.local_lights,
                 sun_intensity: shot.sun_intensity,
                 time_step: shot.time_step,
+                rt_shadows: shot.rt_shadows,
             };
             let ref_captured = render_shot(
                 &mut renderer,
@@ -2762,6 +2973,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 local_lights: shot.local_lights,
                 sun_intensity: shot.sun_intensity,
                 time_step: shot.time_step,
+                rt_shadows: shot.rt_shadows,
             };
             let ref_captured = render_shot(
                 &mut renderer,
@@ -2812,6 +3024,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 local_lights: shot.local_lights,
                 sun_intensity: shot.sun_intensity,
                 time_step: shot.time_step,
+                rt_shadows: shot.rt_shadows,
             };
             let ref_captured = render_shot(
                 &mut renderer,
@@ -2853,6 +3066,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 local_lights: None,
                 sun_intensity: None,
                 time_step: 0.0,
+                rt_shadows: shot.rt_shadows,
             };
             let ref_captured = render_shot(
                 &mut renderer,
@@ -2899,6 +3113,25 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                     );
                     passed = false;
                 }
+            }
+        }
+        if case.name == "rt_shadows_sun_hard" {
+            if renderer.context().ray_tracing_supported() {
+                if let Some(base) = base_composed.as_deref() {
+                    let view = make_view(captured.eye, (W, H), top_first);
+                    if !check_rt_sun_shadow(&scene, &view, composed, base, sun_dir) {
+                        eprintln!(
+                            "case rt_shadows_sun_hard: CPU agreement below 98% or too few samples"
+                        );
+                        passed = false;
+                    }
+                } else {
+                    println!(
+                        "rt_shadows_sun_hard: no {BASE} reference in this run; CPU agreement skipped"
+                    );
+                }
+            } else {
+                println!("rt_shadows_sun_hard: skipped (no ray tracing on this adapter)");
             }
         }
     }

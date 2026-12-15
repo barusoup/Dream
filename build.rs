@@ -29,6 +29,16 @@ fn main() {
     // PBR shaders get the shared lighting module prepended at load; validate
     // them the same way here.
     let lighting = std::fs::read_to_string("src/lighting/lighting.wgsl").unwrap_or_default();
+    // `crate::lighting::SHADER` is lighting.wgsl + the stub; the RT variant
+    // swaps the stub for the ray-query file. Both are precompiled below where
+    // a consumer shader calls `lighting_eval`.
+    let lighting_stub =
+        std::fs::read_to_string("src/lighting/lighting_stub.wgsl").unwrap_or_default();
+    let lighting_rt = std::fs::read_to_string("src/lighting/lighting_rt.wgsl").unwrap_or_default();
+    let lighting_full = format!("{lighting}{lighting_stub}");
+    let lighting_rt_full = format!("{lighting}{lighting_rt}");
+    let lighting_full_norm = lighting_full.replace("\r\n", "\n");
+    let lighting_rt_norm = lighting_rt_full.replace("\r\n", "\n");
     // Atmosphere and fog passes (`atmo_*`, `fog_*`) each get their family's
     // common maths prepended, at load and here.
     let atmo_common = std::fs::read_to_string("src/gfx/atmo_common.wgsl").unwrap_or_default();
@@ -52,10 +62,17 @@ fn main() {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let prelude_only = name == "fsr3_common.wgsl" || name == "lighting.wgsl";
+        let prelude_only = name == "fsr3_common.wgsl"
+            || name == "lighting.wgsl"
+            || name == "lighting_stub.wgsl"
+            || name == "lighting_rt.wgsl";
         let mut variants = Vec::new();
         for (p_pre, l_pre, src_var) in [
-            (prelude.as_str(), lighting.as_str(), raw_source.as_str()),
+            (
+                prelude.as_str(),
+                lighting_full.as_str(),
+                raw_source.as_str(),
+            ),
             (
                 &prelude.replace(
                     "
@@ -63,12 +80,7 @@ fn main() {
 ", "
 ",
                 ),
-                &lighting.replace(
-                    "
-
-", "
-",
-                ),
+                &lighting_full_norm,
                 &raw_source.replace(
                     "
 
@@ -122,6 +134,11 @@ fn main() {
             }
             variants.push(s);
         }
+        // The lighting fragments only validate as part of a consumer shader
+        // (lighting.wgsl calls the trace function the stub/RT file defines).
+        if name == "lighting.wgsl" || name == "lighting_stub.wgsl" || name == "lighting_rt.wgsl" {
+            continue;
+        }
         let source = &variants[0];
         let module = match naga::front::wgsl::parse_str(source) {
             Ok(module) => module,
@@ -162,6 +179,68 @@ fn main() {
             Err(error) => {
                 eprintln!("SPIR-V generation failed for {}: {error:?}", path.display());
                 failed = true;
+            }
+        }
+        // The RT lighting variant of a consumer shader: same source with the
+        // stub swapped for the ray-query file, precompiled under its own key.
+        if raw_source.contains("lighting_eval") && !prelude_only {
+            let rt_variants: Vec<String> = variants
+                .iter()
+                .map(|variant| {
+                    if let Some(stripped) = variant.strip_prefix(lighting_full.as_str()) {
+                        format!("{lighting_rt_full}{stripped}")
+                    } else if let Some(stripped) = variant.strip_prefix(lighting_full_norm.as_str())
+                    {
+                        format!("{lighting_rt_norm}{stripped}")
+                    } else {
+                        variant.clone()
+                    }
+                })
+                .collect();
+            let rt_source = &rt_variants[0];
+            let rt_module = match naga::front::wgsl::parse_str(rt_source) {
+                Ok(module) => module,
+                Err(error) => {
+                    eprintln!(
+                        "WGSL parse error in RT variant of {}:\n{}",
+                        path.display(),
+                        error.emit_to_string(rt_source)
+                    );
+                    failed = true;
+                    continue;
+                }
+            };
+            let mut rt_validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            let rt_info = match rt_validator.validate(&rt_module) {
+                Ok(info) => info,
+                Err(error) => {
+                    eprintln!(
+                        "WGSL validation error in RT variant of {}:\n{error:?}",
+                        path.display()
+                    );
+                    failed = true;
+                    continue;
+                }
+            };
+            match naga::back::spv::write_vec(&rt_module, &rt_info, &spv_options, None) {
+                Ok(words) => {
+                    for variant in &rt_variants {
+                        let (h, len) = fnv1a_64_normalized(variant.as_bytes());
+                        if seen_keys.insert((h, len)) {
+                            compiled_entries.push((h, len, words.clone()));
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "SPIR-V generation failed for RT variant of {}: {error:?}",
+                        path.display()
+                    );
+                    failed = true;
+                }
             }
         }
     }
