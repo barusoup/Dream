@@ -56,14 +56,25 @@ impl Fnv64 {
     }
 }
 
+/// Size and texels of an image: the RGBA8 pixels, plus the prepared chain
+/// (format, levels and bytes) when the image carries one.
+fn hash_image(hash: &mut Fnv64, texture: &crate::texture::DecodedTexture) {
+    hash.u32(texture.width);
+    hash.u32(texture.height);
+    hash.pod(&texture.pixels);
+    if let Some(prepared) = &texture.prepared {
+        hash.str(&format!("{:?}", prepared.format()));
+        hash.u32(prepared.level_count());
+        hash.pod(prepared.data());
+    }
+}
+
 fn hash_texture(hash: &mut Fnv64, texture: &Option<TextureRef>) {
     match texture {
         None => hash.u32(0),
         Some(tref) => {
             hash.u32(1);
-            hash.u32(tref.texture.width);
-            hash.u32(tref.texture.height);
-            hash.pod(&tref.texture.pixels);
+            hash_image(hash, &tref.texture);
             hash.u32(tref.tex_coord);
             hash.str(&format!(
                 "{:?}{:?}{:?}{:?}{:?}",
@@ -107,9 +118,7 @@ pub fn bake_key(model: &Model, settings: &BakeSettings) -> u64 {
             None => hash.u32(0),
             Some(texture) => {
                 hash.u32(1);
-                hash.u32(texture.width);
-                hash.u32(texture.height);
-                hash.pod(&texture.pixels);
+                hash_image(&mut hash, texture);
             }
         }
         hash.u32(u32::from(material.double_sided));

@@ -1439,18 +1439,23 @@ impl Drop for ModelRenderer {
 }
 
 fn material_texture(ctx: &Arc<GpuContext>, material: &Material) -> GpuTexture {
+    let options = TextureOptions {
+        format: TextureFormat::Srgb,
+        ..Default::default()
+    };
+    let label = format!("material {}", material.name);
     match &material.base_color_texture {
-        Some(decoded) => GpuTexture::from_rgba8(
-            ctx,
-            &format!("material {}", material.name),
-            &decoded.pixels,
-            decoded.width,
-            decoded.height,
-            TextureOptions {
-                format: TextureFormat::Srgb,
-                ..Default::default()
-            },
-        ),
+        Some(decoded) => match &decoded.prepared {
+            Some(prepared) => GpuTexture::from_prepared(ctx, &label, prepared, options),
+            None => GpuTexture::from_rgba8(
+                ctx,
+                &label,
+                &decoded.pixels,
+                decoded.width,
+                decoded.height,
+                options,
+            ),
+        },
         None => GpuTexture::white(ctx),
     }
 }

@@ -87,6 +87,9 @@ pub struct GpuContext {
     /// `depthClamp` was enabled on the device: shadow casters beyond a light
     /// box's near plane still rasterise (see [`Self::depth_clamp`]).
     depth_clamp: bool,
+    /// `textureCompressionBC` was enabled and BC7 (sRGB and UNORM) can be
+    /// sampled with linear filtering (see [`Self::supports_bc7`]).
+    bc7: bool,
     /// Depth format of the sun shadow map: `D16_UNORM` when the device can
     /// render, sample and linearly filter it, else `D32_SFLOAT`.
     shadow_depth_format: vk::Format,
@@ -214,6 +217,7 @@ struct DeviceParts {
     transient_pool: vk::CommandPool,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     depth_clamp: bool,
+    bc7: bool,
     shadow_depth_format: vk::Format,
     queue_flags: vk::QueueFlags,
     timestamp_valid_bits: u32,
@@ -413,7 +417,23 @@ impl GpuContext {
         // valid to create.
         let supported_features = unsafe { instance.get_physical_device_features(physical_device) };
         crate::startup_trace::mark("vk features query");
+        // Block-compressed textures (prepared `.d3m` textures) are enabled
+        // when the adapter has the feature and filters BC7 in both spaces.
+        let bc7_supported = supported_features.texture_compression_bc == vk::TRUE
+            && [vk::Format::BC7_SRGB_BLOCK, vk::Format::BC7_UNORM_BLOCK]
+                .iter()
+                .all(|&format| {
+                    let props = unsafe {
+                        instance.get_physical_device_format_properties(physical_device, format)
+                    };
+                    props.optimal_tiling_features.contains(
+                        vk::FormatFeatureFlags::SAMPLED_IMAGE
+                            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+                            | vk::FormatFeatureFlags::TRANSFER_DST,
+                    )
+                });
         let base_features = vk::PhysicalDeviceFeatures::default()
+            .texture_compression_bc(bc7_supported)
             .sampler_anisotropy(supported_features.sampler_anisotropy == vk::TRUE)
             // The scene pass blends colour attachment 0 while leaving the
             // velocity attachment unblended, which requires a different blend
@@ -529,6 +549,7 @@ impl GpuContext {
             transient_pool,
             memory_properties,
             depth_clamp: device_depth_clamp,
+            bc7: bc7_supported,
             shadow_depth_format: shadow_format,
             queue_flags: family_props.queue_flags,
             timestamp_valid_bits: family_props.timestamp_valid_bits,
@@ -561,6 +582,7 @@ impl GpuContext {
             transient_pool,
             memory_properties,
             depth_clamp: device_depth_clamp,
+            bc7,
             shadow_depth_format,
             queue_flags,
             timestamp_valid_bits,
@@ -607,6 +629,7 @@ impl GpuContext {
             blocking_submissions: AtomicU64::new(0),
             queue_lock: Mutex::new(()),
             depth_clamp: device_depth_clamp,
+            bc7,
             shadow_depth_format,
             transient_lock: Mutex::new(()),
             async_ring: Mutex::new(AsyncRing::default()),
@@ -803,6 +826,13 @@ impl GpuContext {
     /// Whether `depthClamp` was enabled on the device.
     pub(crate) fn depth_clamp(&self) -> bool {
         self.depth_clamp
+    }
+
+    /// Whether the device samples BC7 textures natively (the
+    /// `textureCompressionBC` feature, with linear filtering in sRGB and
+    /// UNORM). Without it, BC7 textures are decoded on the CPU at upload.
+    pub fn supports_bc7(&self) -> bool {
+        self.bc7
     }
 
     /// Depth format used by sun shadow maps; see the field docs.

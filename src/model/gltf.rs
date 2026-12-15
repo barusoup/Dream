@@ -433,6 +433,7 @@ fn take_rgba8_from_gltf(image: &mut gltf::image::Data) -> crate::texture::Decode
             pixels,
             width,
             height,
+            prepared: None,
         };
     }
     rgba8_from_gltf(image)
@@ -507,6 +508,7 @@ fn rgba8_from_gltf(image: &gltf::image::Data) -> crate::texture::DecodedTexture 
             pixels: image.pixels[..texels * 4].to_vec(),
             width,
             height,
+            prepared: None,
         };
     }
     // One channel as 8-bit: whole bytes pass through, 16-bit samples use
@@ -558,6 +560,7 @@ fn rgba8_from_gltf(image: &gltf::image::Data) -> crate::texture::DecodedTexture 
         pixels,
         width,
         height,
+        prepared: None,
     }
 }
 
@@ -574,6 +577,7 @@ fn opaque_black(width: u32, height: u32) -> crate::texture::DecodedTexture {
         pixels,
         width,
         height,
+        prepared: None,
     }
 }
 

@@ -90,18 +90,22 @@ fn map_texture(
                 },
                 anisotropy: true,
             };
-            Arc::new(GpuTexture::from_rgba8(
-                ctx,
-                label,
-                &reference.texture.pixels,
-                reference.texture.width,
-                reference.texture.height,
-                TextureOptions {
-                    format,
-                    sampler,
-                    mip_levels: None,
-                },
-            ))
+            let options = TextureOptions {
+                format,
+                sampler,
+                mip_levels: None,
+            };
+            Arc::new(match &reference.texture.prepared {
+                Some(prepared) => GpuTexture::from_prepared(ctx, label, prepared, options),
+                None => GpuTexture::from_rgba8(
+                    ctx,
+                    label,
+                    &reference.texture.pixels,
+                    reference.texture.width,
+                    reference.texture.height,
+                    options,
+                ),
+            })
         }
         None => {
             if let Some(shared) = shared_fallback {

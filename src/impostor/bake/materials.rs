@@ -192,24 +192,20 @@ pub(super) fn material_layer(
         _ => [0, 0, 0, 255],
     };
     let srgb = matches!(index, 0 | 4);
+    // Prepared (`.d3m`) maps may hold no RGBA8 texels: decode them once.
+    let map = material_map(material, index);
+    let texels = map.map(|map| map.texture.with_pixels());
     let mut pixels = vec![0u8; res as usize * res as usize * 4];
     for y in 0..res {
         for x in 0..res {
             let uv = Vec2::new((x as f32 + 0.5) / res as f32, (y as f32 + 0.5) / res as f32);
-            let rgba = if let Some(map) = material_map(material, index) {
+            let rgba = if let (Some(map), Some(texels)) = (map, texels.as_deref()) {
                 if map.mag_filter == TexelFilter::Linear
                     && (map.texture.width > res || map.texture.height > res)
                 {
-                    area_sample_decoded(&map.texture, x, y, res, map.wrap_s, map.wrap_t, srgb)
+                    area_sample_decoded(texels, x, y, res, map.wrap_s, map.wrap_t, srgb)
                 } else {
-                    sample_decoded(
-                        &map.texture,
-                        uv,
-                        map.wrap_s,
-                        map.wrap_t,
-                        map.mag_filter,
-                        srgb,
-                    )
+                    sample_decoded(texels, uv, map.wrap_s, map.wrap_t, map.mag_filter, srgb)
                 }
             } else {
                 fallback.map(|v| v as f32 / 255.0)
@@ -229,6 +225,7 @@ pub(super) fn material_layer(
         pixels,
         width: res,
         height: res,
+        prepared: None,
     }
 }
 

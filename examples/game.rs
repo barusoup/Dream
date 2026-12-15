@@ -286,6 +286,7 @@ fn tiled_texture(pixels: Vec<u8>, size: u32) -> TextureRef {
             pixels,
             width: size,
             height: size,
+            prepared: None,
         },
         tex_coord: 0,
         transform: None,

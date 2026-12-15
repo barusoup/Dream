@@ -207,6 +207,7 @@ fn fixture(id: usize) -> Arc<Model> {
                 .into_iter()
                 .flat_map(|a| [200, 120, 30, a])
                 .collect(),
+            prepared: None,
         };
         for material in &mut m.materials {
             material.base_color[3] = 0.25;

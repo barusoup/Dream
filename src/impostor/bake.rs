@@ -1903,6 +1903,7 @@ pub(crate) mod tests {
             pixels: vec![200, 50, 50, 255],
             width: 1,
             height: 1,
+            prepared: None,
         });
         let layer = material_layer(&mat, 0, 1);
         assert_eq!(layer.pixels, vec![255, 255, 255, 255]);

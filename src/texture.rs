@@ -27,9 +27,11 @@
 //! # }
 //! ```
 
+pub mod bc7;
 mod decode;
 mod gpu;
 mod manager;
+mod prepared;
 mod sampler;
 mod upload;
 
@@ -39,6 +41,7 @@ pub use gpu::{
     create_sampled_texture_set_layout, create_texture_set_layout,
 };
 pub use manager::{TextureId, TextureManager, TextureStats};
+pub use prepared::{PrepareOptions, PreparedFormat, PreparedTexture};
 pub use sampler::create_sampler;
 pub use sampler::{AddressMode, Filter, MipFilter, SamplerDesc};
 pub use upload::TextureUploader;

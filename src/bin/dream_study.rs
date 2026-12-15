@@ -55,6 +55,7 @@ fn checkerboard(size: u32) -> DecodedTexture {
         pixels,
         width: size,
         height: size,
+        prepared: None,
     }
 }
 

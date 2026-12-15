@@ -2,7 +2,7 @@
 
 use super::decode::mip_levels_for;
 use super::sampler::SamplerDesc;
-use super::{TextureFormat, TextureOptions};
+use super::{PreparedFormat, PreparedTexture, TextureFormat, TextureOptions};
 use crate::gfx::vulkan::{self, GpuContext, GpuImage};
 use ash::vk;
 use std::sync::Arc;
@@ -176,6 +176,107 @@ impl GpuTexture {
             (width, height),
             mip_levels,
             (options.format, options.format.vk_format()),
+        )
+    }
+
+    /// Upload a prepared mip chain ([`PreparedTexture`]) as is: one buffer
+    /// copy per level, no decode and no mip generation. BC7 chains stay
+    /// compressed on the GPU when [`GpuContext::supports_bc7`]; otherwise they
+    /// are decoded to RGBA8 here first. `options.format` picks sRGB or
+    /// linear sampling; `options.mip_levels` can only drop levels.
+    pub fn from_prepared(
+        ctx: &Arc<GpuContext>,
+        label: &str,
+        prepared: &PreparedTexture,
+        options: TextureOptions,
+    ) -> Self {
+        if prepared.format() == PreparedFormat::Bc7 && !ctx.supports_bc7() {
+            return Self::from_prepared(ctx, label, &prepared.to_rgba8_chain(), options);
+        }
+        let srgb = options.format == TextureFormat::Srgb;
+        let vk_format = match (prepared.format(), srgb) {
+            (PreparedFormat::Bc7, true) => vk::Format::BC7_SRGB_BLOCK,
+            (PreparedFormat::Bc7, false) => vk::Format::BC7_UNORM_BLOCK,
+            (_, true) => vk::Format::R8G8B8A8_SRGB,
+            (_, false) => vk::Format::R8G8B8A8_UNORM,
+        };
+        let levels = options.mip_levels.map_or(prepared.level_count(), |m| {
+            m.clamp(1, prepared.level_count())
+        });
+        let (width, height) = (prepared.width(), prepared.height());
+        let image = ctx.create_image_mips(
+            label,
+            width,
+            height,
+            vk_format,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            levels,
+        );
+        let upload_len = prepared.level_range(levels - 1).end;
+        let mut staging = ctx.create_transfer_buffer(label, (upload_len as u64).max(4));
+        staging.write(0, &prepared.data()[..upload_len]);
+        let regions: Vec<vk::BufferImageCopy> = (0..levels)
+            .map(|level| {
+                let (w, h) = prepared.level_size(level);
+                vk::BufferImageCopy::default()
+                    .buffer_offset(prepared.level_range(level).start as u64)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: level,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    })
+            })
+            .collect();
+        let device = ctx.device().clone();
+        let raw = image.image;
+        ctx.one_shot(|cmd| unsafe {
+            vulkan::image_barrier_mips(
+                &device,
+                cmd,
+                raw,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::ImageAspectFlags::COLOR,
+                levels,
+            );
+            device.cmd_copy_buffer_to_image(
+                cmd,
+                staging.buffer,
+                raw,
+                vk::ImageLayout::GENERAL,
+                &regions,
+            );
+            vulkan::image_barrier_mips(
+                &device,
+                cmd,
+                raw,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+                vk::ImageAspectFlags::COLOR,
+                levels,
+            );
+        });
+        Self::finish(
+            ctx,
+            image,
+            options.sampler,
+            (width, height),
+            levels,
+            (options.format, vk_format),
         )
     }
 
@@ -469,6 +570,10 @@ impl GpuTexture {
 
     /// Approximate GPU payload in bytes, mip chain included.
     pub fn estimated_bytes(&self) -> u64 {
+        let bc7 = matches!(
+            self.vk_format,
+            vk::Format::BC7_SRGB_BLOCK | vk::Format::BC7_UNORM_BLOCK
+        );
         let bytes_per_texel: u64 = match self.vk_format {
             vk::Format::R8_UNORM | vk::Format::R8_SRGB => 1,
             vk::Format::R8G8_UNORM | vk::Format::R8G8_SRGB => 2,
@@ -478,7 +583,11 @@ impl GpuTexture {
         let mut w = self.width as u64;
         let mut h = self.height as u64;
         for _ in 0..self.mip_levels {
-            bytes += w * h * bytes_per_texel;
+            bytes += if bc7 {
+                w.div_ceil(4) * h.div_ceil(4) * 16
+            } else {
+                w * h * bytes_per_texel
+            };
             w = (w / 2).max(1);
             h = (h / 2).max(1);
         }
