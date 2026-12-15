@@ -44,10 +44,22 @@ fn cloud_remap(x: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
     return clamp(c + (x - a) * (d - c) / (b - a), min(c, d), max(c, d));
 }
 
-// Vertical dome profile at height fraction h for a column whose top is `top`:
-// rounded over the first 10% of the layer, tapering to zero at the column top.
-fn cloud_dome(h: f32, top: f32) -> f32 {
-    return smoothstep(0.0, 0.1, h) * (1.0 - smoothstep(top * 0.5, top, h));
+// Per-type height profile at height fraction h, column top `top` and cloud
+// type `ty` (0 stratus, 0.5 cumulus, 1 cumulonimbus). Stratus is a thin sheet
+// dense right above its base; cumulus is a dome ending at the column top;
+// cumulonimbus is a dense column with a thin anvil shelf near the layer top.
+fn cloud_profile(h: f32, top: f32, ty: f32) -> f32 {
+    let p_stratus = smoothstep(0.0, 0.1, h) * (1.0 - smoothstep(0.55, 1.0, h));
+    let p_cumulus = smoothstep(0.0, 0.12, h) * (1.0 - smoothstep(top * 0.45, top, h));
+    let body = smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(0.8, 1.0, h));
+    let anvil = smoothstep(0.78, 0.9, h) * (1.0 - smoothstep(0.94, 1.0, h));
+    let p_cb = max(body, anvil);
+    let w_cb = smoothstep(0.62, 0.88, ty);
+    let w_stratus = 1.0 - smoothstep(0.12, 0.38, ty);
+    let w_cumulus = clamp(1.0 - w_cb - w_stratus, 0.0, 1.0);
+    let sum = w_stratus + w_cumulus + w_cb;
+    return clamp((p_stratus * w_stratus + p_cumulus * w_cumulus + p_cb * w_cb) / max(sum, 1e-6),
+        0.0, 1.0);
 }
 
 // Base shape remapped with a soft threshold so that `coverage` of the noise
@@ -140,19 +152,30 @@ fn cloud_worley_fbm(p: vec3<f32>) -> f32 {
 // (cloud_shadow.wgsl). Textures, samplers and parameter blocks are arguments,
 // so this file declares no bindings.
 
-// CPU mirror: `CloudParams` in gfx/clouds.rs (112 bytes).
+// CPU mirror: `CloudParams` in gfx/clouds.rs (800 bytes): fifty vec4s.
+// Layers are six vec4s each: 0 planet/base/thickness/max-dist, 1 coverage/
+// density/scale/detail, 2 wind/evolution/time, 3 type/weather-scale/
+// weather-amount/curl, 4 stretch/wetness, 5 tint. Cells are two vec4s each:
+// (x, z, radius, falloff) and (coverage, type, density, weight).
 struct CloudParams {
     // xyz: camera world position (m), w: sea level (m).
     cam: vec4<f32>,
-    // x: planet radius (m), y: base altitude above the planet (m), z: thickness (m),
-    // w: max march distance (m).
-    layer: vec4<f32>,
-    // x: coverage, y: density, z: noise scale (m), w: detail erosion.
-    shape: vec4<f32>,
-    // xy: wind (m/s), z: evolution (1/s), w: scene time (s).
-    drift: vec4<f32>,
     // x: silver lining, y: ambient scale, z: panorama view steps, w: light steps.
     look: vec4<f32>,
+    // xyz: albedo tint, w: powder strength.
+    albedo: vec4<f32>,
+    // xyz: sun tint, w: storm darkening.
+    sun_tint: vec4<f32>,
+    // xyz: ambient tint, w: precipitation.
+    ambient_tint: vec4<f32>,
+    // x: forward g, y: back g, z: octave-2 weight, w: octave-3 weight.
+    phase: vec4<f32>,
+    // x: octave attenuation, yzw: padding.
+    scatter: vec4<f32>,
+    // x: weather texture enabled, y/z: its size, w: padding.
+    weather_tex: vec4<f32>,
+    layers: array<vec4<f32>, 24>,
+    cells: array<vec4<f32>, 16>,
     // Panorama only. x: refresh stride, y and z: texel offset, w: frame seed.
     refresh: vec4<f32>,
     // Panorama only. x, y: panorama size, z: 1 for a full refresh.
@@ -241,270 +264,6 @@ fn cloud_layer_span(o: vec3<f32>, dir: vec3<f32>, layer: vec4<f32>) -> vec2<f32>
         return vec2<f32>(-1.0, -1.0);
     }
     return vec2<f32>(t0, t1);
-}
-
-// Per-column cloud top, as a height fraction. A horizontal slice of the base
-// volume at period 2.5 * scale gives a low-frequency column signal, so tops vary
-// across the sky; overcast cover flattens them toward the layer top.
-fn cloud_column_top(shape_tex: texture_3d<f32>, samp: sampler, xz: vec2<f32>, cov: f32,
-    scale: f32) -> f32 {
-    let col = textureSampleLevel(shape_tex, samp, vec3<f32>(xz / (scale * 2.5), 0.37), 0.0).r;
-    let tall = smoothstep(0.35, 0.75, col);
-    let flat = smoothstep(0.5, 1.0, cov);
-    return mix(0.3 + 0.7 * tall, 1.0, 0.7 * flat);
-}
-
-// Extinction density (per metre, before `density`) at a world point and height
-// fraction h. Every noise lookup is a true 3D sample at (x, altitude, z) divided
-// by a period, so features are isotropic; wind shifts x and z, evolution shifts
-// the noise along its y axis (shapes change in place).
-fn cloud_density(cp: CloudParams, shape_tex: texture_3d<f32>, detail_tex: texture_3d<f32>,
-    samp: sampler, world: vec3<f32>, h: f32) -> f32 {
-    // The dome is exactly zero at the layer's bottom and top faces.
-    if h <= 0.0 || h >= 1.0 {
-        return 0.0;
-    }
-    let t = cp.drift.w;
-    let cov = cp.shape.x;
-    let scale = cp.shape.z;
-    let p = vec3<f32>(world.x + cp.drift.x * t, world.y, world.z + cp.drift.y * t);
-    let evo = vec3<f32>(0.0, cp.drift.z * t, 0.0);
-    // Low-frequency Perlin-Worley at period scale: the cloud map.
-    let base_v = textureSampleLevel(shape_tex, samp, p / scale + evo, 0.0);
-    // Cheap exact empty test: the full shape remaps `base_v.r` with a
-    // threshold in [0, 0.3] (never above the identity remap), so it is zero
-    // whenever the identity-remapped shape is, which for the coverage
-    // smoothstep means `base_v.r` at or below its low edge. The remaining
-    // samples can then be skipped.
-    if base_v.r <= (1.0 - cov) * 0.8 {
-        return 0.0;
-    }
-    let top = cloud_column_top(shape_tex, samp, p.xz, cov, scale);
-    if h > top {
-        return 0.0;
-    }
-    // Dome: rounded over the first 10% of the layer, tapering to this column's top.
-    let dome = cloud_dome(h, top);
-    if dome <= 0.0 {
-        return 0.0;
-    }
-    // Billows: Worley fbm (detail R) at period scale / 3, carving rounded lobes.
-    let billow = textureSampleLevel(detail_tex, samp, p * (3.0 / scale) + evo, 0.0).r;
-    let shape = cloud_remap(base_v.r, (1.0 - billow) * 0.3, 1.0, 0.0, 1.0);
-    let d = cloud_coverage_shape(shape, cov) * dome;
-    if d <= 0.0 {
-        return 0.0;
-    }
-    // Erosion at period scale / 20, stronger toward the bottom and edges.
-    let fine = textureSampleLevel(detail_tex, samp, p * (20.0 / scale) + evo, 0.0).r;
-    let erode = cp.shape.w * 0.5 * (1.0 + 0.5 * (1.0 - smoothstep(0.0, 0.3, h)));
-    return cloud_remap(d, fine * erode, 1.0, 0.0, 1.0) * cp.shape.y;
-}
-
-// Optical depth toward the sun from a point (planet frame, metres), over 60% of the layer.
-fn cloud_light_depth(cp: CloudParams, shape_tex: texture_3d<f32>, detail_tex: texture_3d<f32>,
-    samp: sampler, local: vec3<f32>, sun: vec3<f32>, o: vec3<f32>, cam: vec3<f32>) -> f32 {
-    // Light steps grow geometrically (x1.6) from 6% of the layer thickness, so the
-    // first samples resolve the cloud near the point and the last reach the sun.
-    let steps = u32(cp.look.w);
-    let rb = cp.layer.x + cp.layer.y;
-    var tau = 0.0;
-    var s = 0.0;
-    var dt = cp.layer.z * 0.06;
-    for (var j = 0u; j < steps; j++) {
-        let q = local + sun * (s + 0.5 * dt);
-        let h = (length(q) - rb) / cp.layer.z;
-        tau += cloud_density(cp, shape_tex, detail_tex, samp, cam + (q - o), h)
-            * CLOUD_EXTINCTION * dt;
-        s += dt;
-        dt *= 1.6;
-    }
-    return tau;
-}
-
-// Two Henyey-Greenstein lobes (forward and back), anisotropy scaled by s.
-fn cloud_lobes(c: f32, s: f32) -> f32 {
-    return mix(cloud_hg(c, 0.8 * s), cloud_hg(c, -0.3 * s), 0.3);
-}
-
-// Phase of the three multiple-scattering octaves at view-sun cosine `c`:
-// each octave is attenuated and blurred toward isotropy, with the
-// silver-lining highlight on the first. Constant along one ray, so the march
-// computes it once instead of per sample.
-fn cloud_sun_phases(c: f32, silver: f32) -> vec3<f32> {
-    return vec3<f32>(
-        cloud_lobes(c, 1.0) + silver * cloud_hg(c, 0.95),
-        cloud_lobes(c, 0.5),
-        cloud_lobes(c, 0.25),
-    );
-}
-
-// Multiple-scattering sun term from the per-ray octave phases.
-fn cloud_sun_scatter(tau: f32, phases: vec3<f32>) -> f32 {
-    let sum = exp(-tau) * phases.x
-        + 0.5 * exp(-tau * 0.5) * phases.y
-        + 0.25 * exp(-tau * 0.25) * phases.z;
-    return sum * CLOUD_SUN_GAIN;
-}
-
-// Result of one march through the layer. `front` is the distance along the ray
-// where the transmittance first drops below 0.99, `back` the distance of the
-// last sample that met cloud. Both are CLOUD_NO_HIT when no sample met cloud.
-struct CloudHit {
-    light: vec3<f32>,
-    trans: f32,
-    front: f32,
-    back: f32,
-};
-
-// March the layer between t0 and t1 along dir. `fine` is the step inside cloud,
-// `coarse` the step through empty space (equal to `fine` for a uniform march),
-// `budget` the most samples taken, `jitter` in [0, 1) offsets the first sample.
-// Radiance includes the aerial fade toward the sky colour and the fade toward
-// the max distance, as the panorama and the view pass both show it.
-fn cloud_integrate(cp: CloudParams, atmo: AtmoParams, shape_tex: texture_3d<f32>,
-    detail_tex: texture_3d<f32>, samp: sampler, tlut: texture_2d<f32>,
-    skyview: texture_2d<f32>, lut_samp: sampler, dir: vec3<f32>, t0: f32, t1: f32,
-    fine: f32, coarse: f32, budget: u32, jitter: f32, amb_zenith: vec3<f32>,
-    dist_growth: f32) -> CloudHit {
-    let cam = cp.cam.xyz;
-    let rb = cp.layer.x + cp.layer.y;
-    let o = cloud_planet_centre(cp.cam, cp.layer);
-    let sun = atmo.sun_dir.xyz;
-    // Fine steps through the layer; coarse steps through empty space, with a
-    // jittered rewind onto the entry bracket. When `dist_growth > 0`, step size
-    // scales gently with distance `t` so near/inside views keep fine steps
-    // while far rays reach the 60 km horizon within budget.
-    let fine0 = fine * (1.0 + t0 * dist_growth);
-    var t = t0 + jitter * min(fine0, max(t1 - t0, 0.0));
-    var prev_t = t0;
-    var trans = 1.0;
-    var radiance = vec3<f32>(0.0);
-    let adaptive = coarse > fine * 1.001;
-    var fine_mode = !adaptive;
-    var empty = 0u;
-    var wsum = 0.0;
-    var tsum = 0.0;
-    var front = CLOUD_NO_HIT;
-    var back = CLOUD_NO_HIT;
-    let cos_sun = dot(dir, sun);
-    // Sun phases are constant along the ray; computed at the first sample
-    // worth lighting, so rays that miss the cloud never pay for them.
-    var sun_phases = vec3<f32>(0.0);
-    var have_phases = false;
-    for (var i = 0u; i < budget; i++) {
-        if t >= t1 || trans < 0.01 {
-            break;
-        }
-        let dist_scale = 1.0 + t * dist_growth;
-        let fine_t = fine * dist_scale;
-        let coarse_t = coarse * dist_scale;
-        let local = o + dir * t;
-        let r = length(local);
-        let h = (r - rb) / cp.layer.z;
-        let d = cloud_density(cp, shape_tex, detail_tex, samp, cam + dir * t, h);
-        if !fine_mode {
-            if d > 0.0 {
-                fine_mode = true;
-                if i > 0u {
-                    t = max(prev_t + jitter * fine_t, t0);
-                    continue;
-                }
-            } else {
-                prev_t = t;
-                t += coarse_t;
-                continue;
-            }
-        }
-        if d <= 0.0 {
-            if adaptive {
-                empty += 1u;
-                if empty > 4u {
-                    fine_mode = false;
-                    empty = 0u;
-                }
-            }
-            prev_t = t;
-            t += fine_t;
-            continue;
-        }
-        empty = 0u;
-        let sig = d * CLOUD_EXTINCTION;
-        let step = exp(-sig * fine_t);
-        let w = trans * (1.0 - step);
-        // The sun term is skipped where the sample carries almost no weight.
-        var sun_l = vec3<f32>(0.0);
-        if w > 0.002 {
-            if !have_phases {
-                sun_phases = cloud_sun_phases(cos_sun, cp.look.x);
-                have_phases = true;
-            }
-            let tau_l = cloud_light_depth(cp, shape_tex, detail_tex, samp, local, sun, o, cam);
-            let tr = atmo_transmittance(atmo, tlut, lut_samp, r * 0.001, dot(local, sun) / r);
-            // Beer-powder: thin edges scatter more forward than they absorb.
-            let powder = mix(1.0, 1.0 - exp(-2.0 * sig * fine_t), 0.5);
-            sun_l = atmo.sun_irradiance.rgb * tr
-                * cloud_sun_scatter(tau_l, sun_phases) * powder;
-        }
-        let ambient = amb_zenith * cp.look.y * mix(0.6, 1.0, clamp(h, 0.0, 1.0));
-        radiance += w * (sun_l + ambient);
-        wsum += w;
-        tsum += w * t;
-        trans *= step;
-        if front >= CLOUD_NO_HIT && trans < 0.99 {
-            front = t;
-        }
-        back = t;
-        prev_t = t;
-        t += fine_t;
-    }
-
-    // Aerial perspective: the cloud radiance takes on the sky colour with
-    // distance, and only where the cloud is opaque.
-    let mean_t = select(0.0, tsum / max(wsum, 1e-6), wsum > 0.0);
-    let aerial = exp(-mean_t / CLOUD_AERIAL_M);
-    let tint = textureSampleLevel(skyview, lut_samp, atmo_skyview_uv(atmo, dir, sun), 0.0).rgb
-        * atmo.camera.w;
-    let light = radiance * aerial + tint * (1.0 - aerial) * (1.0 - trans);
-    // Fade toward the max distance so the horizon blends into the sky.
-    let fade = 1.0 - smoothstep(0.5, 1.0, mean_t / cp.layer.w);
-    return CloudHit(light * fade, mix(1.0, trans, fade), front, back);
-}
-
-// Sun transmittance through the cloud layer above a ground point (world space,
-// on the sea-level plane): `steps` samples along the sun ray between its exit
-// from the layer bottom and its exit from the top. 1 when nothing is in the way.
-fn cloud_sun_transmittance(cp: CloudParams, shape_tex: texture_3d<f32>,
-    detail_tex: texture_3d<f32>, samp: sampler, ground: vec3<f32>, sun: vec3<f32>,
-    steps: u32) -> f32 {
-    let o = cloud_planet_centre(cp.cam, cp.layer);
-    let local = o + (ground - cp.cam.xyz);
-    let rb = cp.layer.x + cp.layer.y;
-    let rt = rb + cp.layer.z;
-    let outer = cloud_sphere(local, sun, rt);
-    if outer.y <= 0.0 {
-        return 1.0;
-    }
-    let inner = cloud_sphere(local, sun, rb);
-    let t0 = max(inner.y, 0.0);
-    let t1 = outer.y;
-    if t1 <= t0 {
-        return 1.0;
-    }
-    let dt = (t1 - t0) / f32(steps);
-    var tau = 0.0;
-    for (var j = 0u; j < steps; j++) {
-        let t = t0 + (f32(j) + 0.5) * dt;
-        let q = local + sun * t;
-        let h = (length(q) - rb) / cp.layer.z;
-        tau += cloud_density(cp, shape_tex, detail_tex, samp, cp.cam.xyz + (q - o), h)
-            * CLOUD_EXTINCTION * dt;
-        // exp(-7) is below a tenth of a percent of sun visibility.
-        if tau > 7.0 {
-            break;
-        }
-    }
-    return exp(-tau);
 }
 
 // Unit world direction through the centre of render-target pixel px (continuous

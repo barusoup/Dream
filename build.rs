@@ -46,6 +46,9 @@ fn main() {
     // Cloud passes (`cloud_*`) get the atmosphere and cloud maths; the sky
     // environment map also composites the cloud panorama, so it takes them too.
     let cloud_common = std::fs::read_to_string("src/gfx/cloud_common.wgsl").unwrap_or_default();
+    // The layer-marching passes (panorama march, view march, shadow map)
+    // also take the layer maths, which read their `cp` uniform.
+    let cloud_layers = std::fs::read_to_string("src/gfx/cloud_layers.wgsl").unwrap_or_default();
     let spv_options = naga::back::spv::Options {
         flags: naga::back::spv::Options::default()
             .flags
@@ -116,7 +119,20 @@ fn main() {
 {s}"
                 );
             }
-            if name.starts_with("cloud_") && name != "cloud_common.wgsl" {
+            if matches!(
+                name.as_str(),
+                "cloud_march.wgsl" | "cloud_view_march.wgsl" | "cloud_shadow.wgsl"
+            ) {
+                s = format!(
+                    "{atmo_common}
+{cloud_common}
+{cloud_layers}
+{s}"
+                );
+            } else if name.starts_with("cloud_")
+                && name != "cloud_common.wgsl"
+                && name != "cloud_layers.wgsl"
+            {
                 s = format!(
                     "{atmo_common}
 {cloud_common}
@@ -144,7 +160,12 @@ fn main() {
         }
         // The lighting fragments only validate as part of a consumer shader
         // (lighting.wgsl calls the trace function the stub/RT file defines).
-        if name == "lighting.wgsl" || name == "lighting_stub.wgsl" || name == "lighting_rt.wgsl" {
+        // The cloud layer maths read a `cp` uniform only its passes declare.
+        if name == "lighting.wgsl"
+            || name == "lighting_stub.wgsl"
+            || name == "lighting_rt.wgsl"
+            || name == "cloud_layers.wgsl"
+        {
             continue;
         }
         let source = &variants[0];

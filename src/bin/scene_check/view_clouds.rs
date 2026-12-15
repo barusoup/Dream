@@ -12,7 +12,7 @@ use dream::gfx::{GpuContext, Renderer, SceneFrame};
 use dream::lighting::{Lighting, LightingEnv};
 use dream::model::render::ModelRenderer;
 use dream::model::shapes;
-use dream::render::{CloudQuality, CloudSettings, RenderSettings};
+use dream::render::{CloudQuality, CloudSettings, RenderSettings, WeatherCell};
 use dream::settings::AaMode;
 use glam::Vec3;
 use std::path::Path;
@@ -840,6 +840,107 @@ pub(super) fn run_timing(
     window: &winit::window::Window,
 ) -> bool {
     check_timing(renderer, models, lighting, ctx, window);
+    true
+}
+
+/// Gallery runs for the layered-weather overhaul: above the low deck, up
+/// through a gap to a higher layer, weather cells, and a fair-to-storm
+/// transition. Pictures only (no gates beyond rendering), saved to OUT_DIR.
+pub(super) fn run_gallery(
+    renderer: &mut Renderer,
+    models: &mut ModelRenderer,
+    lighting: &Lighting,
+) -> bool {
+    let mut no_objects: Vec<Object> = Vec::new();
+    // Above the sea-of-clouds deck, between the low deck and the altostratus
+    // above: deck tops below the horizon line, the high sheet in the top band.
+    let above = |_: usize| {
+        let eye = Vec3::new(0.0, 3200.0, 0.0);
+        (eye, eye + Vec3::new(0.0, -0.22, -1.0) * 100.0)
+    };
+    let run = run_frames(
+        renderer,
+        models,
+        lighting,
+        &mut no_objects,
+        Some(CloudSettings::sea_of_clouds()),
+        40,
+        &above,
+        false,
+        &[39],
+    );
+    save(
+        &Path::new(OUT_DIR).join("clouds_above.png"),
+        capture_of(&run, 39),
+    );
+    println!("cloud_gallery: clouds_above.png (above the low deck)");
+    // Looking up through a gap at the altocumulus layer, cirrus above it.
+    let lookup = ground_pose(55.0);
+    let run = run_frames(
+        renderer,
+        models,
+        lighting,
+        &mut no_objects,
+        Some(CloudSettings::altocumulus()),
+        40,
+        &lookup,
+        false,
+        &[39],
+    );
+    save(
+        &Path::new(OUT_DIR).join("clouds_lookup.png"),
+        capture_of(&run, 39),
+    );
+    println!("cloud_gallery: clouds_lookup.png (up through a gap)");
+    // A storm cell ahead-left next to a cleared patch ahead-right.
+    let mut cell_clouds = CloudSettings::fair_weather();
+    let mut storm_cell = WeatherCell::new([-6000.0, -16000.0], 8000.0);
+    storm_cell.cloud_type = 1.0;
+    storm_cell.density = 1.7;
+    storm_cell.falloff = 0.4;
+    let mut clear_cell = WeatherCell::new([7000.0, -16000.0], 7000.0);
+    clear_cell.coverage = 0.0;
+    clear_cell.cloud_type = 0.0;
+    cell_clouds.weather_cells = vec![storm_cell, clear_cell];
+    let cells_pose = ground_pose(6.0);
+    let run = run_frames(
+        renderer,
+        models,
+        lighting,
+        &mut no_objects,
+        Some(cell_clouds),
+        40,
+        &cells_pose,
+        false,
+        &[39],
+    );
+    save(
+        &Path::new(OUT_DIR).join("clouds_cells.png"),
+        capture_of(&run, 39),
+    );
+    println!("cloud_gallery: clouds_cells.png (storm cell next to clear sky)");
+    // Fair to storm in three steps of one timed transition.
+    let fair = CloudSettings::fair_weather();
+    let storm = CloudSettings::storm();
+    let pose = ground_pose(15.0);
+    for (label, t) in [("0", 0.0f32), ("50", 0.5), ("100", 1.0)] {
+        let run = run_frames(
+            renderer,
+            models,
+            lighting,
+            &mut no_objects,
+            Some(CloudSettings::lerp(&fair, &storm, t)),
+            40,
+            &pose,
+            false,
+            &[39],
+        );
+        save(
+            &Path::new(OUT_DIR).join(format!("clouds_transition_{label}.png")),
+            capture_of(&run, 39),
+        );
+        println!("cloud_gallery: clouds_transition_{label}.png (t = {t})");
+    }
     true
 }
 

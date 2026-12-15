@@ -161,11 +161,14 @@ impl Renderer {
         // within one.
         let altitude = (camera.position.y - settings.sea_level) / DRIVE_ALTITUDE_BUCKET;
         let altitude = altitude.round() * DRIVE_ALTITUDE_BUCKET;
-        let coverage = self
-            .render_settings
-            .clouds
-            .as_ref()
-            .map_or(0.0, |clouds| clouds.sanitised().coverage);
+        let coverage = self.render_settings.clouds.as_ref().map_or(0.0, |clouds| {
+            clouds
+                .sanitised()
+                .layers
+                .iter()
+                .map(|layer| layer.coverage)
+                .sum()
+        });
         let cpu = &mut self.sky_cpu;
         if let Some(cache) = cpu.driven.as_ref() {
             let steady = cache.settings == settings
@@ -423,7 +426,17 @@ impl Renderer {
             time: frame_time,
         };
         clouds.record_shadow(cmd, frame, &cloud, &grid, sun);
-        let base = atmosphere.sea_level + settings.base_altitude;
+        // The shadow frame's layer span covers every live layer, lowest base
+        // to highest top, for the lighting height falloff.
+        let (mut lo, mut hi) = (f32::INFINITY, 0.0f32);
+        for layer in settings.layers.iter().filter(|l| l.coverage > 0.0) {
+            lo = lo.min(layer.base_altitude);
+            hi = hi.max(layer.base_altitude + layer.thickness);
+        }
+        if !lo.is_finite() {
+            lo = 0.0;
+        }
+        let base = atmosphere.sea_level + lo;
         Some(CloudShadowFrame {
             grid: [
                 grid.centre[0],
@@ -431,7 +444,7 @@ impl Renderer {
                 1.0 / grid.extent,
                 settings.shadow_strength,
             ],
-            layer: [base, base + settings.thickness, 0.0, 0.0],
+            layer: [base, atmosphere.sea_level + hi, 0.0, 0.0],
             view: clouds.shadow_view(frame),
         })
     }

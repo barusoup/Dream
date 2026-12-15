@@ -208,11 +208,11 @@ fn hazy_atmosphere() -> AtmosphereSettings {
 fn fair_clouds() -> CloudSettings {
     let mut clouds = CloudSettings::fair_weather();
     clouds.quality = CloudQuality::High;
-    clouds.coverage = 0.42;
-    clouds.base_altitude = 1800.0;
-    clouds.thickness = 1800.0;
-    clouds.scale = 7000.0;
-    clouds.detail = 0.65;
+    clouds.layers[0].coverage = 0.42;
+    clouds.layers[0].base_altitude = 1800.0;
+    clouds.layers[0].thickness = 1800.0;
+    clouds.layers[0].scale = 7000.0;
+    clouds.layers[0].detail = 0.65;
     clouds.silver_lining = 0.45;
     clouds.ambient = 0.8;
     clouds
