@@ -186,22 +186,30 @@ mod tests {
 
     #[test]
     fn frame_gen_settings_sanitise_clamps_and_drops_bad_target() {
-        let mut s = FrameGenSettings::default();
-        s.multiplier = 9;
-        s.target_fps = Some(f32::NAN);
-        s.max_extrapolation_ms = -3.0;
+        let s = FrameGenSettings {
+            multiplier: 9,
+            target_fps: Some(f32::NAN),
+            max_extrapolation_ms: -3.0,
+            ..Default::default()
+        };
         let c = s.sanitised();
         assert_eq!(c.multiplier, 4);
         assert_eq!(c.target_fps, None);
         assert_eq!(c.max_extrapolation_ms, 0.0);
-        s.multiplier = 0;
-        s.target_fps = Some(0.0);
-        s.max_extrapolation_ms = f32::INFINITY;
+        let s = FrameGenSettings {
+            multiplier: 0,
+            target_fps: Some(0.0),
+            max_extrapolation_ms: f32::INFINITY,
+            ..Default::default()
+        };
         let c = s.sanitised();
         assert_eq!(c.multiplier, 2);
         assert_eq!(c.target_fps, None);
         assert_eq!(c.max_extrapolation_ms, 25.0);
-        s.target_fps = Some(5000.0);
+        let s = FrameGenSettings {
+            target_fps: Some(5000.0),
+            ..Default::default()
+        };
         assert_eq!(s.sanitised().target_fps, Some(1000.0));
     }
 
@@ -209,21 +217,38 @@ mod tests {
     fn frame_gen_generated_per_real_multiplier_and_target() {
         let d = FrameGenSettings::default();
         assert_eq!(d.generated_per_real(1.0 / 60.0), 1);
-        let mut s = FrameGenSettings::default();
-        s.multiplier = 4;
+        let s = FrameGenSettings {
+            multiplier: 4,
+            ..Default::default()
+        };
         assert_eq!(s.generated_per_real(1.0 / 60.0), 3);
         // Target 120 fps at 60 fps real needs one generated frame.
-        s.target_fps = Some(120.0);
+        let s = FrameGenSettings {
+            multiplier: 4,
+            target_fps: Some(120.0),
+            ..Default::default()
+        };
         assert_eq!(s.generated_per_real(1.0 / 60.0), 1);
         // Target 240 fps at 60 fps real needs three, capped by multiplier.
-        s.target_fps = Some(240.0);
+        let s = FrameGenSettings {
+            multiplier: 4,
+            target_fps: Some(240.0),
+            ..Default::default()
+        };
         assert_eq!(s.generated_per_real(1.0 / 60.0), 3);
         // Already at target: none generated.
-        s.target_fps = Some(60.0);
+        let s = FrameGenSettings {
+            multiplier: 4,
+            target_fps: Some(60.0),
+            ..Default::default()
+        };
         assert_eq!(s.generated_per_real(1.0 / 60.0), 0);
         // A bad interval falls back to multiplier - 1.
-        s.multiplier = 3;
-        s.target_fps = Some(120.0);
+        let s = FrameGenSettings {
+            multiplier: 3,
+            target_fps: Some(120.0),
+            ..Default::default()
+        };
         assert_eq!(s.generated_per_real(0.0), 2);
         assert_eq!(s.generated_per_real(f32::NAN), 2);
     }
@@ -240,8 +265,10 @@ mod tests {
         // A bad interval uses the 60 Hz fallback spacing, still even.
         let bad = s.schedule_offsets(0.0, 1);
         assert!((bad[0] - (1.0 / 60.0) * 0.5).abs() < 1e-6);
-        let mut asap = FrameGenSettings::default();
-        asap.pacing = FramePacing::AsSoonAsPossible;
+        let asap = FrameGenSettings {
+            pacing: FramePacing::AsSoonAsPossible,
+            ..Default::default()
+        };
         assert_eq!(asap.schedule_offsets(0.02, 2), vec![0.0, 0.0]);
     }
 
@@ -256,16 +283,20 @@ mod tests {
         // Beyond max_extrapolation_ms (25 ms default): no object motion.
         assert_eq!(s.extrapolation_factor(0.026, 0.016), 0.0);
         // With object extrapolation off: always zero, camera warp unaffected.
-        let mut off = FrameGenSettings::default();
-        off.extrapolate_objects = false;
+        let off = FrameGenSettings {
+            extrapolate_objects: false,
+            ..Default::default()
+        };
         assert_eq!(off.extrapolation_factor(0.008, 0.016), 0.0);
         // Bad inputs never extrapolate.
         assert_eq!(s.extrapolation_factor(-0.001, 0.016), 0.0);
         assert_eq!(s.extrapolation_factor(0.008, 0.0), 0.0);
         assert_eq!(s.extrapolation_factor(f32::NAN, 0.016), 0.0);
         // A zero cap disables object extrapolation entirely.
-        let mut cap0 = FrameGenSettings::default();
-        cap0.max_extrapolation_ms = 0.0;
+        let cap0 = FrameGenSettings {
+            max_extrapolation_ms: 0.0,
+            ..Default::default()
+        };
         assert_eq!(cap0.extrapolation_factor(0.0001, 0.016), 0.0);
     }
 }

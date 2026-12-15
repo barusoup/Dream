@@ -110,7 +110,7 @@ fn render_motion(
                         models.draw_pbr(draw, &mut object.gpu, &object.instance, lighting);
                     }
                 }
-                models.draw_pbr(draw, &mut cube.gpu, &mut cube.instance, lighting);
+                models.draw_pbr(draw, &mut cube.gpu, &cube.instance, lighting);
                 objects.len() + 1
             })
             .expect("frame gen check frame");
@@ -154,7 +154,7 @@ fn render_still_at(
                         models.draw_pbr(draw, &mut object.gpu, &object.instance, lighting);
                     }
                 }
-                models.draw_pbr(draw, &mut cube.gpu, &mut cube.instance, lighting);
+                models.draw_pbr(draw, &mut cube.gpu, &cube.instance, lighting);
                 objects.len() + 1
             })
             .expect("frame gen reference frame");

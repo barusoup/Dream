@@ -103,7 +103,7 @@ impl Renderer {
         let cmd_b = self.cmd_late[frame];
         let settings = self.frame_warp_settings.unwrap_or_default();
         let do_fg = do_fg_init && self.ensure_frame_gen_presenter();
-        let (fg_seq, fg_slot, fg_cycle) = if do_fg {
+        let (_fg_seq, fg_slot, fg_cycle) = if do_fg {
             let reserved = self.frame_gen_reserve_seq().expect("presenter ensured");
             record.fg_seq = reserved.0;
             record.fg_slot = reserved.1;
@@ -353,20 +353,7 @@ impl Renderer {
         if do_fg && result.is_ok() {
             let dt = record.dt.clamp(0.001, 0.1);
             self.fg_real_dt = self.fg_real_dt * 0.8 + dt * 0.2;
-            self.publish_frame_gen(
-                fg_seq,
-                fg_slot,
-                fg_cycle,
-                record.curr_view_projection,
-                record.prev_view_projection,
-                record.projection,
-                record.jp,
-                color_size,
-                record.render_size,
-                record.mark,
-                self.fg_real_dt,
-                ui.is_some(),
-            );
+            self.publish_frame_gen(record, color_size, self.fg_real_dt, ui.is_some());
         }
         result
     }

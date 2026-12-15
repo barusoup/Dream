@@ -16,7 +16,7 @@
 //! scene submission; otherwise it submits on the main queue through the
 //! serial tracker like any other work.
 
-use super::frame::BlitPush;
+use super::frame::{BlitPush, FrameRecord};
 use super::pipeline::{attachment_in, make_viewport, new_fence};
 use super::post::general_layout;
 use super::vulkan::{self, GpuContext, GpuImage};
@@ -1425,19 +1425,12 @@ impl Renderer {
     /// sizes; the EMA real interval rides along for pacing.
     pub(super) fn publish_frame_gen(
         &mut self,
-        seq: u64,
-        slot: usize,
-        cycle: u64,
-        rendered: Mat4,
-        rendered_prev: Mat4,
-        projection: Mat4,
-        jitter: [f32; 2],
+        record: &FrameRecord,
         color_size: (u32, u32),
-        depth_size: (u32, u32),
-        render_time: Instant,
         real_dt_s: f32,
         has_ui: bool,
     ) {
+        let (seq, slot, cycle) = (record.fg_seq, record.fg_slot, record.fg_cycle);
         let (shared, settings) = match (&self.frame_gen, &self.frame_gen_settings) {
             (Some(handle), Some(settings)) => (Arc::clone(&handle.shared), *settings),
             _ => return,
@@ -1446,13 +1439,13 @@ impl Renderer {
             seq,
             cycle,
             slot,
-            rendered,
-            rendered_prev,
-            projection,
-            jitter,
+            rendered: record.curr_view_projection,
+            rendered_prev: record.prev_view_projection,
+            projection: record.projection,
+            jitter: record.jp,
             color_size,
-            depth_size,
-            render_time,
+            depth_size: record.render_size,
+            render_time: record.mark,
             latch_time: Instant::now(),
             real_dt_s: real_dt_s.clamp(0.001, 0.1),
             has_ui,
