@@ -46,6 +46,7 @@ the full suite is the final confirmation, not the edit loop.
 
 - `dream::render` (`src/render/mod.rs`) has the frame order, measured costs, the custom-shader contract and the known limitations. Read it before changing a pass.
 - `RenderSettings::{off, low, medium, high, ultra}` are one-call starting points; `AaMode::Taa` native, `AaMode::Fsr` upscaling.
+- `RenderSettings::path_tracing` (`PathTracingSettings::medium/high/ultra`, off in every preset) supersedes AO/GI/reflections with multi-bounce path-traced indirect light plus a progressive reference mode; see the path-tracing section in `dream::render`. Check with `cargo run --release --bin scene_check -- --only pt` (`pt_vs_rt.png`, `pt_furnace.png`).
 - `dream::world::World` is the scene container: models with LODs and impostors, instancing, culling and every pass behind `World::render`. Start from `examples/game.rs` (3D) or `examples/hello.rs` (UI).
 - Scene shaders write three colour outputs: colour, velocity and the surface encoding (`surface_encode`, `lighting.wgsl`). Shadow passes are depth-only: check `ctx.pass()`. Alpha-blended geometry belongs to `ScenePass::Transparent` (after sky and fog; write no velocity or surface). LoD crossfades are opaque: mesh and impostor both draw in the main pass and split pixels with `lod_dither` (`lighting.wgsl`), never by alpha. Call `lighting_begin` before `lighting_eval`.
 - Checks: `cargo run --release --bin scene_check` (per-feature and preset images, CPU references) and `cargo run --release --bin world_check` (culling, LOD and instancing).
