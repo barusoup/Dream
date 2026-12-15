@@ -21,8 +21,9 @@
 //! `1`..`8` toggle shadows, AO, GI, reflections, atmosphere, fog, clouds and
 //! occlusion. `R` requests hardware ray tracing for enabled AO, GI and reflections
 //! (with screen-space fallback). `P` cycles the presets, `M` the AA mode,
-//! `T` pauses the sun, `F8` toggles frame warp (late latch from raw mouse
-//! input, started on first press; winit mouse motion stops while it runs).
+//! `T` pauses the sun, `F8` toggles frame warp and `F9` toggles 2x frame
+//! generation (both late-latch from raw mouse input, started on first press;
+//! winit mouse motion stops while it runs).
 //! Presets reset the ray-tracing request to off.
 
 use dream::camera::Camera;
@@ -31,7 +32,7 @@ use dream::impostor::{BakeSettings, LodPolicy};
 use dream::latency::{MouseLookHandle, MouseLookLatch, MouseTotals, RawMouse};
 use dream::lighting::LightingEnv;
 use dream::model::{Material, Model, TexelFilter, TextureRef, Wrap, shapes};
-use dream::render::{FrameWarpSettings, RenderSettings};
+use dream::render::{FrameGenSettings, FrameWarpSettings, RenderSettings};
 use dream::settings::AaMode;
 use dream::texture::DecodedTexture;
 use dream::ui::Color;
@@ -94,6 +95,8 @@ struct Game {
     /// Frame warp on/off (F8); the raw-mouse reader and latch start on the
     /// first press and stay for the session.
     warp_on: bool,
+    /// Frame generation on/off (F9, 2x); shares the F8 latch setup.
+    fg_on: bool,
     raw_mouse: Option<Arc<RawMouse>>,
     look_handle: Option<MouseLookHandle>,
     /// Raw totals the camera pose has consumed (the latch adds the rest).
@@ -155,9 +158,29 @@ impl Game {
             pass_samples: Vec::new(),
             max_frames,
             warp_on: false,
+            fg_on: false,
             raw_mouse: None,
             look_handle: None,
             consumed: MouseTotals::default(),
+        }
+    }
+
+    /// Start the raw-mouse reader and latch on first use (F8/F9); stays
+    /// for the session once started.
+    fn ensure_latch(&mut self, cx: &mut AppContext<'_>) {
+        if self.raw_mouse.is_some() {
+            return;
+        }
+        match RawMouse::start() {
+            Some(raw) => {
+                let raw = Arc::new(raw);
+                let (latch, look) = MouseLookLatch::new(Arc::clone(&raw), 0.0025);
+                cx.renderer().set_view_latch(Some(Box::new(latch)));
+                self.consumed = raw.totals();
+                self.look_handle = Some(look);
+                self.raw_mouse = Some(raw);
+            }
+            None => eprintln!("late latch: raw mouse unavailable"),
         }
     }
 
@@ -499,7 +522,7 @@ impl UiApp for Game {
                 s.instances, s.mesh_draws, s.impostor_draws, s.draw_calls, s.cull_us
             ),
             format!(
-                "preset {} (P)   AA {:?} (M)   sun {} (T)   RT request {} (R)   warp {} (F8)",
+                "preset {} (P)   AA {:?} (M)   sun {} (T)   RT request {} (R)   warp {} (F8)   fg {} (F9)",
                 PRESETS[self.preset],
                 self.aa,
                 if self.sun_running { "moving" } else { "paused" },
@@ -509,6 +532,7 @@ impl UiApp for Game {
                     "off"
                 },
                 if self.warp_on { "on" } else { "off" },
+                if self.fg_on { "2x" } else { "off" },
             ),
             features.join("  "),
             "WASD move | Mouse look | Click to capture | Esc to release".to_string(),
@@ -625,31 +649,31 @@ impl UiApp for Game {
         if self.pressed(cx, KeyT) {
             self.sun_running = !self.sun_running;
         }
-        if self.pressed(cx, F8) {
-            self.warp_on = !self.warp_on;
-            let r = cx.renderer();
-            if self.warp_on {
-                if self.raw_mouse.is_none() {
-                    match RawMouse::start() {
-                        Some(raw) => {
-                            let raw = Arc::new(raw);
-                            let (latch, look) = MouseLookLatch::new(Arc::clone(&raw), 0.0025);
-                            r.set_view_latch(Some(Box::new(latch)));
-                            self.consumed = raw.totals();
-                            self.look_handle = Some(look);
-                            self.raw_mouse = Some(raw);
-                        }
-                        None => {
-                            eprintln!("frame warp: raw mouse unavailable");
-                            self.warp_on = false;
-                        }
-                    }
-                }
-                if self.warp_on {
-                    r.set_frame_warp(Some(FrameWarpSettings::default()));
+        if self.pressed(cx, F9) {
+            self.fg_on = !self.fg_on;
+            if self.fg_on {
+                self.ensure_latch(cx);
+                if self.raw_mouse.is_some() {
+                    cx.renderer()
+                        .set_frame_generation(Some(FrameGenSettings::default()));
+                } else {
+                    eprintln!("frame generation: raw mouse unavailable");
+                    self.fg_on = false;
                 }
             } else {
-                r.set_frame_warp(None);
+                cx.renderer().set_frame_generation(None);
+            }
+        }
+        if self.pressed(cx, F8) {
+            self.warp_on = !self.warp_on;
+            if self.warp_on {
+                self.ensure_latch(cx);
+                if self.raw_mouse.is_some() {
+                    cx.renderer()
+                        .set_frame_warp(Some(FrameWarpSettings::default()));
+                }
+            } else {
+                cx.renderer().set_frame_warp(None);
             }
         }
         if changed {
@@ -669,7 +693,7 @@ impl UiApp for Game {
         };
         // Report the pose this frame renders with (and the totals it
         // consumed) so the latch can add counts arriving during rendering.
-        if self.warp_on
+        if (self.warp_on || self.fg_on)
             && let Some(handle) = &self.look_handle
         {
             handle.rendered(

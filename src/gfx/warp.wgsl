@@ -34,7 +34,7 @@ struct WarpParams {
     // valid (0 or 1), z: fixed-point iterations, w: convergence tolerance (px).
     params: vec4<f32>,
     // x: history weight in disocclusions, y: debug view (1 = tint holes),
-    // z: depth-search radius in depth texels, w: unused.
+    // z: depth-search radius in depth texels, w: 1 = tint generated frame.
     fill: vec4<f32>,
 };
 
@@ -178,14 +178,47 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // seed slides off is still found.
     let a = solve(q, select(q, inf.xy, inf.z > 0.5));
     var near_d = 1.0;
-    let r = W.fill.z * W.depth_size.zw;
-    for (var j = -1; j <= 1; j++) {
-        for (var i = -1; i <= 1; i++) {
-            near_d = min(near_d, depth_at(a.p + vec2<f32>(f32(i), f32(j)) * r));
+    var near_uv = a.p;
+    if W.params.x != 0.0 {
+        // Extrapolation displaces silhouettes by the object motion, far
+        // past the small camera-warp window: star-search around the
+        // infinity seed (radii to 32 depth texels) for the foreground
+        // surface seed 2 needs. Camera-only warps keep the 3x3 window.
+        let centre = select(q, inf.xy, inf.z > 0.5);
+        let radii = array<f32, 6>(1.0, 2.0, 4.0, 8.0, 16.0, 32.0);
+        let dirs = array<vec2<f32>, 8>(
+            vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
+            vec2<f32>(-1.0, 1.0), vec2<f32>(-1.0, 0.0), vec2<f32>(-1.0, -1.0),
+            vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0),
+        );
+        near_d = depth_at(centre);
+        near_uv = centre;
+        for (var k = 0u; k < 6u; k++) {
+            let step = radii[k] * W.depth_size.zw;
+            for (var d = 0u; d < 8u; d++) {
+                let uv = centre + dirs[d] * step;
+                let dep = depth_at(uv);
+                if dep < near_d {
+                    near_d = dep;
+                    near_uv = uv;
+                }
+            }
+        }
+    } else {
+        let r = W.fill.z * W.depth_size.zw;
+        for (var j = -1; j <= 1; j++) {
+            for (var i = -1; i <= 1; i++) {
+                near_d = min(near_d, depth_at(a.p + vec2<f32>(f32(i), f32(j)) * r));
+            }
         }
     }
     var seed_b = a.p;
-    if near_d < 1.0 {
+    if W.params.x != 0.0 && near_d < 1.0 {
+        // Extrapolated: seed 2 starts on the nearest surface found above
+        // (its texel is on the surface by construction; the distance
+        // guess below can land off it past a silhouette).
+        seed_b = near_uv;
+    } else if near_d < 1.0 {
         // The point at near_d along the latched ray, seen by the source camera.
         let ndc = q * 2.0 - vec2<f32>(1.0);
         let n0 = W.dst_world_from_clip * vec4<f32>(ndc, 0.0, 1.0);
@@ -235,6 +268,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if W.fill.y > 0.5 && confidence < 0.5 {
         color = mix(color, vec3<f32>(1.0, 0.0, 1.0), 0.5);
+    }
+    if W.fill.w > 0.5 {
+        color = mix(color, vec3<f32>(0.1, 0.75, 0.85), 0.35);
     }
     textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(color, confidence));
 }

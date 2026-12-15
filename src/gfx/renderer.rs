@@ -35,10 +35,12 @@ fn new_render_finished(ctx: &GpuContext, image_count: usize) -> Vec<vk::Semaphor
 fn swapchain_options(
     present_mode: vulkan::PresentMode,
     blend: UiBlend,
+    min_image_count: u32,
 ) -> vulkan::SwapchainOptions {
     vulkan::SwapchainOptions {
         present_mode,
         prefer_unorm: blend == UiBlend::Gamma,
+        min_image_count,
     }
 }
 
@@ -166,7 +168,7 @@ impl Renderer {
             &ctx,
             display_size.0,
             display_size.1,
-            swapchain_options(present_mode, ui_blend),
+            swapchain_options(present_mode, ui_blend, 0),
         );
         let planned_extent = plan.extent;
         let planned_format = plan.format.format;
@@ -289,19 +291,21 @@ impl Renderer {
             )
         }
         .expect("create frame command pool");
-        // Two primary buffers per slot: the scene half and, for frame warp,
-        // the late half recorded before the latch.
+        // Three primary buffers per slot: the scene half, the late half
+        // recorded before the latch, and the frame-generation snapshot
+        // copy submission.
         let all_cmd = unsafe {
             ctx.device().allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(frame_pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(2 * max_frames as u32),
+                    .command_buffer_count(3 * max_frames as u32),
             )
         }
         .expect("allocate frame command buffers");
-        let (cmd, cmd_late) = all_cmd.split_at(max_frames);
-        let (cmd, cmd_late) = (cmd.to_vec(), cmd_late.to_vec());
+        let (cmd, rest) = all_cmd.split_at(max_frames);
+        let (cmd_late, cmd_copy) = rest.split_at(max_frames);
+        let (cmd, cmd_late, cmd_copy) = (cmd.to_vec(), cmd_late.to_vec(), cmd_copy.to_vec());
         let scene_done = (0..max_frames).map(|_| new_fence(&ctx)).collect();
         let image_available = (0..max_frames).map(|_| new_semaphore(&ctx)).collect();
         // `render_finished` is created after the swapchain thread joins:
@@ -380,10 +384,17 @@ impl Renderer {
             frame_pool,
             cmd,
             cmd_late,
+            cmd_copy,
+            frame_images: vec![None; max_frames],
             scene_done,
             frame_warp_settings: None,
             frame_warp: None,
-            view_latch: None,
+            view_latch_shared: Arc::new(std::sync::Mutex::new(None)),
+            frame_gen_settings: None,
+            frame_gen: None,
+            fg_pending_ui: None,
+            fg_images: 0,
+            fg_real_dt: 1.0 / 60.0,
             image_available,
             render_finished,
             in_flight,
@@ -589,29 +600,125 @@ impl Renderer {
         pipeline
     }
 
+    /// Present a parked acquire token's image (transition only, no
+    /// draw) so the presentation engine can retire it before the old
+    /// swapchain goes away. Best effort: called from [`Self::resize`]
+    /// with the device idle and the presenter stopped. Waits the
+    /// slot's acquire semaphore (balanced with the worker's acquire)
+    /// and signals the image's render-finished for the present.
+    fn present_parked_image(&self, token: &super::acquire::Token) {
+        let device = self.ctx.device();
+        let image = self.swapchain.images[token.image_index as usize];
+        let cmd = self.cmd[token.slot];
+        unsafe {
+            if device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .is_err()
+                || device
+                    .begin_command_buffer(
+                        cmd,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                    .is_err()
+            {
+                return;
+            }
+            vulkan::image_barrier(
+                device,
+                cmd,
+                image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::empty(),
+                vk::ImageAspectFlags::COLOR,
+            );
+            if device.end_command_buffer(cmd).is_err() {
+                return;
+            }
+            let waits = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.image_available[token.slot])
+                .value(0)
+                .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                .device_index(0)];
+            let signals = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.render_finished[token.image_index as usize])
+                .value(0)
+                .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                .device_index(0)];
+            let infos = [vk::CommandBufferSubmitInfo::default()
+                .command_buffer(cmd)
+                .device_mask(0)];
+            let submit = vk::SubmitInfo2::default()
+                .command_buffer_infos(&infos)
+                .wait_semaphore_infos(&waits)
+                .signal_semaphore_infos(&signals);
+            let _lock = self.ctx.queue_lock.lock().unwrap();
+            if device
+                .queue_submit2(self.ctx.queue(), &[submit], vk::Fence::null())
+                .is_err()
+            {
+                return;
+            }
+            let wait_sems = [self.render_finished[token.image_index as usize]];
+            let swapchains = [self.swapchain.swapchain];
+            let indices = [token.image_index];
+            let present = vk::PresentInfoKHR::default()
+                .wait_semaphores(&wait_sems)
+                .swapchains(&swapchains)
+                .image_indices(&indices);
+            let _ = self
+                .ctx
+                .swapchain_loader
+                .queue_present(self.ctx.queue(), &present);
+        }
+    }
+
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
         if size.width == 0 || size.height == 0 {
             return;
         }
+        // The presenter holds swapchain handles; join it before they go.
+        self.stop_frame_gen_presenter();
         // Quiesce the acquire-ahead worker before the swapchain goes away: a
         // request in flight would otherwise touch a destroyed swapchain, and
         // a token it already delivered carries a dead image index (see
         // `quiesce_gpu`).
         self.quiesce_gpu();
-        // Its image belongs to the swapchain being replaced: release the slot
-        // and let the next frame acquire afresh.
+        // Its image belongs to the swapchain being replaced: present it
+        // (transition only) so the presentation engine can retire it,
+        // then release the slot and let the next frame acquire afresh.
+        // Destroying the old swapchain with this image still acquired
+        // can block vkCreateSwapchainKHR(oldSwapchain) indefinitely:
+        // the driver waits for an image it will never retire on its own
+        // (the frame-generation toggle hang).
         if let Some(token) = self.parked_token.take() {
-            self.reclaim_slot(token.slot);
+            self.present_parked_image(&token);
+            self.reclaim_slot(token.slot, true);
+            // The transition submit uses a swapchain image: it must finish
+            // before the swapchain is destroyed below.
+            unsafe { self.ctx.device().device_wait_idle() }.expect("wait idle on display change");
         }
 
-        // Hand the retired swapchain back so the driver can reuse the window.
-        let old = self.swapchain.swapchain;
+        // Destroy the old swapchain BEFORE creating its replacement
+        // (null oldSwapchain): creating with the old handle can block
+        // indefinitely in the driver while the old chain's presents
+        // retire — measured as the frame-generation toggle hang, even
+        // with every acquired image presented and the device idle.
+        // The device is idle here and any presents still queued on the
+        // old chain are dropped by the driver on destroy.
+        let retired_swapchain =
+            std::mem::replace(&mut self.swapchain, vulkan::Swapchain::empty(&self.ctx));
+        drop(retired_swapchain);
         self.swapchain = vulkan::Swapchain::new_with(
             &self.ctx,
             size.width,
             size.height,
-            old,
-            swapchain_options(self.present_mode, self.ui_blend),
+            vk::SwapchainKHR::null(),
+            swapchain_options(self.present_mode, self.ui_blend, self.fg_images),
         );
         // The render-finished semaphores track the swapchain's images, so they
         // follow it. `quiesce_gpu` above has already waited the device idle,
@@ -712,9 +819,60 @@ impl Renderer {
     /// latch set, frame warp never runs. Setting a latch resets the warp
     /// history.
     pub fn set_view_latch(&mut self, latch: Option<Box<dyn crate::latency::ViewLatch>>) {
-        self.view_latch = latch;
+        *self.view_latch_shared.lock().unwrap() = latch;
         if let Some(warp) = self.frame_warp.as_mut() {
             warp.reset();
+        }
+    }
+
+    /// Enable or disable extrapolation frame generation (see
+    /// [`crate::render::FrameGenSettings`]). `None` (the default) keeps
+    /// the ordinary frame byte-for-byte.
+    ///
+    /// Generation needs a view latch (see [`Self::set_view_latch`]) and
+    /// timeline semaphores; without either it stays inactive and frames
+    /// present exactly as without it. Enabling rebuilds the swapchain
+    /// with extra images for the presenter (and disabling gives them
+    /// back); the presenter thread and its snapshot ring start lazily
+    /// on the first generated frame.
+    pub fn set_frame_generation(&mut self, settings: Option<crate::render::FrameGenSettings>) {
+        let settings = settings.map(|s| s.sanitised());
+        if settings == self.frame_gen_settings {
+            return;
+        }
+        self.frame_gen_settings = settings;
+        let desired = settings.map(|s| (4 + 2 * s.multiplier).min(8)).unwrap_or(0);
+        if desired != self.fg_images {
+            self.fg_images = desired;
+            let (width, height) = self.display_size;
+            // Recreates the swapchain at the new image count and stops
+            // the presenter; it restarts on the next generated frame.
+            self.resize(PhysicalSize::new(width, height));
+            return;
+        }
+        match settings {
+            None => self.stop_frame_gen_presenter(),
+            Some(settings) => {
+                if let Some(handle) = &self.frame_gen {
+                    handle.shared.lock_settings(settings);
+                }
+            }
+        }
+    }
+
+    /// The frame-generation settings in effect; see
+    /// [`Self::set_frame_generation`].
+    pub fn frame_generation(&self) -> Option<crate::render::FrameGenSettings> {
+        self.frame_gen_settings
+    }
+
+    /// Presenter counters and timings since frame generation was first
+    /// enabled on this renderer (zero when it never ran). See
+    /// [`crate::render::FrameGenStats`].
+    pub fn frame_generation_stats(&self) -> crate::render::FrameGenStats {
+        match &self.frame_gen {
+            Some(handle) => handle.shared.stats_snapshot(),
+            None => crate::render::FrameGenStats::default(),
         }
     }
 
@@ -835,7 +993,11 @@ impl Renderer {
         if let Some(Ok(token)) = self.acquire.shutdown()
             && let Some(stale) = self.parked_token.replace(token)
         {
-            self.reclaim_slot(stale.slot);
+            // The stale token's image was acquired and never presented:
+            // present it too, or it strands in the acquired state and
+            // pins the swapchain (see `present_parked_image`).
+            self.present_parked_image(&stale);
+            self.reclaim_slot(stale.slot, true);
         }
         // Read the serial before waiting: idle covers every submission made so
         // far, and a submission another thread makes later must not be confirmed.
@@ -902,6 +1064,8 @@ impl Renderer {
         if self.aa_mode == mode {
             return;
         }
+        // Snapshot sizes follow the blit source, which the mode changes.
+        self.stop_frame_gen_presenter();
         self.quiesce_gpu();
         self.aa_mode = mode;
         self.fsr_enabled = mode == AaMode::Fsr;

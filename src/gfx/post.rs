@@ -96,6 +96,19 @@ impl PostPass {
         entry: &CStr,
         kinds: &[BindKind],
     ) -> Self {
+        Self::new_sized(ctx, label, wgsl, entry, kinds, ctx.max_frames_in_flight())
+    }
+
+    /// [`Self::new`] with an explicit descriptor/UBO slot count (the
+    /// frame-generation presenter rings deeper than frames in flight).
+    pub(crate) fn new_sized(
+        ctx: &Arc<GpuContext>,
+        label: &str,
+        wgsl: &str,
+        entry: &CStr,
+        kinds: &[BindKind],
+        slots: usize,
+    ) -> Self {
         let (dsl, layout) = Self::layouts(ctx, label, kinds, vk::ShaderStageFlags::COMPUTE);
         let module = ctx.compile_shader(wgsl, label);
         let stage = vk::PipelineShaderStageCreateInfo::default()
@@ -119,6 +132,7 @@ impl PostPass {
             layout,
             pipeline,
             vk::PipelineBindPoint::COMPUTE,
+            slots as u32,
         )
     }
 
@@ -217,6 +231,7 @@ impl PostPass {
             layout,
             pipeline,
             vk::PipelineBindPoint::GRAPHICS,
+            ctx.max_frames_in_flight() as u32,
         )
     }
 
@@ -255,9 +270,9 @@ impl PostPass {
         layout: vk::PipelineLayout,
         pipeline: vk::Pipeline,
         bind_point: vk::PipelineBindPoint,
+        slots: u32,
     ) -> Self {
         let device = ctx.device();
-        let slots = ctx.max_frames_in_flight() as u32;
         let mut sizes: Vec<vk::DescriptorPoolSize> = Vec::new();
         for kind in kinds {
             let ty = kind.descriptor_type();
@@ -640,7 +655,17 @@ impl Drop for PostPass {
 /// One host-visible uniform buffer per frame slot, `size` bytes each. Write a
 /// slot's block with [`GpuBuffer::write`] before recording the slot.
 pub(crate) fn host_uniform_slots(ctx: &Arc<GpuContext>, label: &str, size: u64) -> Vec<GpuBuffer> {
-    (0..ctx.max_frames_in_flight())
+    host_uniform_slots_sized(ctx, label, size, ctx.max_frames_in_flight())
+}
+
+/// [`host_uniform_slots`] with an explicit slot count.
+pub(crate) fn host_uniform_slots_sized(
+    ctx: &Arc<GpuContext>,
+    label: &str,
+    size: u64,
+    slots: usize,
+) -> Vec<GpuBuffer> {
+    (0..slots)
         .map(|slot| ctx.create_host_buffer(&format!("{label} {slot}"), size))
         .collect()
 }

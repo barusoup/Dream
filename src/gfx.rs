@@ -18,6 +18,7 @@ mod clouds;
 mod draw;
 mod fog;
 mod frame;
+mod framegen;
 mod hiz;
 mod indirect;
 mod lights;
@@ -294,6 +295,15 @@ pub struct Renderer {
     /// frame-warped frame (warp dispatch, blit, UI, present pass), recorded
     /// before the latch and submitted after it. Idle on the non-warp path.
     cmd_late: Vec<vk::CommandBuffer>,
+    /// Per-slot copy submission for frame-generation snapshots (its own
+    /// tiny submission so the scene half never waits the snapshot free).
+    cmd_copy: Vec<vk::CommandBuffer>,
+    /// Per-slot swapchain image acquired by the in-flight frame and not
+    /// yet presented. `reclaim_slot` presents it (transition only) when
+    /// a frame aborts, so an acquired image is never stranded in the
+    /// pool — a stranded image pins the old swapchain and can block
+    /// the next recreation indefinitely.
+    frame_images: Vec<Option<u32>>,
     /// Per-slot fence the scene half of a frame-warped frame signals when
     /// its GPU work is done; the CPU waits it before latching.
     scene_done: Vec<vk::Fence>,
@@ -304,8 +314,22 @@ pub struct Renderer {
     /// first warped frame and dropped when warp is turned off.
     frame_warp: Option<warp::FrameWarp>,
     /// Newest-camera source sampled at the latch point, when frame warp
-    /// has one.
-    view_latch: Option<Box<dyn crate::latency::ViewLatch>>,
+    /// has one. Shared with the frame-generation presenter thread (its
+    /// `latest_view` call is a short locked snapshot).
+    view_latch_shared: Arc<std::sync::Mutex<Option<Box<dyn crate::latency::ViewLatch>>>>,
+    /// Frame generation settings in effect; `None` (the default) keeps
+    /// the ordinary single-submission frame byte-for-byte.
+    frame_gen_settings: Option<crate::render::FrameGenSettings>,
+    /// Snapshot ring + presenter thread, created lazily on the first
+    /// frame-generation frame and dropped (joined) on resize/disable.
+    frame_gen: Option<framegen::PresenterHandle>,
+    /// `(slot, cycle)` whose copies were submitted but whose UI-layer
+    /// signal is still owed (reclaimed by `reclaim_slot` on abort).
+    fg_pending_ui: Option<(usize, u64)>,
+    /// Minimum swapchain images while frame generation is on (0 = usual).
+    fg_images: u32,
+    /// EMA of the real-frame interval for presenter pacing.
+    fg_real_dt: f32,
     image_available: Vec<vk::Semaphore>,
     /// One per SWAPCHAIN IMAGE (indexed by the acquired image index), not per
     /// frame slot: a presented image's semaphore stays referenced by the

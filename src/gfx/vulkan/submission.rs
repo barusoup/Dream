@@ -41,6 +41,23 @@ impl GpuContext {
         }
     }
 
+    /// `queue_submit2` twin of [`Self::try_submit_tracked`], for submits
+    /// carrying timeline-semaphore values (frame generation's snapshot
+    /// ring). Serial rules are identical: assigned only on success,
+    /// confirmed by the fence owner after the fence signals.
+    pub fn try_submit_tracked2(
+        &self,
+        submit: &vk::SubmitInfo2,
+        fence: vk::Fence,
+    ) -> Result<u64, vk::Result> {
+        let _queue = self.queue_lock.lock().unwrap();
+        unsafe {
+            self.device
+                .queue_submit2(self.queue, &[*submit], fence)
+                .map(|_| self.submitted_serial.fetch_add(1, Ordering::Relaxed) + 1)
+        }
+    }
+
     /// Convenience wrapper: panics on submit failure (used by one-shot and
     /// async work where a dead queue cannot be reported upstream).
     pub fn submit_tracked(&self, submit: &vk::SubmitInfo, fence: vk::Fence) -> u64 {
