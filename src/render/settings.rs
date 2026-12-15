@@ -344,8 +344,9 @@ pub enum PathTracingMode {
 /// is [`RayTracingSettings::distance`] when ray tracing is also configured,
 /// or its default when it is not. Secondary hits shade from the material
 /// factors stored at registration (base colour, roughness, metallic,
-/// emissive), with flat triangle normals; textures and normal maps are not
-/// sampled at secondary hits.
+/// emissive), with interpolated vertex normals where the mesh registered
+/// them and flat triangle normals otherwise; textures and normal maps are
+/// not sampled at secondary hits.
 ///
 /// Build from a preset ([`Self::medium`], [`Self::high`], [`Self::ultra`])
 /// or [`Default::default`] (medium), and assign the fields you change. The

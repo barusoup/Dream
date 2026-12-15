@@ -102,6 +102,14 @@ fn main() {
 {s}"
                 );
             }
+            // The reference path tracer's primary sky is the sky pass's sky,
+            // so it takes the atmosphere maths the same way.
+            if name == "pt_reference.wgsl" {
+                s = format!(
+                    "{atmo_common}
+{s}"
+                );
+            }
             if name.starts_with("fog_") && name != "fog_common.wgsl" {
                 s = format!(
                     "{fog_common}

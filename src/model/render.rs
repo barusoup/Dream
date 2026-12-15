@@ -280,7 +280,8 @@ impl ModelGpu {
                     .materials
                     .get(mesh.material)
                     .filter(|m| m.alpha_mode != super::AlphaMode::Blend)?;
-                let vertex_count = self.model.meshes.get(i)?.positions.len() as u32;
+                let cpu_mesh = self.model.meshes.get(i)?;
+                let vertex_count = cpu_mesh.positions.len() as u32;
                 let mat = crate::gfx::RtMaterial {
                     base_color: [
                         material.base_color[0],
@@ -295,14 +296,31 @@ impl ModelGpu {
                     ],
                     metallic: material.metallic_factor,
                 };
-                scene.add_mesh(
-                    &mesh.vertices,
-                    std::mem::size_of::<ModelVertex>() as u32,
-                    vertex_count,
-                    &mesh.indices,
-                    mesh.index_count,
-                    mat,
-                )
+                // Supply the CPU normals/indices when the mesh has them,
+                // so secondary ray hits shade with interpolated normals.
+                if cpu_mesh.normals.len() as u32 == vertex_count
+                    && cpu_mesh.indices.len() as u32 == mesh.index_count
+                {
+                    scene.add_mesh_with_normals(
+                        &mesh.vertices,
+                        std::mem::size_of::<ModelVertex>() as u32,
+                        vertex_count,
+                        &mesh.indices,
+                        mesh.index_count,
+                        mat,
+                        &cpu_mesh.normals,
+                        &cpu_mesh.indices,
+                    )
+                } else {
+                    scene.add_mesh(
+                        &mesh.vertices,
+                        std::mem::size_of::<ModelVertex>() as u32,
+                        vertex_count,
+                        &mesh.indices,
+                        mesh.index_count,
+                        mat,
+                    )
+                }
             })
             .collect()
     }
