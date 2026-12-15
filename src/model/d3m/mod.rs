@@ -1,4 +1,8 @@
-//! `.d3m` (Dream 3D Model): Dream's native model format.
+//! `.d3m`, Dream 3D Model (Alpha): Dream's native model format.
+//!
+//! Alpha: the layout may still change incompatibly before it is declared
+//! stable, and there is no reader for earlier layouts. Keep source assets
+//! and re-export them when it changes.
 //!
 //! One self-contained file holds a whole [`Model`]: meshes, materials,
 //! textures, the node tree, skins and animation clips. It is built to load

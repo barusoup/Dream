@@ -21,7 +21,7 @@ cargo run --release --bin dream_study            # headless integration check
 cargo test --all-targets
 ```
 
-Contributor conventions: [`AGENTS.md`](AGENTS.md). 3D assets use Dream's own [`.d3m`](docs/d3m.md) format (GPU-ready BC7 textures, quantised meshes, about ten times faster to load than glTF); `cargo run --release --bin d3m_convert -- model.glb model.d3m` converts glTF/GLB. BedFrame guide: [`docs/bedframe-cookbook.md`](docs/bedframe-cookbook.md). Runtime media (FFmpeg stills, video and audio) lives in the separate [`dream-media`](https://github.com/barusoup/dream-media) crate; Dream does not depend on it.
+Contributor conventions: [`AGENTS.md`](AGENTS.md). 3D assets use Dream's own format, [Dream 3D Model (Alpha)](docs/d3m.md) (`.d3m`: GPU-ready BC7 textures, quantised meshes, about ten times faster to load than glTF); `cargo run --release --bin d3m_convert -- model.glb model.d3m` converts glTF/GLB. BedFrame guide: [`docs/bedframe-cookbook.md`](docs/bedframe-cookbook.md). Runtime media (FFmpeg stills, video and audio) lives in the separate [`dream-media`](https://github.com/barusoup/dream-media) crate; Dream does not depend on it.
 
 ## Upscaling, frame warp, frame generation and their licenses
 

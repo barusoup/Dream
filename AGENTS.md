@@ -53,7 +53,7 @@ the full suite is the final confirmation, not the edit loop.
 
 ## Models
 
-- `.d3m` (`dream::model::d3m`, `src/model/d3m/`, spec in `docs/d3m.md`) is the runtime model format: BC7 mip chains (`dream::texture::PreparedTexture`), quantised and cache-ordered meshes, CRC-checked sections. `Model::load_d3m` / `Model::to_d3m`; there is one version and no legacy reader.
+- `.d3m` (`dream::model::d3m`, `src/model/d3m/`, spec in `docs/d3m.md`) is the runtime model format, labelled Dream 3D Model (Alpha): BC7 mip chains (`dream::texture::PreparedTexture`), quantised and cache-ordered meshes, CRC-checked sections. `Model::load_d3m` / `Model::to_d3m`; there is one version and no legacy reader. While it is Alpha the layout may change; update `docs/d3m.md` and the tests with it rather than adding compatibility code.
 - Textures from `.d3m` may hold only `DecodedTexture::prepared` with empty `pixels`: read texels through `rgba8()` or `with_pixels()`, never index `pixels` directly.
 - Checks: `cargo test --lib d3m`, `cargo run --release --bin d3m_check` (GPU render vs the GLB, PSNR floors; PNGs in `target/d3m-check/`), `cargo run --release --bin d3m_convert -- in.glb --bench 9` (size, load time, memory, quantisation error).
 

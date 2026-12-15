@@ -1,6 +1,8 @@
-# `.d3m`: the Dream 3D Model format
+# `.d3m`: Dream 3D Model (Alpha)
 
-Status: version 1. Reader and writer in `dream::model::d3m`
+Status: **Alpha**, container version 1. The layout may still change
+incompatibly before the format is declared stable; there is no reader for
+earlier layouts, so re-export assets from their source when it does. Reader and writer in `dream::model::d3m`
 (`src/model/d3m/`): `Model::load_d3m`, `Model::load_d3m_file`,
 `Model::to_d3m` and `Model::save_d3m_file`. The `d3m_convert` tool converts
 glTF/GLB files, and `d3m_check` renders `.d3m` against the source on the GPU.
