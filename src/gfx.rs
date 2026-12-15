@@ -23,6 +23,7 @@ mod indirect;
 mod lights;
 mod linear_depth;
 mod pass_timer;
+pub(crate) mod path_trace;
 mod pipeline;
 mod post;
 pub mod present;
@@ -359,6 +360,9 @@ pub struct Renderer {
     indirect: Option<indirect::Indirect>,
     /// Screen-space reflection chain, present while reflections are enabled.
     reflection: Option<reflection::Reflection>,
+    /// Path-tracing passes, present while path tracing is enabled on a
+    /// ray-tracing device. Supersedes the indirect and reflection chains.
+    path_trace: Option<path_trace::PathTrace>,
     /// Physically based sky, present while the atmosphere setting is on.
     atmosphere: Option<atmosphere::Atmosphere>,
     /// Volumetric fog, present while the fog setting is on.

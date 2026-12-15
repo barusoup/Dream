@@ -799,7 +799,7 @@ fn build_blas(
 
 #[cfg(test)]
 mod tests {
-    use super::valid_transform;
+    use super::{MATERIAL_BYTES, RtMaterial, valid_transform};
     use glam::{Mat4, Vec3};
 
     #[test]
@@ -811,5 +811,29 @@ mod tests {
             f32::NAN
         ))));
         assert!(!valid_transform(Mat4::perspective_rh(1.0, 1.0, 0.1, 100.0)));
+    }
+
+    #[test]
+    fn path_trace_material_record_layout_matches_shaders() {
+        // The record the path-tracing shaders read: base rgb at 0, emissive
+        // rgb at 16, roughness/metallic in params at 32/36 (three vec4s).
+        assert_eq!(MATERIAL_BYTES, 48);
+        let mat = RtMaterial {
+            base_color: [0.25, 0.5, 0.75],
+            roughness: 0.3,
+            emissive: [1.0, 2.0, 3.0],
+            metallic: 0.9,
+        };
+        let bytes = mat.bytes();
+        let word = |offset: usize| {
+            f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+        };
+        assert_eq!([word(0), word(4), word(8)], [0.25, 0.5, 0.75]);
+        assert_eq!(word(12), 0.0);
+        assert_eq!([word(16), word(20), word(24)], [1.0, 2.0, 3.0]);
+        assert_eq!(word(28), 0.0);
+        assert_eq!(word(32), 0.3);
+        assert_eq!(word(36), 0.9);
+        assert_eq!([word(40), word(44)], [0.0, 0.0]);
     }
 }

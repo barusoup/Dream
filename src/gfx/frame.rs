@@ -115,9 +115,15 @@ impl Renderer {
         let Some(depth) = self.linear_depth.as_ref().and_then(|depth| depth.now()) else {
             return (None, 0);
         };
+        // While path tracing is active its outputs take the feedback
+        // bindings (the superseded chains hold no output).
+        let pt = self.path_trace.as_ref().filter(|pt| !pt.is_reference());
         let views = ScreenSpaceViews {
-            gi: self.indirect.as_ref().and_then(|chain| chain.output()),
-            reflection: self.reflection.as_ref().and_then(|chain| chain.output()),
+            gi: pt.and_then(|pt| pt.output_diffuse())
+                .or_else(|| self.indirect.as_ref().and_then(|chain| chain.output())),
+            reflection: pt.and_then(|pt| pt.output_specular()).or_else(|| {
+                self.reflection.as_ref().and_then(|chain| chain.output())
+            }),
             depth,
         };
         (Some(views), self.screen_generation)
@@ -299,6 +305,17 @@ impl Renderer {
     /// resolved history) when TAA runs, the FSR output when FSR runs, and
     /// otherwise the scene colour.
     fn blit_source(&self) -> (vk::Image, vk::ImageView) {
+        // The reference path tracer's accumulated mean replaces the
+        // forward-shaded frame (the scene pass still ran, for its depth
+        // and surface data and so reference needs no separate frame path).
+        if let Some(source) = self
+            .path_trace
+            .as_ref()
+            .filter(|pt| pt.is_reference())
+            .and_then(|pt| pt.reference_output())
+        {
+            return source;
+        }
         if let Some(taa) = self
             .taa
             .as_ref()

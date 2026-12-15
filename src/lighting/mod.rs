@@ -195,7 +195,8 @@ pub(crate) struct LightingFrame {
     /// z: local-light minimum luminance contribution for a shadow ray.
     pub rt_sun: [f32; 4],
     /// x: RT shadow origin normal bias (m), y: distance bias (per metre of
-    /// camera distance), z and w unused.
+    /// camera distance), z: real-time path tracing publishes the feedback
+    /// (1; the diffuse deposit then replaces the sky ambient term), w unused.
     pub rt_bias: [f32; 4],
 }
 

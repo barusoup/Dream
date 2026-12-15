@@ -28,7 +28,7 @@ impl Renderer {
                 || (rt.ambient
                     && (self.render_settings.ao.is_some() || self.render_settings.gi.is_some()))
                 || rt.shadows.is_some_and(|shadows| shadows.active())
-        });
+        }) || self.render_settings.path_tracing.is_some();
         let rt_build_recorded = scene_enabled && rt_active && self.rt_scene.is_some();
         if rt_build_recorded && let Some(rt_scene) = self.rt_scene.as_mut() {
             if self.ctx.timestamp_valid_bits() > 0 {

@@ -18,11 +18,22 @@ pub(super) fn build(frame: &mut Frame<'_>, renderer: &mut Renderer) {
     // screen space. Keep the mesh LOD chosen above; impostors never enter
     // the TLAS. Only static opaque geometry has a supported BLAS.
     let render_settings = renderer.render_settings();
+    // Path tracing registers instances too, using the ray-tracing
+    // registration radius (or its default when ray tracing is not also on).
     let rt_active = render_settings.ray_tracing.filter(|rt| {
         (rt.reflections && render_settings.reflections.is_some())
             || (rt.ambient && (render_settings.ao.is_some() || render_settings.gi.is_some()))
             || rt.shadows.is_some_and(|shadows| shadows.active())
     });
+    let rt_active = match (rt_active, render_settings.path_tracing) {
+        (Some(rt), _) => Some(rt),
+        (None, Some(_)) => Some(
+            render_settings
+                .ray_tracing
+                .unwrap_or_default(),
+        ),
+        (None, None) => None,
+    };
     if let Some(rt_settings) = rt_active
         && let Some(rt_scene) = renderer.ray_tracing_scene_mut()
     {

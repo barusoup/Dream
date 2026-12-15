@@ -56,6 +56,14 @@ pub struct RenderSettings {
     /// default, and in every preset) keeps the screen-space traces. Only takes
     /// effect where the device supports ray tracing; see [`RayTracingSettings`].
     pub ray_tracing: Option<RayTracingSettings>,
+    /// Multi-bounce path-traced indirect lighting. `None` (the default, and in
+    /// every preset) allocates nothing and dispatches nothing. When `Some`,
+    /// path tracing supersedes the ray-traced and screen-space AO, GI and
+    /// reflection passes (they are skipped, not run alongside); ray-traced
+    /// direct shadows, when configured, still shade direct light. Only takes
+    /// effect on devices that support ray tracing and with a registered
+    /// scene; see [`PathTracingSettings`].
+    pub path_tracing: Option<PathTracingSettings>,
 }
 
 impl Default for RenderSettings {
@@ -71,6 +79,7 @@ impl Default for RenderSettings {
             indirect_quality: IndirectQuality::default(),
             reflections: None,
             ray_tracing: None,
+            path_tracing: None,
             atmosphere: None,
             fog: None,
             clouds: None,
@@ -291,6 +300,190 @@ impl RtShadowSettings {
 }
 
 impl Default for RtShadowSettings {
+    fn default() -> Self {
+        Self::medium()
+    }
+}
+
+/// Which path-tracing estimator a frame runs; see [`PathTracingSettings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PathTracingMode {
+    /// Multi-bounce path-traced indirect light, denoised and fed into the
+    /// forward shading through the same feedback bindings the AO, GI and
+    /// reflection passes use. The default.
+    RealTime,
+    /// Progressive reference image: a full path tracer (primary visibility
+    /// included) accumulated while the camera and scene are unchanged,
+    /// tonemapped by the normal blit. Resets on camera or scene change, a
+    /// history reset, or a settings change. For look-dev and ground truth.
+    Reference {
+        /// Samples per pixel accumulated before accumulation stops, `1..=4096`
+        /// after sanitising. Each frame adds
+        /// [`PathTracingSettings::samples_per_pixel`] samples.
+        max_samples: u32,
+    },
+}
+
+/// Multi-bounce path-traced indirect lighting for high-end GPUs.
+///
+/// This is a separate concept from [`RayTracingSettings`] (one-bounce
+/// ray-query AO, GI and reflections). Path tracing traces fully recursive
+/// paths with next-event estimation at every bounce, for both diffuse and
+/// specular indirect light, and the result is denoised before the forward
+/// shading consumes it. Ambient occlusion comes from the paths themselves;
+/// no separate AO pass runs. When this is `Some`, it supersedes the AO, GI
+/// and reflection passes (screen-space and ray-traced alike): those chains
+/// are not allocated or dispatched. Ray-traced direct shadows from
+/// [`RayTracingSettings::shadows`], when configured, still shade direct
+/// light in the forward pass.
+///
+/// It takes effect only on devices that support ray tracing and only while
+/// the scene has registered instances (see [`crate::world::World`] or
+/// [`crate::gfx::Renderer::ray_tracing_scene_mut`]); the registration radius
+/// is [`RayTracingSettings::distance`] when ray tracing is also configured,
+/// or its default when it is not. Secondary hits shade from the material
+/// factors stored at registration (base colour, roughness, metallic,
+/// emissive), with flat triangle normals; textures and normal maps are not
+/// sampled at secondary hits.
+///
+/// Build from a preset ([`Self::medium`], [`Self::high`], [`Self::ultra`])
+/// or [`Default::default`] (medium), and assign the fields you change. The
+/// struct is `#[non_exhaustive]`. Values are clamped by
+/// [`crate::gfx::Renderer::set_render_settings`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct PathTracingSettings {
+    /// Surface interactions per path, `1..=8`. Default `3`.
+    pub max_bounces: u32,
+    /// Path samples traced per working pixel per frame, `1..=8`. Default `1`.
+    pub samples_per_pixel: u32,
+    /// First bounce index (0-based) at which Russian roulette may terminate
+    /// a path, `0..=8`. At or after the last bounce it never triggers.
+    /// Default `2`.
+    pub russian_roulette_start: u32,
+    /// Longest path ray, in metres, clamped to `1..=2000`. Default `200.0`.
+    pub max_ray_distance: f32,
+    /// Maximum luminance of one indirect path sample before it is clamped,
+    /// `0..=64`; `0` disables the clamp. Default `8.0`.
+    pub firefly_clamp: f32,
+    /// Fraction of the render size at which real-time paths are traced,
+    /// `0.25..=1.0`, upsampled by the feedback gather. Ignored by
+    /// [`PathTracingMode::Reference`], which traces at render resolution.
+    /// Default `0.5`.
+    pub resolution_scale: f32,
+    /// Estimate direct light at every bounce (sun, plus local lights with
+    /// shadow rays) instead of only by BSDF-sampled continuation. Default
+    /// `true`.
+    pub next_event_estimation: bool,
+    /// Local lights sampled per path vertex, `1..=8`, chosen uniformly from
+    /// all set lights and reweighted. Default `1`.
+    pub light_samples: u32,
+    /// Emissive materials contribute when a path hits them. Default `true`.
+    pub emissive_surfaces: bool,
+    /// Temporal history weight of the denoiser, `0..=0.98`: higher keeps
+    /// more history (smoother, slower to react). Default `0.9`.
+    pub temporal_blend: f32,
+    /// À-trous spatial filter iterations (3x3 kernel, doubling step),
+    /// `0..=5`. Default `2`.
+    pub spatial_passes: u32,
+    /// Denoise the specular estimate with the same temporal and spatial
+    /// filters as the diffuse. Default `true`.
+    pub denoise_specular: bool,
+    /// Which estimator runs. Default [`PathTracingMode::RealTime`].
+    pub mode: PathTracingMode,
+}
+
+impl PathTracingSettings {
+    /// Balanced preset: 3 bounces, 1 sample, half-resolution tracing,
+    /// 2 spatial passes. The default.
+    pub fn medium() -> Self {
+        Self {
+            max_bounces: 3,
+            samples_per_pixel: 1,
+            russian_roulette_start: 2,
+            max_ray_distance: 200.0,
+            firefly_clamp: 8.0,
+            resolution_scale: 0.5,
+            next_event_estimation: true,
+            light_samples: 1,
+            emissive_surfaces: true,
+            temporal_blend: 0.9,
+            spatial_passes: 2,
+            denoise_specular: true,
+            mode: PathTracingMode::RealTime,
+        }
+    }
+
+    /// Sharper preset: 5 bounces, 2 samples, three-quarter-resolution
+    /// tracing, 2 local lights per vertex, 3 spatial passes.
+    pub fn high() -> Self {
+        Self {
+            max_bounces: 5,
+            samples_per_pixel: 2,
+            russian_roulette_start: 3,
+            max_ray_distance: 300.0,
+            resolution_scale: 0.75,
+            light_samples: 2,
+            temporal_blend: 0.92,
+            spatial_passes: 3,
+            ..Self::medium()
+        }
+    }
+
+    /// Highest preset: 8 bounces, 4 samples, full-resolution tracing,
+    /// 4 local lights per vertex, 4 spatial passes. For top-end GPUs, or
+    /// with FSR upscaling below native display resolution.
+    pub fn ultra() -> Self {
+        Self {
+            max_bounces: 8,
+            samples_per_pixel: 4,
+            russian_roulette_start: 4,
+            max_ray_distance: 500.0,
+            firefly_clamp: 16.0,
+            resolution_scale: 1.0,
+            light_samples: 4,
+            temporal_blend: 0.95,
+            spatial_passes: 4,
+            ..Self::high()
+        }
+    }
+
+    /// Copy with every field clamped to its documented range.
+    pub(crate) fn sanitised(&self) -> Self {
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let default = Self::default();
+        Self {
+            max_bounces: self.max_bounces.clamp(1, 8),
+            samples_per_pixel: self.samples_per_pixel.clamp(1, 8),
+            russian_roulette_start: self.russian_roulette_start.min(8),
+            max_ray_distance: finite(self.max_ray_distance, default.max_ray_distance)
+                .clamp(1.0, 2000.0),
+            firefly_clamp: finite(self.firefly_clamp, default.firefly_clamp).clamp(0.0, 64.0),
+            resolution_scale: finite(self.resolution_scale, default.resolution_scale)
+                .clamp(0.25, 1.0),
+            next_event_estimation: self.next_event_estimation,
+            light_samples: self.light_samples.clamp(1, 8),
+            emissive_surfaces: self.emissive_surfaces,
+            temporal_blend: finite(self.temporal_blend, default.temporal_blend).clamp(0.0, 0.98),
+            spatial_passes: self.spatial_passes.min(5),
+            denoise_specular: self.denoise_specular,
+            mode: match self.mode {
+                PathTracingMode::RealTime => PathTracingMode::RealTime,
+                PathTracingMode::Reference { max_samples } => PathTracingMode::Reference {
+                    max_samples: max_samples.clamp(1, 4096),
+                },
+            },
+        }
+    }
+
+    /// Whether the progressive reference estimator runs.
+    pub(crate) fn is_reference(&self) -> bool {
+        matches!(self.mode, PathTracingMode::Reference { .. })
+    }
+}
+
+impl Default for PathTracingSettings {
     fn default() -> Self {
         Self::medium()
     }
@@ -842,6 +1035,7 @@ impl RenderSettings {
             clouds: self.clouds.as_ref().map(CloudSettings::sanitised),
             occlusion: self.occlusion.as_ref().map(OcclusionSettings::sanitised),
             ray_tracing: self.ray_tracing.as_ref().map(RayTracingSettings::sanitised),
+            path_tracing: self.path_tracing.as_ref().map(PathTracingSettings::sanitised),
         }
     }
 }
@@ -1147,6 +1341,73 @@ mod tests {
         assert_eq!(settings.indirect_quality, IndirectQuality::medium());
         assert_eq!(AoSettings::default().radius, 1.5);
         assert_eq!(GiSettings::default().radius, 6.0);
+    }
+
+    #[test]
+    fn path_trace_settings_default_off_and_sanitise_clamp() {
+        assert!(RenderSettings::default().path_tracing.is_none());
+        assert!(RenderSettings::low().path_tracing.is_none());
+        assert!(RenderSettings::ultra().path_tracing.is_none());
+        let defaults = PathTracingSettings::default();
+        assert_eq!(defaults, PathTracingSettings::medium());
+        assert_eq!(
+            (defaults.max_bounces, defaults.samples_per_pixel),
+            (3, 1)
+        );
+        assert_eq!(defaults.russian_roulette_start, 2);
+        assert_eq!(defaults.resolution_scale, 0.5);
+        assert!(defaults.next_event_estimation && defaults.emissive_surfaces);
+        assert_eq!(defaults.mode, PathTracingMode::RealTime);
+        assert!(!defaults.is_reference());
+        let wild = PathTracingSettings {
+            max_bounces: 99,
+            samples_per_pixel: 0,
+            russian_roulette_start: 99,
+            max_ray_distance: f32::NAN,
+            firefly_clamp: -2.0,
+            resolution_scale: 4.0,
+            light_samples: 0,
+            temporal_blend: 7.0,
+            spatial_passes: 99,
+            mode: PathTracingMode::Reference { max_samples: 0 },
+            ..PathTracingSettings::default()
+        }
+        .sanitised();
+        assert_eq!(wild.max_bounces, 8);
+        assert_eq!(wild.samples_per_pixel, 1);
+        assert_eq!(wild.russian_roulette_start, 8);
+        assert_eq!(wild.max_ray_distance, 200.0);
+        assert_eq!(wild.firefly_clamp, 0.0);
+        assert_eq!(wild.resolution_scale, 1.0);
+        assert_eq!(wild.light_samples, 1);
+        assert_eq!(wild.temporal_blend, 0.98);
+        assert_eq!(wild.spatial_passes, 5);
+        assert_eq!(
+            wild.mode,
+            PathTracingMode::Reference { max_samples: 1 }
+        );
+        assert!(wild.is_reference());
+        // Presets step up in cost and survive the sanitiser unchanged.
+        let (medium, high, ultra) = (
+            PathTracingSettings::medium(),
+            PathTracingSettings::high(),
+            PathTracingSettings::ultra(),
+        );
+        assert!(medium.max_bounces < high.max_bounces && high.max_bounces < ultra.max_bounces);
+        assert!(medium.samples_per_pixel < ultra.samples_per_pixel);
+        assert!(medium.resolution_scale < ultra.resolution_scale);
+        for preset in [medium, high, ultra] {
+            assert_eq!(preset.sanitised(), preset);
+        }
+        let mut settings = RenderSettings::default();
+        settings.path_tracing = Some(PathTracingSettings {
+            resolution_scale: 0.0,
+            ..PathTracingSettings::default()
+        });
+        assert_eq!(
+            settings.sanitised().path_tracing.unwrap().resolution_scale,
+            0.25
+        );
     }
 
     #[test]
