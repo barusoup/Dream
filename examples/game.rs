@@ -23,6 +23,8 @@
 //! (with screen-space fallback). `P` cycles the presets, `M` the AA mode,
 //! `T` pauses the sun, `F8` toggles frame warp (late latch from raw mouse
 //! input, started on first press; winit mouse motion stops while it runs).
+//! `C` cycles the cloud weather presets and `V` starts an eight-second timed
+//! transition to the next one.
 //! Presets reset the ray-tracing request to off.
 
 use dream::camera::Camera;
@@ -31,7 +33,7 @@ use dream::impostor::{BakeSettings, LodPolicy};
 use dream::latency::{MouseLookHandle, MouseLookLatch, MouseTotals, RawMouse};
 use dream::lighting::LightingEnv;
 use dream::model::{Material, Model, TexelFilter, TextureRef, Wrap, shapes};
-use dream::render::{FrameWarpSettings, RenderSettings};
+use dream::render::{CloudSettings, CloudWeatherTransition, FrameWarpSettings, RenderSettings};
 use dream::settings::AaMode;
 use dream::texture::DecodedTexture;
 use dream::ui::Color;
@@ -66,6 +68,19 @@ const FEATURE_NAMES: [&str; 8] = [
     "occlusion",
 ];
 const PRESETS: [&str; 5] = ["off", "low", "medium", "high", "ultra"];
+/// A cloud weather preset constructor.
+type CloudPresetFn = fn() -> CloudSettings;
+/// The cloud weather presets `C` cycles and `V` transitions between.
+const CLOUD_PRESETS: [(&str, CloudPresetFn); 8] = [
+    ("fair", CloudSettings::fair_weather),
+    ("congestus", CloudSettings::cumulus_congestus),
+    ("stratocumulus", CloudSettings::stratocumulus),
+    ("overcast", CloudSettings::overcast),
+    ("altocumulus", CloudSettings::altocumulus),
+    ("cirrus", CloudSettings::cirrus),
+    ("storm", CloudSettings::storm),
+    ("sea of clouds", CloudSettings::sea_of_clouds),
+];
 const FLY_KEYS: [KeyCode; 7] = [KeyW, KeyA, KeyS, KeyD, Space, ControlLeft, ShiftLeft];
 
 struct Game {
@@ -98,6 +113,10 @@ struct Game {
     look_handle: Option<MouseLookHandle>,
     /// Raw totals the camera pose has consumed (the latch adds the rest).
     consumed: MouseTotals,
+    /// Index into `CLOUD_PRESETS` (`C` cycles, `V` transitions to the next).
+    cloud_preset: usize,
+    /// Running fair-to-storm style weather blend, if any.
+    cloud_transition: Option<CloudWeatherTransition>,
 }
 
 impl Game {
@@ -122,6 +141,12 @@ impl Game {
             camera: Camera::default(),
             settings: {
                 let mut settings = preset_settings(preset);
+                // `--cloud-preset <name>` selects the starting weather preset.
+                if let Some(preset_fn) = arg("--cloud-preset")
+                    .and_then(|name| CLOUD_PRESETS.iter().find(|(n, _)| *n == name))
+                {
+                    settings.clouds = Some((preset_fn.1)());
+                }
                 // `--clouds off|low|medium|high` overrides the preset's clouds.
                 match arg("--clouds").as_deref() {
                     Some("off") => settings.clouds = None,
@@ -158,6 +183,10 @@ impl Game {
             raw_mouse: None,
             look_handle: None,
             consumed: MouseTotals::default(),
+            cloud_preset: arg("--cloud-preset")
+                .and_then(|name| CLOUD_PRESETS.iter().position(|(n, _)| *n == name))
+                .unwrap_or(0),
+            cloud_transition: None,
         }
     }
 
@@ -511,6 +540,14 @@ impl UiApp for Game {
                 if self.warp_on { "on" } else { "off" },
             ),
             features.join("  "),
+            format!(
+                "clouds {} (C)   weather transition {} (V)",
+                CLOUD_PRESETS[self.cloud_preset].0,
+                match &self.cloud_transition {
+                    Some(t) => format!("{:.0}%", t.progress() * 100.0),
+                    None => "idle".to_string(),
+                }
+            ),
             "WASD move | Mouse look | Click to capture | Esc to release".to_string(),
         ];
         ui.layout_root(
@@ -624,6 +661,40 @@ impl UiApp for Game {
         }
         if self.pressed(cx, KeyT) {
             self.sun_running = !self.sun_running;
+        }
+        if self.pressed(cx, KeyC) {
+            self.cloud_preset = (self.cloud_preset + 1) % CLOUD_PRESETS.len();
+            self.cloud_transition = None;
+            let mut clouds = (CLOUD_PRESETS[self.cloud_preset].1)();
+            if let Some(current) = &self.settings.clouds {
+                clouds.quality = current.quality;
+            }
+            self.settings.clouds = Some(clouds);
+            changed = true;
+        }
+        if self.pressed(cx, KeyV) {
+            self.cloud_preset = (self.cloud_preset + 1) % CLOUD_PRESETS.len();
+            let from = self
+                .settings
+                .clouds
+                .clone()
+                .unwrap_or_else(CloudSettings::fair_weather);
+            let mut to = (CLOUD_PRESETS[self.cloud_preset].1)();
+            to.quality = from.quality;
+            self.cloud_transition = Some(CloudWeatherTransition::new(from, to, 8.0));
+            changed = true;
+        }
+        if self.cloud_transition.is_some() {
+            let (clouds, done) = {
+                let transition = self.cloud_transition.as_mut().expect("transition");
+                let clouds = transition.advance(dt);
+                (clouds, transition.is_done())
+            };
+            if done {
+                self.cloud_transition = None;
+            }
+            self.settings.clouds = Some(clouds);
+            changed = true;
         }
         if self.pressed(cx, F8) {
             self.warp_on = !self.warp_on;
