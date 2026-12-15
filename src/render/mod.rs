@@ -339,23 +339,21 @@
 //! Clouds add to the post pass (the cloud shadow map is recorded before the
 //! scene pass). Measured by `scene_check`'s `clouds_timing` case (mean of the
 //! last 60 frames) on the development machine with TAA, ground camera on the
-//! horizon at 1280x720, after the layered-weather overhaul (best of several
-//! runs; the shared GPU varies by a few tenths of a millisecond between runs):
-//! 0.11 ms with clouds off, 0.68 ms with [`CloudQuality::Low`], 0.85 ms with
-//! `Medium` and 0.81 ms with `High`. Inside the layer at 1280x720: 0.12, 0.75,
-//! 0.91 and 0.84 ms. At 2560x1440 the horizon view measured 0.25 ms off and
-//! 1.6 to 2.1 ms with clouds on across the qualities; inside the layer 0.26 ms
-//! off and 2.2 to 2.8 ms with clouds on. Before the overhaul the same measures
-//! were 0.11, 0.40, 0.45 and 0.48 ms on the horizon at 720p (0.24 off, 0.83 to
-//! 1.02 ms on at 1440p): the layered weather roughly doubles the fair-weather
-//! cloud cost, because patchy coverage keeps more samples weighted (and light-
-//! marched) than the single dome layer did. That is the price of the new
-//! weather; `CloudQuality::Low` is the cheaper setting. Measure on an
-//! otherwise idle GPU: other GPU work inflates the full-resolution passes by
-//! several milliseconds. Per pass at 720p the march is 0.23 to 0.93 ms by
-//! quality and view, the resolve 0.05 to 0.15 ms, the panorama refresh about
-//! 0.02 ms and the cloud shadow map about 0.02 ms; at 1440p the march is
-//! roughly four times the 720p figure.
+//! horizon at 1280x720, fair weather, on an otherwise idle GPU:
+//! 0.11 ms with clouds off, 0.50 ms with [`CloudQuality::Low`], 0.52 ms with
+//! `Medium` and 0.56 ms with `High`. Inside the layer at 1280x720: 0.12, 1.0,
+//! 1.06 and 1.3 ms. At 2560x1440 the horizon view measured 0.24 ms off and
+//! 1.1 to 1.9 ms with clouds on across the qualities; inside the layer 0.26 ms
+//! off and 2.1 to 2.4 ms with clouds on. The single-layer renderer measured
+//! 0.11, 0.40, 0.45 and 0.48 ms on the same horizon view: the layers, weather
+//! texture and height-aware erosion cost about 16% more at `Medium`. Per pass
+//! at 720p `Medium` the march is 0.14 ms on the horizon and 0.26 ms inside,
+//! the resolve 0.1 to 0.3 ms, the cloud environment map 0.14 ms, the panorama
+//! refresh about 0.02 ms and the cloud shadow map under 0.01 ms; at 1440p the
+//! march is roughly four times the 720p figure. Each extra thick layer in view
+//! adds a march of its own; a sheet layer (thinner than 1500 m) costs one
+//! density sample per pixel. Other GPU work inflates the full-resolution
+//! passes, so measure on an idle GPU.
 //! The view cost scales with render size and view steps; the panorama and the
 //! shadow map are fixed-size.
 //!
@@ -368,22 +366,31 @@
 //! settings, and the march composites them in ray order, so the camera can sit
 //! below, between or above them: looking down on a low deck from an aircraft
 //! works, with the high layers above the camera composited behind it. A layer
-//! at coverage `0` is skipped and costs nothing. Thin layers (cirrus,
-//! altostratus decks) take a cheap few-sample march; thick layers take the
-//! quality budget. Sun shadowing and the light march account for every layer,
-//! so high decks dim the low ones (cloud-on-cloud shadows), and the cloud
-//! shadow map multiplies all layers.
+//! at coverage `0` is skipped and costs nothing. Layers thinner than 1500 m
+//! (cirrus, altostratus, thin altocumulus) render as a sheet: one density
+//! sample where the ray crosses the layer's mid-height, integrated over the
+//! path through the layer, which cannot streak at grazing angles. Thicker
+//! layers are marched with steps capped by both the quality budget and the
+//! layer's noise scale. Sun shadowing and the light march account for every
+//! layer, so high decks dim the low ones (cloud-on-cloud shadows), and the
+//! cloud shadow map multiplies all layers. Deep inside thick decks a diffuse
+//! transmission term carries the sunlight the scattering octaves lose, so an
+//! overcast base reads grey rather than sky-blue.
 //!
 //! The weather map decides where clouds are; the 3D noise only carves detail
-//! inside it. Per layer, a tileable 2D map in world XZ is generated on the GPU
-//! (coverage, cloud type, wetness, top variation), at the layer's
-//! `weather_scale`, drifting with `wind` and evolving with `evolution`;
-//! `weather_amount` sets how strongly it drives coverage and type against the
-//! layer defaults. Developers can instead supply their own RGBA map
-//! ([`CloudWeatherMap`]: R coverage, G type, B wetness, A top variation), or
-//! override regions with [`WeatherCell`]s — position, radius, falloff,
-//! coverage, type and density in world XZ. Move a cell each frame to roll a
-//! storm in; a coverage-`0` cell burns a clear patch.
+//! inside it. Per layer, a tileable 2D map in world XZ (coverage, cloud type,
+//! wetness, top variation) is read at the layer's `weather_scale`, drifting
+//! with `wind` and evolving with `evolution`; `weather_amount` sets how
+//! strongly it drives coverage and type against the layer defaults. Without a
+//! developer map the renderer uses [`CloudWeatherMap::procedural`], baked once
+//! on the CPU and read with one texture fetch per march sample, so the weather
+//! is exact at every sample. Developers can supply their own RGBA map
+//! ([`CloudWeatherMap`]: R coverage, G type, B wetness, A top variation; start
+//! from the procedural one and paint over it), or override regions with
+//! [`WeatherCell`]s — position, radius, falloff, coverage, type and density in
+//! world XZ. Cells reshape the marched layers; on sheet layers they only clear
+//! coverage, so a storm cell does not fill a cirrus sheet. Move a cell each
+//! frame to roll a storm in; a coverage-`0` cell burns a clear patch.
 //!
 //! Cloud type runs `0` (stratus) to `1` (cumulonimbus) — see [`CloudType`] for
 //! named values. The height profile blends by type: flat sheet, rooted dome,
