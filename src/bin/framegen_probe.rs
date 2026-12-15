@@ -5,7 +5,9 @@
 //! time for generated frames (from `Renderer::frame_generation_stats`).
 //!
 //! Run `cargo run --release --bin framegen_probe [-- --frames 240]
-//! [--preset medium] [--width 2560 --height 1440]`. The camera yaws
+//! [--preset medium] [--width 2560 --height 1440] [--visible]`. `--visible`
+//! shows the window, so FIFO paces with the display's vsync as in a game
+//! (a hidden window does not pace FIFO). The camera yaws
 //! continuously; the latch answers the yaw for the sample instant, so
 //! generated frames warp to a genuinely newer camera. Heavy sizes need
 //! free VRAM: measure alongside `nvidia-smi` and prefer the minimum or
@@ -20,7 +22,7 @@ use dream::lighting::{Lighting, LightingEnv};
 use dream::model::render::{ModelGpu, ModelRenderer};
 use dream::model::shapes;
 use dream::model::{Material, Model, ModelInstance};
-use dream::render::{FrameGenSettings, RenderSettings};
+use dream::render::{FrameGenSettings, FrameWarpSettings, RenderSettings};
 use dream::settings::{AaMode, Settings, UpscalePreset};
 use glam::{Mat4, Vec3};
 use std::sync::Arc;
@@ -118,10 +120,10 @@ fn run(loop_: &ActiveEventLoop) -> bool {
             .create_window(
                 Window::default_attributes()
                     .with_title("Dream FrameGen Probe")
-                    .with_visible(false)
+                    .with_visible(std::env::args().any(|a| a == "--visible"))
                     .with_inner_size(winit::dpi::PhysicalSize::new(width, height)),
             )
-            .expect("create hidden window"),
+            .expect("create probe window"),
     );
     let mut renderer = Renderer::new(
         Arc::clone(&window),
@@ -152,6 +154,18 @@ fn run(loop_: &ActiveEventLoop) -> bool {
     renderer.set_render_settings(settings);
     renderer.set_scene_time_scale(0.0);
     renderer.set_scene_time(10.0);
+    // --warp: frame-warp-only baseline rows (fg=off with F8 path on), so
+    // FG-on real rates compare against warp-only at the same settings.
+    if std::env::args().any(|a| a == "--warp") {
+        let mut warp = FrameWarpSettings::default();
+        if let Some(v) = std::env::var("FG_EXTRAP").ok().and_then(|v| v.parse().ok()) {
+            warp.object_extrapolation = v;
+        }
+        renderer.set_frame_warp(Some(warp));
+    }
+    // --real-fps-cap N: sleep the render loop to cap the real rate, so
+    // pacing is measurable below the refresh rate (60 -> 120/180 etc).
+    let real_cap: Option<f32> = arg("--real-fps-cap").and_then(|v| v.parse().ok());
 
     let start = Instant::now();
     let position = Vec3::new(0.0, 3.0, 14.0);
@@ -164,6 +178,52 @@ fn run(loop_: &ActiveEventLoop) -> bool {
     let frames: usize = arg("--frames")
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_FRAMES);
+
+    // --enable-cycles N: hammer enable/disable (presenter spawn/join,
+    // swapchain recreation) with a few frames each; must never crash.
+    if let Some(cycles) = arg("--enable-cycles").and_then(|v| v.parse::<usize>().ok()) {
+        for cycle in 0..cycles {
+            let mut s = FrameGenSettings::default();
+            s.multiplier = 2;
+            renderer.set_frame_generation(Some(s));
+            for _ in 0..15 {
+                let yaw = -std::f32::consts::FRAC_PI_2 + YAW_RATE * start.elapsed().as_secs_f32();
+                let mut camera = Camera::default();
+                camera.set_aspect(width as f32 / height as f32);
+                camera.position = position;
+                camera.set_look(yaw, PITCH);
+                let env = LightingEnv {
+                    cam_pos: position.extend(0.0).to_array(),
+                    ..LightingEnv::with_sun(2.2, 0.6, 3.0)
+                };
+                let frame = SceneFrame {
+                    camera: &camera,
+                    lighting: &lighting,
+                    env,
+                    scene_rect: None,
+                    ui: None,
+                };
+                match renderer.render_scene(&frame, |draw| {
+                    for object in objects.iter_mut() {
+                        models.draw_pbr(draw, &mut object.gpu, &object.instance, &lighting);
+                    }
+                    objects.len()
+                }) {
+                    Ok(_) => {}
+                    Err(dream::gfx::SurfaceError::Timeout) => continue,
+                    Err(dream::gfx::SurfaceError::Outdated) => {
+                        renderer.recreate_swapchain();
+                        continue;
+                    }
+                    Err(err) => panic!("enable cycle frame: {err:?}"),
+                }
+            }
+            renderer.set_frame_generation(None);
+            println!("enable cycle {cycle} ok");
+        }
+        println!("enable cycles {cycles} completed without crash");
+        return true;
+    }
 
     let mut rows: Vec<String> = Vec::new();
     for mode in [PresentMode::Fifo, PresentMode::Mailbox] {
@@ -183,7 +243,19 @@ fn run(loop_: &ActiveEventLoop) -> bool {
             let (mut warm, mut measured) = (0usize, 0usize);
             let loop_start = Instant::now();
             let mut first_measured_at: Option<Instant> = None;
+            let mut next_deadline = Instant::now();
+            let (mut ph_sum, mut ph_n) = ([0f64; 6], 0u64);
+            let (mut warp_ms, mut warp_n) = (0f64, 0u64);
             while warm < WARMUP || measured < frames {
+                if let Some(cap) = real_cap {
+                    next_deadline += Duration::from_secs_f32(1.0 / cap);
+                    let now = Instant::now();
+                    if next_deadline > now {
+                        std::thread::sleep(next_deadline - now);
+                    } else {
+                        next_deadline = now;
+                    }
+                }
                 let yaw = -std::f32::consts::FRAC_PI_2 + YAW_RATE * start.elapsed().as_secs_f32();
                 let mut camera = Camera::default();
                 camera.set_aspect(width as f32 / height as f32);
@@ -221,6 +293,22 @@ fn run(loop_: &ActiveEventLoop) -> bool {
                         first_measured_at = Some(Instant::now());
                     }
                     measured += 1;
+                    let ph = renderer.frame_phases();
+                    ph_sum[0] += ph.fence_wait_us as f64;
+                    ph_sum[1] += ph.acquire_us as f64;
+                    ph_sum[2] += ph.token_wait_us as f64;
+                    ph_sum[3] += ph.record_us as f64;
+                    ph_sum[4] += ph.submit_us as f64;
+                    ph_sum[5] += ph.present_us as f64;
+                    ph_n += 1;
+                    if let Some((_, ms)) = renderer
+                        .pass_gpu_ms()
+                        .iter()
+                        .find(|(label, _)| *label == "frame warp")
+                    {
+                        warp_ms += f64::from(*ms);
+                        warp_n += 1;
+                    }
                 }
             }
             let measured_span = first_measured_at
@@ -242,10 +330,18 @@ fn run(loop_: &ActiveEventLoop) -> bool {
             } else {
                 format!("{multiplier}x")
             };
+            let ph_mean = |i: usize| {
+                if ph_n > 0 {
+                    ph_sum[i] / ph_n as f64 / 1e3
+                } else {
+                    0.0
+                }
+            };
             rows.push(format!(
                 "{mode:?} fg={label} real_fps={:.1} presented_fps={:.1} gen_fps={:.1} \
                  interval_mean_ms={:.3} interval_std_ms={:.3} gen_cpu_ms={:.3} \
-                 gen_latch_present_ms={:.3} gen_gpu_ms={:.3} skipped={skipped} (real delta {real})",
+                 gen_latch_present_ms={:.3} gen_gpu_ms={:.3} skipped={skipped} (real delta {real}) \
+                 phases_ms fence={:.3} acquire={:.3} token={:.3} record={:.3} submit={:.3} present={:.3} warp_pass_ms={:.3}",
                 measured as f64 / secs,
                 (measured as u64 + generated) as f64 / secs,
                 generated as f64 / secs,
@@ -254,7 +350,15 @@ fn run(loop_: &ActiveEventLoop) -> bool {
                 after.generated_cpu_mean_ms,
                 after.generated_latch_to_present_mean_ms,
                 after.generated_gpu_mean_ms,
+                ph_mean(0),
+                ph_mean(1),
+                ph_mean(2),
+                ph_mean(3),
+                ph_mean(4),
+                ph_mean(5),
+                if warp_n > 0 { warp_ms / warp_n as f64 } else { 0.0 },
             ));
+            println!("{}", rows.last().expect("row just pushed"));
         }
     }
     for row in &rows {
