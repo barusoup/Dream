@@ -1573,7 +1573,7 @@ const CASES: &[Case] = &[
         time_origin: 0.0,
         look_up_deg: -12.0,
         eye_altitude: 3200.0,
-        sun: None,
+        sun: Some((SUN.0, 0.16)),
         time_step: 0.0,
     },
 ];
