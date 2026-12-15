@@ -95,7 +95,7 @@ impl Widget for Text<'_> {
         }
         Response::plain(rect, ui, u64::MAX, false)
     }
-    fn interact(self, ui: &mut Ui, _rect: Rect) -> (Response, PaintOp) {
+    fn interact(self, ui: &mut Ui, rect: Rect) -> (Response, PaintOp) {
         let mut st = ui.type_style(self.role);
         if let Some(c) = self.color {
             st.color = c;
@@ -108,9 +108,9 @@ impl Widget for Text<'_> {
             // rect's width: record it now so the height-for-width
             // measurement and the painted lines agree.
             let text = self.text;
-            return PaintOp::record(ui, _rect, move |ui| {
-                ui.label_wrapped(_rect, text, st);
-                Response::plain(_rect, ui, u64::MAX, false)
+            return PaintOp::record(ui, rect, move |ui| {
+                ui.label_wrapped(rect, text, st);
+                Response::plain(rect, ui, u64::MAX, false)
             });
         }
         let lo = ui.view.arena.len() as u32;

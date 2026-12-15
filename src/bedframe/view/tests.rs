@@ -100,25 +100,60 @@ fn view_layout_cache_hits_when_idle() {
     assert!(u.view_stats().cache_hits >= 1);
 }
 
+/// Lays out wrapped text in a column `width` wide with a button under it;
+/// returns the button's top, the glyphs' right edge and their line count.
+fn wrapped_text_in_column(width: f32) -> (f32, f32, usize) {
+    const TEXT: &str = "one two three four five six seven eight nine ten";
+    let mut u = ui();
+    let mut below = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut glyphs = Vec::new();
+    // The second frame reads the first frame's solved rects.
+    for _ in 0..2 {
+        u.begin(UiInput::default(), (400.0, 300.0));
+        u.layout_root(Rect::new(0.0, 0.0, width, 300.0), Style::column(), |ui| {
+            ui.add(Text::new(TEXT).wrap(true));
+            below = ui.add(Button::new("after")).rect;
+        });
+        let frame = u.end();
+        // Glyph quads: textured, no shape parameters, above the button.
+        glyphs = frame
+            .vertices
+            .iter()
+            .filter(|v| v.params == [0.0; 4] && v.uv != [0.0; 2] && v.pos[1] < below.y)
+            .map(|v| v.pos)
+            .collect();
+    }
+    let right = glyphs.iter().map(|p| p[0]).fold(0.0f32, f32::max);
+    let mut tops: Vec<i32> = glyphs
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|quad| quad.iter().map(|p| p[1]).fold(f32::MAX, f32::min) as i32)
+        .collect();
+    tops.sort_unstable();
+    tops.dedup_by(|a, b| (*a - *b).abs() < 6);
+    (below.y, right, tops.len())
+}
+
 #[test]
 fn view_text_wrap_height_follows_width() {
-    let mut u = ui();
-    // Frame 1: wide.
-    frame(&mut u, UiInput::default(), |ui| {
-        ui.add(Text::new("one two three four five six seven eight").wrap(true));
-    });
-    let wide = u.rect_of("x");
-    let _ = wide;
-    // Measure path: a 300px-wide wrap is shorter than a 60px wrap.
-    let mut u2 = ui();
-    u2.begin(UiInput::default(), (400.0, 300.0));
-    u2.layout_root(Rect::new(0.0, 0.0, 60.0, 300.0), Style::column(), |ui| {
-        ui.add(Text::new("one two three four five six seven eight").wrap(true));
-    });
-    u2.end();
-    let t = u2.rect_of("one two three four five six seven eight");
-    // wrapped text is taller than one line
-    assert!(t.is_some() || u2.view_stats().nodes >= 2);
+    let (wide_below, wide_right, wide_lines) = wrapped_text_in_column(400.0);
+    let (narrow_below, narrow_right, narrow_lines) = wrapped_text_in_column(70.0);
+    assert_eq!(wide_lines, 1, "fits on one line when wide");
+    assert!(
+        wide_right > 70.0,
+        "the line is wider than the narrow column"
+    );
+    assert!(narrow_lines >= 3, "{narrow_lines} lines at 70 px");
+    assert!(
+        narrow_right <= 70.5,
+        "glyphs stay inside the column: {narrow_right}"
+    );
+    // The sibling sits below every wrapped line: measurement matches paint.
+    assert!(
+        narrow_below > wide_below * (narrow_lines as f32 - 0.5),
+        "button at {narrow_below} after {narrow_lines} lines (one line: {wide_below})"
+    );
 }
 
 #[test]
