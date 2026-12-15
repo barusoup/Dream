@@ -1,4 +1,4 @@
-//! Models: glTF 2.0 loading, node hierarchy, skinning, instances.
+//! Models: glTF 2.0 and `.d3m` loading, node hierarchy, skinning, instances.
 //!
 //! A [`Model`] is pure CPU data (meshes, materials, nodes, skins, animation
 //! clips) and loads without a GPU, so it unit tests on its own. GPU upload
@@ -15,6 +15,7 @@ pub mod shapes;
 
 pub use anim::{AnimClip, Channel, Interpolation, Key, NodePose, PlayMode, Player, Target};
 
+mod d3m;
 mod gltf;
 mod instance;
 mod material;
