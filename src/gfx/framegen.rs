@@ -78,6 +78,9 @@ pub(super) struct SnapshotMeta {
     latch_time: Instant,
     real_dt_s: f32,
     has_ui: bool,
+    /// The real frame composed directly into its swapchain image (no
+    /// display image/present pass), so generated frames can too.
+    direct: bool,
     settings: FrameGenSettings,
     blit_pipeline: vk::Pipeline,
     present_pipeline: vk::Pipeline,
@@ -176,6 +179,9 @@ impl Drop for PresenterHandle {
         self.join();
         unsafe {
             let device = self.shared.ctx.device();
+            // The real-frame blend sets in this pool may still be
+            // referenced by queued late submissions; idle before freeing.
+            let _ = device.device_wait_idle();
             device.destroy_descriptor_pool(self.blend_pool, None);
         }
     }
@@ -372,6 +378,8 @@ struct GenLocal {
     /// Serials of this thread's main-queue submits (fallback queue only).
     serials: [Option<u64>; PRESENT_RING],
     query: u32,
+    /// EMA of latch-to-present duration (µs), fired early by pacing.
+    gen_latency_ema_us: f64,
 }
 
 fn slot_cycle(seq: u64) -> (usize, u64) {
@@ -484,6 +492,11 @@ impl GenShared {
             }
             prev = Some(*at);
         }
+        // Drop the enable ramp (first presents after the presenter
+        // starts, before the pacing EMA settles) from the statistics.
+        if intervals.len() > 32 {
+            intervals.drain(..16);
+        }
         let (mean, stddev) = if intervals.is_empty() {
             (0.0, 0.0)
         } else {
@@ -521,22 +534,22 @@ impl GenShared {
         let period_ms = self.ctx.timestamp_period() * 1e-6;
         let mut sum = 0f32;
         let mut n = 0u32;
-        // WITH_AVAILABILITY: (value, available) u64 pairs per query.
-        let mut results = [0u64; 4];
+        // TYPE_64 only: one u64 per query, NOT_READY skips the pair.
+        let mut results = [0u64; 2];
         for pair in 0..QUERY_PAIRS {
             let got = unsafe {
                 device.get_query_pool_results(
                     self.query_pool,
                     pair * 2,
                     &mut results,
-                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+                    vk::QueryResultFlags::TYPE_64,
                 )
             };
-            if got.is_err() || results[1] == 0 || results[3] == 0 {
+            if got.is_err() {
                 continue;
             }
             if let Some(ticks) =
-                super::timing::elapsed_timestamp_ticks(results[0], results[2], bits)
+                super::timing::elapsed_timestamp_ticks(results[0], results[1], bits)
             {
                 let ms = ticks as f32 * period_ms;
                 if ms.is_finite() && ms > 0.0 && ms < 50.0 {
@@ -549,10 +562,29 @@ impl GenShared {
     }
 }
 
-/// Generate and present one frame from `meta`. Returns false when the
-/// frame was skipped (stats already updated); the caller still frees the
-/// snapshot exactly once.
-fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -> bool {
+/// Outcome of one generation attempt.
+#[derive(PartialEq)]
+enum GenOutcome {
+    /// Presented.
+    Presented,
+    /// Submitted (GPU work queued, snapshot reads included in the
+    /// submission) but the present call failed.
+    Submitted,
+    /// Never submitted; the caller must free the snapshot separately.
+    Skipped,
+}
+
+/// Generate and present one frame from `meta`. When `free_after`, the
+/// submission itself signals the slot's `free` timeline (GPU-side, at
+/// submission end) so the render thread's next copy waits GPU reads,
+/// not this thread's loop.
+fn generate_one(
+    shared: &GenShared,
+    meta: &SnapshotMeta,
+    local: &mut GenLocal,
+    free_after: bool,
+    latest_useful: Instant,
+) -> GenOutcome {
     let device = shared.ctx.device();
     let cpu_start = Instant::now();
     // Latch newest: this sample is the whole point of generating late.
@@ -568,19 +600,26 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
         .min(10.0);
     let extrapolate = meta.settings.extrapolation_factor(elapsed, meta.real_dt_s);
 
+    if latch_mark > latest_useful {
+        // Already past the slot this frame was meant to fill; presenting
+        // it now would space worse than skipping to the next snapshot.
+        shared.record_skip();
+        return GenOutcome::Skipped;
+    }
     let ring = local.ring;
     local.ring = (ring + 1) % PRESENT_RING;
     if !wait_fence(shared, shared.fences[ring]) {
         shared.record_skip();
-        return false;
+        return GenOutcome::Skipped;
     }
     if let Some(serial) = local.serials[ring].take() {
         shared.ctx.confirm_completed(serial);
     }
-    // Acquire with a short poll: a stepped-on real frame or a full
+    // Acquire with a short, polite poll: the render thread's acquire
+    // worker is the primary producer; a stepped-on real frame or a full
     // swapchain skips this generated frame instead of blocking pacing.
     let mut image_index: Option<u32> = None;
-    for _ in 0..8 {
+    for _ in 0..3 {
         if shared.shutdown.load(Ordering::Acquire) {
             break;
         }
@@ -604,7 +643,7 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
     }
     let Some(image_index) = image_index else {
         shared.record_skip();
-        return false;
+        return GenOutcome::Skipped;
     };
     let image_index_usize = image_index as usize;
     let swap_image = shared.images[image_index_usize];
@@ -628,7 +667,7 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
                 .is_err()
         {
             shared.record_skip();
-            return false;
+            return GenOutcome::Skipped;
         }
     }
     // Acquired images arrive in no defined layout for our purposes; the
@@ -693,12 +732,19 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
             }
         }
     }
-    // Blit the warped frame into the presenter display image.
+    // Blit the warped frame into the canvas: the swapchain image itself
+    // on the direct path (skips the display copy), else the presenter
+    // display image.
+    let (canvas_view, canvas_layout) = if meta.direct {
+        (swap_view, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+    } else {
+        (shared.display.view, vk::ImageLayout::GENERAL)
+    };
     {
         write_sampled(device, shared.blit_sets[ring], 0, warped_view);
         let color = attachment_in(
-            shared.display.view,
-            vk::ImageLayout::GENERAL,
+            canvas_view,
+            canvas_layout,
             vk::AttachmentLoadOp::DONT_CARE,
             [0.0, 0.0, 0.0, 1.0],
         );
@@ -767,8 +813,8 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
             );
             write_sampled(device, shared.blend_sets[ring], 0, snap.ui.view);
             let color = attachment_in(
-                shared.display.view,
-                vk::ImageLayout::GENERAL,
+                canvas_view,
+                canvas_layout,
                 vk::AttachmentLoadOp::LOAD,
                 [0.0, 0.0, 0.0, 1.0],
             );
@@ -816,8 +862,9 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
             device.cmd_end_rendering(cmd);
         }
     }
-    // Present pass: presenter display -> swapchain image.
-    {
+    // Present pass: presenter display -> swapchain image (indirect only;
+    // the direct path already blitted into the swapchain image).
+    if !meta.direct {
         let color = attachment_in(
             swap_view,
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
@@ -885,7 +932,7 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
         );
         if device.end_command_buffer(cmd).is_err() {
             shared.record_skip();
-            return false;
+            return GenOutcome::Skipped;
         }
     }
     let waits = [
@@ -905,11 +952,22 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
             .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
             .device_index(0),
     ];
-    let signals = [vk::SemaphoreSubmitInfo::default()
-        .semaphore(shared.render_finished[image_index_usize])
-        .value(0)
-        .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
-        .device_index(0)];
+    let mut signals = vec![
+        vk::SemaphoreSubmitInfo::default()
+            .semaphore(shared.render_finished[image_index_usize])
+            .value(0)
+            .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+            .device_index(0),
+    ];
+    if free_after {
+        signals.push(
+            vk::SemaphoreSubmitInfo::default()
+                .semaphore(shared.ring.free[meta.slot])
+                .value(meta.cycle)
+                .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                .device_index(0),
+        );
+    }
     let infos = [vk::CommandBufferSubmitInfo::default()
         .command_buffer(cmd)
         .device_mask(0)];
@@ -919,7 +977,7 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
         .signal_semaphore_infos(&signals);
     if !submit_presenter(shared, local, ring, &submit, shared.fences[ring]) {
         shared.record_skip();
-        return false;
+        return GenOutcome::Skipped;
     }
     let cpu_us = cpu_start.elapsed().as_secs_f64() * 1e6;
     let wait_sems = [shared.render_finished[image_index_usize]];
@@ -949,15 +1007,18 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
     };
     if presented.is_err() {
         shared.record_skip();
-        return false;
+        return GenOutcome::Submitted;
     }
     let latch_us = latch_mark.elapsed().as_secs_f64() * 1e6;
     shared.record_present(true, cpu_us, latch_us);
-    true
+    GenOutcome::Presented
 }
 
 /// Sleep until `target` unless shut down or a newer snapshot than `seq`
 /// is published. Returns true when the target time was reached current.
+/// The last 1 ms spin: condvar wake latency on Windows is coarser
+/// than the sub-millisecond pacing generated frames need at high
+/// multipliers (the presenter also raises the timer resolution).
 fn wait_until(shared: &GenShared, target: Instant, seq: u64) -> bool {
     let mut state = shared.state.lock().unwrap();
     loop {
@@ -971,16 +1032,60 @@ fn wait_until(shared: &GenShared, target: Instant, seq: u64) -> bool {
         if now >= target {
             return true;
         }
-        let (guard, _) = shared.cvar.wait_timeout(state, target - now).unwrap();
+        let remaining = target - now;
+        if remaining <= Duration::from_millis(1) {
+            drop(state);
+            while Instant::now() < target {
+                std::hint::spin_loop();
+                if shared.shutdown.load(Ordering::Acquire) {
+                    return false;
+                }
+            }
+            return !shared
+                .state
+                .lock()
+                .unwrap()
+                .latest
+                .as_ref()
+                .is_some_and(|m| m.seq > seq);
+        }
+        let (guard, _) = shared
+            .cvar
+            .wait_timeout(state, remaining - Duration::from_millis(1))
+            .unwrap();
         state = guard;
     }
 }
 
+/// Raise the Windows timer resolution to 1 ms for the presenter's
+/// lifetime: the default 15.6 ms granularity would let pacing wakes
+/// overshoot their targets by several milliseconds (past the
+/// stale-generation tolerance), while generated-frame spacing needs
+/// sub-millisecond wakes. No-op off Windows.
 fn presenter_loop(shared: Arc<GenShared>) {
+    #[cfg(windows)]
+    {
+        #[link(name = "winmm")]
+        unsafe extern "C" {
+            fn timeBeginPeriod(period_ms: u32) -> u32;
+            fn timeEndPeriod(period_ms: u32) -> u32;
+        }
+        let begun = unsafe { timeBeginPeriod(1) == 0 };
+        presenter_loop_inner(shared);
+        if begun {
+            unsafe { timeEndPeriod(1) };
+        }
+    }
+    #[cfg(not(windows))]
+    presenter_loop_inner(shared);
+}
+
+fn presenter_loop_inner(shared: Arc<GenShared>) {
     let mut local = GenLocal {
         ring: 0,
         serials: [None; PRESENT_RING],
         query: 0,
+        gen_latency_ema_us: 250.0,
     };
     let mut last_done: Option<u64> = None;
     loop {
@@ -1007,14 +1112,29 @@ fn presenter_loop(shared: Arc<GenShared>) {
         let generated = meta.settings.generated_per_real(meta.real_dt_s);
         let offsets = meta.settings.schedule_offsets(meta.real_dt_s, generated);
         let mut freed = false;
-        for offset in &offsets {
-            let target = meta.latch_time + Duration::from_secs_f32(*offset);
+        for (index, offset) in offsets.iter().enumerate() {
+            // Fire early by the measured generate latency so the present
+            // lands on the target, not after it.
+            let target = meta.latch_time + Duration::from_secs_f32(*offset)
+                - Duration::from_micros(local.gen_latency_ema_us as u64);
             if !wait_until(&shared, target, meta.seq) {
                 signal_free(&shared, meta.seq);
                 freed = true;
                 break;
             }
-            generate_one(&shared, &meta, &mut local);
+            let free_after = index + 1 == offsets.len();
+            let latest_useful = meta.latch_time
+                + Duration::from_secs_f32(*offset)
+                + Duration::from_secs_f32(meta.real_dt_s * 0.25);
+            let gen_start = Instant::now();
+            let outcome = generate_one(&shared, &meta, &mut local, free_after, latest_useful);
+            if outcome == GenOutcome::Presented {
+                let us = gen_start.elapsed().as_secs_f64() * 1e6;
+                local.gen_latency_ema_us = local.gen_latency_ema_us * 0.8 + us * 0.2;
+            }
+            if free_after && outcome != GenOutcome::Skipped {
+                freed = true;
+            }
         }
         if !freed {
             signal_free(&shared, meta.seq);
@@ -1449,6 +1569,7 @@ impl Renderer {
             latch_time: Instant::now(),
             real_dt_s: real_dt_s.clamp(0.001, 0.1),
             has_ui,
+            direct: record.direct,
             settings,
             blit_pipeline: self.blit_pipeline.expect("blit ensured for fg frame"),
             present_pipeline: self.present_pipeline.expect("present ensured for fg frame"),
