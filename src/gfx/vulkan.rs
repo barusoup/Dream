@@ -6,6 +6,7 @@
 //! beyond compiling WGSL to SPIR-V.
 
 use crate::gfx::shader;
+use ash::vk::Handle as _;
 use ash::{Entry, Instance, khr, vk};
 use gpu_allocator::vulkan::{Allocation, Allocator, AllocatorCreateDesc};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -50,6 +51,16 @@ pub struct GpuContext {
     physical_device: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
+    /// Second queue from the same family for the frame-generation
+    /// presenter thread, created only when the family offers one. The
+    /// presenter never waits behind scene submissions on `queue`.
+    presenter_queue: Option<vk::Queue>,
+    /// Serializes submissions on `presenter_queue` (external sync is per
+    /// queue; this lock mirrors `queue_lock` for the second queue).
+    pub presenter_queue_lock: Mutex<()>,
+    /// Timeline semaphores were supported and enabled at device creation
+    /// (frame generation synchronises its snapshot ring with them).
+    timeline_semaphores: bool,
     queue_family: u32,
     surface: vk::SurfaceKHR,
     surface_loader: khr::surface::Instance,
@@ -197,6 +208,8 @@ struct DeviceParts {
     physical_device: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
+    presenter_queue: Option<vk::Queue>,
+    timeline_semaphores: bool,
     queue_family: u32,
     transient_pool: vk::CommandPool,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
@@ -374,11 +387,27 @@ impl GpuContext {
         if rt_available {
             device_ext_names.extend(RT_DEVICE_EXTENSIONS.iter().map(|name| name.as_ptr()));
         }
-        let priorities = [1.0_f32];
+        // A second queue for the frame-generation presenter, only when
+        // the family offers one. The presenter gets the higher priority
+        // so a generated frame is not starved behind scene work; the
+        // main queue keeps enough priority to stay responsive.
+        let family_props_early =
+            unsafe { instance.get_physical_device_queue_family_properties(physical_device) }
+                [queue_family as usize];
+        let two_queues = family_props_early.queue_count >= 2;
+        let priorities: &[f32] = if two_queues { &[0.4, 1.0] } else { &[1.0] };
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
-            .queue_priorities(&priorities);
+            .queue_priorities(priorities);
         let queue_infos = [queue_info];
+        // Timeline semaphores (frame generation's snapshot ring) are a
+        // Vulkan 1.2 feature: enable when the adapter offers them.
+        let timeline_supported = {
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12);
+            unsafe { instance.get_physical_device_features2(physical_device, &mut feats2) };
+            f12.timeline_semaphore == vk::TRUE
+        };
         // Anisotropy is opt-in per sampler (texture::SamplerDesc); enable the
         // feature only when the adapter supports it so those samplers are
         // valid to create.
@@ -405,15 +434,17 @@ impl GpuContext {
         let mut rt_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
         let mut rt_position = vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR::default()
             .ray_tracing_position_fetch(true);
+        features_12 = features_12
+            .timeline_semaphore(timeline_supported)
+            .buffer_device_address(rt_available);
         let mut device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&device_ext_names)
             .enabled_features(&base_features)
-            .push_next(&mut features_13);
+            .push_next(&mut features_13)
+            .push_next(&mut features_12);
         if rt_available {
-            features_12 = features_12.buffer_device_address(true);
             device_info = device_info
-                .push_next(&mut features_12)
                 .push_next(&mut rt_accel)
                 .push_next(&mut rt_query)
                 .push_next(&mut rt_position);
@@ -426,6 +457,9 @@ impl GpuContext {
         let shadow_format = pick_shadow_format(&instance, physical_device);
         crate::startup_trace::mark("vk shadow format");
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
+        let presenter_queue = two_queues
+            .then(|| unsafe { device.get_device_queue(queue_family, 1) })
+            .filter(|q| !q.is_null());
 
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
@@ -489,6 +523,8 @@ impl GpuContext {
             physical_device,
             device,
             queue,
+            presenter_queue,
+            timeline_semaphores: timeline_supported,
             queue_family,
             transient_pool,
             memory_properties,
@@ -519,6 +555,8 @@ impl GpuContext {
             physical_device,
             device,
             queue,
+            presenter_queue,
+            timeline_semaphores: timeline_supported,
             queue_family,
             transient_pool,
             memory_properties,
@@ -552,6 +590,9 @@ impl GpuContext {
             physical_device,
             device,
             queue,
+            presenter_queue,
+            presenter_queue_lock: Mutex::new(()),
+            timeline_semaphores: timeline_supported,
             queue_family,
             surface,
             surface_loader,
@@ -706,6 +747,18 @@ impl GpuContext {
 
     pub fn queue(&self) -> vk::Queue {
         self.queue
+    }
+
+    /// The presenter queue (frame generation), when the queue family
+    /// offered a second queue at device creation.
+    pub fn presenter_queue(&self) -> Option<vk::Queue> {
+        self.presenter_queue
+    }
+
+    /// Whether timeline semaphores are supported and were enabled at
+    /// device creation.
+    pub fn timeline_semaphores_supported(&self) -> bool {
+        self.timeline_semaphores
     }
 
     /// Capability flags of the single device queue (GRAPHICS+PRESENT always;

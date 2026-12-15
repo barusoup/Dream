@@ -25,7 +25,7 @@ pub(super) struct BlitPush {
 }
 
 impl BlitPush {
-    fn from_settings(settings: &crate::render::RenderSettings) -> Self {
+    pub(super) fn from_settings(settings: &crate::render::RenderSettings) -> Self {
         let tonemap = match settings.tonemap {
             Tonemap::None => 0,
             Tonemap::Aces => 1,
@@ -95,6 +95,14 @@ pub(super) struct FrameRecord {
     /// (warp on, latch set and answering, scene enabled). The swapchain
     /// transition is then deferred to the late command buffer.
     pub(super) warp_path: bool,
+    /// Frame generation chose its split path at begin (settings on,
+    /// latch answering, timeline semaphores available). The swapchain
+    /// transition is deferred exactly as on the warp path.
+    pub(super) fg_path: bool,
+    /// Reserved snapshot slot/cycle for this frame (frame generation).
+    pub(super) fg_slot: usize,
+    pub(super) fg_cycle: u64,
+    pub(super) fg_seq: u64,
     /// The rendered camera's unjittered projection (view-projection times
     /// inverse view), for composing the latched view-projection.
     pub(super) projection: glam::Mat4,
@@ -268,6 +276,31 @@ impl Renderer {
         let device = self.ctx.device().clone();
         if unsafe { device.reset_fences(&[self.in_flight[frame]]) }.is_err() {
             return; // device lost; nothing here can be salvaged
+        }
+        // Frame generation aborted after its copies were submitted owes
+        // the UI timeline signal, or the presenter would wait it forever.
+        if let Some((slot, cycle)) = self.fg_pending_ui.take()
+            && let Some(handle) = &self.frame_gen
+        {
+            let waits = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.image_available[frame])
+                .value(0)
+                .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .device_index(0)];
+            let signals = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(handle.shared.ring.ui_ready[slot])
+                .value(cycle)
+                .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                .device_index(0)];
+            let submit = vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&waits)
+                .signal_semaphore_infos(&signals);
+            if let Ok(serial) = self.ctx.try_submit_tracked2(&submit, self.in_flight[frame]) {
+                self.frame_serials[frame] = serial;
+                self.scene_recorded[frame] = false;
+                self.occlusion_pending[frame] = None;
+            }
+            return;
         }
         let wait = [self.image_available[frame]];
         let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];

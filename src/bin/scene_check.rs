@@ -12,6 +12,8 @@
 mod clouds;
 #[path = "scene_check/env_map.rs"]
 mod env_map;
+#[path = "scene_check/frame_gen.rs"]
+mod frame_gen;
 #[path = "scene_check/frame_warp.rs"]
 mod frame_warp;
 #[path = "scene_check/ray_tracing.rs"]
@@ -3013,6 +3015,9 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
     if only == Some("frame_warp") {
         return frame_warp::run(&mut renderer, &mut models, &lighting, &ctx);
     }
+    if only == Some("frame_gen") {
+        return frame_gen::run(&mut renderer, &mut models, &lighting, &ctx);
+    }
     let mut objects = build_scene(&ctx);
     objects.push(blend_probe(&ctx, BlendProbe::Quad));
     objects.push(blend_probe(&ctx, BlendProbe::Sphere));
@@ -3620,6 +3625,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
     passed &= ray_tracing::run(&mut renderer, top_first);
     // Per-pixel view clouds: stability, fly-through, depth, shadows and timing.
     passed &= view_clouds::run(&mut renderer, &mut models, &lighting, &ctx, &window);
+    passed &= frame_gen::run(&mut renderer, &mut models, &lighting, &ctx);
     passed
 }
 
@@ -3654,6 +3660,7 @@ fn main() {
             "frame_warp",
             "pt",
             "pt_costs",
+            "frame_gen",
         ])
         .collect();
     let only = match args.iter().position(|arg| arg == "--only") {

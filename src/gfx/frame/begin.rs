@@ -155,12 +155,12 @@ impl Renderer {
         // a latch answering None keeps this frame's single submission. The
         // projection and the velocity-relative previous view-projection ride
         // along for the late params write.
-        let warp_path = scene_enabled
-            && self.frame_warp_settings.is_some()
-            && self
-                .view_latch
-                .as_mut()
-                .is_some_and(|latch| latch.latest_view().is_some());
+        let answering = scene_enabled && self.view_latch_answering();
+        let warp_path = answering && self.frame_warp_settings.is_some();
+        let fg_path = answering && self.frame_gen_settings.is_some() && self.frame_gen_supported();
+        // Both split paths defer the swapchain transition to the late
+        // command buffer.
+        let warp_path = warp_path || fg_path;
         let projection = curr_view_projection * camera.view().inverse();
         let prev_view_projection = if reset {
             curr_view_projection
@@ -230,6 +230,10 @@ impl Renderer {
             pulling: None,
             frame_id: 0,
             warp_path,
+            fg_path,
+            fg_slot: 0,
+            fg_cycle: 0,
+            fg_seq: 0,
             projection,
             prev_view_projection,
             scene_pass_begun: false,

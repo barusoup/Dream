@@ -34,9 +34,14 @@ impl Renderer {
             && record.scene_pass_begun
             && self.targets_ready
             && self.frame_warp_settings.is_some()
-            && self.view_latch.is_some();
-        if warp_final {
-            return self.compose_warp(record, ui);
+            && self.view_latch_set();
+        let fg_final = record.fg_path
+            && record.scene_enabled
+            && record.scene_pass_begun
+            && self.targets_ready
+            && self.frame_gen_settings.is_some();
+        if warp_final || fg_final {
+            return self.compose_split(record, ui, warp_final, fg_final);
         }
         let device = record.device.clone();
         let frame = record.frame;
@@ -47,7 +52,7 @@ impl Renderer {
             // blit, in this single submission.
             self.record_swapchain_transition(&device, cmd, record.swapchain_image);
         }
-        self.record_compose_tail(record, ui, cmd);
+        self.record_compose_tail(record, ui, cmd, false);
         let serial = unsafe {
             device
                 .end_command_buffer(cmd)
@@ -78,22 +83,35 @@ impl Renderer {
         self.present_and_bookkeep(record, serial)
     }
 
-    /// The frame-warp two-submission path: submit the recorded scene half,
+    /// The two-submission split path (frame warp and/or frame generation):
+    /// submit the recorded scene half,
     /// record the late half (head barrier, warp dispatch, swapchain
     /// transition, then the compose tail) before waiting, wait the scene
     /// fence, latch the newest camera, write the warp params and submit
     /// the late half behind the scene half.
-    fn compose_warp(
+    fn compose_split(
         &mut self,
         record: &mut FrameRecord,
         ui: Option<&crate::ui::draw::UiFrame>,
+        do_warp: bool,
+        do_fg_init: bool,
     ) -> Result<usize, SurfaceError> {
         let device = record.device.clone();
         let frame = record.frame;
         let image_index = record.image_index;
         let cmd = record.cmd;
         let cmd_b = self.cmd_late[frame];
-        let settings = self.frame_warp_settings.expect("warp path checked");
+        let settings = self.frame_warp_settings.unwrap_or_default();
+        let do_fg = do_fg_init && self.ensure_frame_gen_presenter();
+        let (_fg_seq, fg_slot, fg_cycle) = if do_fg {
+            let reserved = self.frame_gen_reserve_seq().expect("presenter ensured");
+            record.fg_seq = reserved.0;
+            record.fg_slot = reserved.1;
+            record.fg_cycle = reserved.2;
+            reserved
+        } else {
+            (0, 0, 0)
+        };
         // Warp resources at the blit-source size, rebuilt on size change
         // (the drop waits the GPU idle, so this precedes the scene submit).
         let color_size = if self.temporal && self.targets_ready {
@@ -101,10 +119,11 @@ impl Renderer {
         } else {
             record.render_size
         };
-        if self
-            .frame_warp
-            .as_ref()
-            .is_none_or(|warp| warp.size() != color_size)
+        if do_warp
+            && self
+                .frame_warp
+                .as_ref()
+                .is_none_or(|warp| warp.size() != color_size)
         {
             self.frame_warp = Some(FrameWarp::new(&self.ctx, color_size));
         }
@@ -139,6 +158,56 @@ impl Renderer {
                 .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?
         };
 
+        // Frame generation: the snapshot copies ride their own tiny
+        // submission queued behind the scene half (same queue, so the
+        // targets are complete when it runs). Only this submission
+        // waits the slot's previous `free`; the scene half never does,
+        // so a slow presenter cannot stall scene GPU work.
+        if do_fg {
+            let cmd_copy = self.cmd_copy[frame];
+            unsafe {
+                device
+                    .begin_command_buffer(
+                        cmd_copy,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                    .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+                self.record_snapshot_copy(
+                    cmd_copy,
+                    fg_slot,
+                    record.blit_source.0,
+                    color_size,
+                    record.render_size,
+                );
+                device
+                    .end_command_buffer(cmd_copy)
+                    .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+            }
+            let handle = self.frame_gen.as_ref().expect("presenter ensured");
+            let waits = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(handle.shared.ring.free[fg_slot])
+                .value(fg_cycle.saturating_sub(1))
+                .stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .device_index(0)];
+            let signals = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(handle.shared.ring.ready[fg_slot])
+                .value(fg_cycle)
+                .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                .device_index(0)];
+            let infos = [vk::CommandBufferSubmitInfo::default()
+                .command_buffer(cmd_copy)
+                .device_mask(0)];
+            let copy_submit = vk::SubmitInfo2::default()
+                .command_buffer_infos(&infos)
+                .wait_semaphore_infos(&waits)
+                .signal_semaphore_infos(&signals);
+            self.ctx
+                .try_submit_tracked2(&copy_submit, vk::Fence::null())
+                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+            self.fg_pending_ui = Some((fg_slot, fg_cycle));
+        }
+
         // Record the late half completely before waiting, so only the
         // uniform write remains after the latch.
         unsafe {
@@ -172,19 +241,21 @@ impl Renderer {
                 );
             }
         }
-        self.pass_timer.mark(&device, cmd_b, frame, "frame warp");
-        let warped = self
-            .frame_warp
-            .as_mut()
-            .expect("warp resources just ensured")
-            .record_dispatch(cmd_b, frame, &inputs);
-        record.blit_source = warped;
+        if do_warp {
+            self.pass_timer.mark(&device, cmd_b, frame, "frame warp");
+            let warped = self
+                .frame_warp
+                .as_mut()
+                .expect("warp resources just ensured")
+                .record_dispatch(cmd_b, frame, &inputs);
+            record.blit_source = warped;
+        }
         // The swapchain transition waits for `image_available`; recorded
         // after the warp so the warp runs while the image is still being
         // acquired (the dispatch's ALL_COMMANDS pre-barrier would otherwise
         // chain it behind that wait).
         self.record_swapchain_transition(&device, cmd_b, record.swapchain_image);
-        self.record_compose_tail(record, ui, cmd_b);
+        self.record_compose_tail(record, ui, cmd_b, do_fg);
         unsafe {
             device
                 .end_command_buffer(cmd_b)
@@ -196,63 +267,105 @@ impl Renderer {
         // timeout (or a latch answering None) latch immediately/show the
         // frame as rendered; the late buffer still queues behind the scene
         // half, so it reads the finished buffers either way.
-        let wait_start = Instant::now();
-        let waited = unsafe {
-            device.wait_for_fences(
-                &[self.scene_done[frame]],
-                true,
-                LATCH_WAIT_TIMEOUT.as_nanos() as u64,
-            )
+        let mut latch_mark = Instant::now();
+        if do_warp {
+            let wait_start = Instant::now();
+            let waited = unsafe {
+                device.wait_for_fences(
+                    &[self.scene_done[frame]],
+                    true,
+                    LATCH_WAIT_TIMEOUT.as_nanos() as u64,
+                )
+            }
+            .is_ok();
+            if waited {
+                self.ctx.confirm_completed(serial_a);
+            }
+            self.phases.latch_wait_us = wait_start.elapsed().as_secs_f32() * 1e6;
+            latch_mark = Instant::now();
+            let latched_view = self.view_latch_latest();
+            let latched = match latched_view {
+                Some(view) => record.projection * view,
+                None => record.curr_view_projection,
+            };
+            let cameras = WarpCameras {
+                rendered: record.curr_view_projection,
+                rendered_prev: record.prev_view_projection,
+                latched,
+                extrapolate: settings.object_extrapolation,
+                tint_generated: false,
+            };
+            self.frame_warp
+                .as_mut()
+                .expect("warp resources just ensured")
+                .write_params(frame, &cameras, &settings);
         }
-        .is_ok();
-        if waited {
-            self.ctx.confirm_completed(serial_a);
-        }
-        self.phases.latch_wait_us = wait_start.elapsed().as_secs_f32() * 1e6;
-        let latch_mark = Instant::now();
-        let latched_view = self
-            .view_latch
-            .as_mut()
-            .and_then(|latch| latch.latest_view());
-        let latched = match latched_view {
-            Some(view) => record.projection * view,
-            None => record.curr_view_projection,
-        };
-        let cameras = WarpCameras {
-            rendered: record.curr_view_projection,
-            rendered_prev: record.prev_view_projection,
-            latched,
-            extrapolate: 0.0,
-        };
-        self.frame_warp
-            .as_mut()
-            .expect("warp resources just ensured")
-            .write_params(frame, &cameras, &settings);
 
         let serial = {
-            let wait_semaphores = [self.image_available[frame]];
-            // Only COLOR_ATTACHMENT_OUTPUT: the warp reads offscreen targets
-            // from the scene half and must not wait for the image (the
-            // NVIDIA driver also faulted on an added COMPUTE_SHADER wait
-            // stage here).
-            let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-            let signal_semaphores = [self.render_finished[image_index as usize]];
-            let cmds = [cmd_b];
-            let submit = vk::SubmitInfo::default()
-                .wait_semaphores(&wait_semaphores)
-                .wait_dst_stage_mask(&wait_stages)
-                .command_buffers(&cmds)
-                .signal_semaphores(&signal_semaphores);
             let mark = Instant::now();
-            let serial = self
-                .ctx
-                .try_submit_tracked(&submit, self.in_flight[frame])
-                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+            let serial = if do_fg {
+                // Signals the UI-layer timeline as well as the usual
+                // per-image render-finished semaphore.
+                let handle = self.frame_gen.as_ref().expect("presenter ensured");
+                let waits = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.image_available[frame])
+                    .value(0)
+                    .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .device_index(0)];
+                let signals = [
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(self.render_finished[image_index as usize])
+                        .value(0)
+                        .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                        .device_index(0),
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(handle.shared.ring.ui_ready[fg_slot])
+                        .value(fg_cycle)
+                        .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                        .device_index(0),
+                ];
+                let infos = [vk::CommandBufferSubmitInfo::default()
+                    .command_buffer(cmd_b)
+                    .device_mask(0)];
+                let submit = vk::SubmitInfo2::default()
+                    .command_buffer_infos(&infos)
+                    .wait_semaphore_infos(&waits)
+                    .signal_semaphore_infos(&signals);
+                let serial = self
+                    .ctx
+                    .try_submit_tracked2(&submit, self.in_flight[frame])
+                    .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+                self.fg_pending_ui = None;
+                serial
+            } else {
+                let wait_semaphores = [self.image_available[frame]];
+                // Only COLOR_ATTACHMENT_OUTPUT: the warp reads offscreen targets
+                // from the scene half and must not wait for the image (the
+                // NVIDIA driver also faulted on an added COMPUTE_SHADER wait
+                // stage here).
+                let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+                let signal_semaphores = [self.render_finished[image_index as usize]];
+                let cmds = [cmd_b];
+                let submit = vk::SubmitInfo::default()
+                    .wait_semaphores(&wait_semaphores)
+                    .wait_dst_stage_mask(&wait_stages)
+                    .command_buffers(&cmds)
+                    .signal_semaphores(&signal_semaphores);
+                self.ctx
+                    .try_submit_tracked(&submit, self.in_flight[frame])
+                    .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?
+            };
             self.phases.submit_us = mark.elapsed().as_secs_f32() * 1e6;
             serial
         };
         self.phases.latch_to_submit_us = latch_mark.elapsed().as_secs_f32() * 1e6;
-        self.present_and_bookkeep(record, serial)
+        let result = self.present_and_bookkeep(record, serial);
+        if do_fg && result.is_ok() {
+            let dt = record.dt.clamp(0.001, 0.1);
+            self.fg_real_dt = self.fg_real_dt * 0.8 + dt * 0.2;
+            self.publish_frame_gen(record, color_size, self.fg_real_dt, ui.is_some());
+        }
+        result
     }
 
     /// The post-work end timestamp, the blit, the UI overlay and the
@@ -264,6 +377,7 @@ impl Renderer {
         record: &FrameRecord,
         ui: Option<&crate::ui::draw::UiFrame>,
         cmd: vk::CommandBuffer,
+        fg_ui: bool,
     ) {
         let device = record.device.clone();
         let frame = record.frame;
@@ -347,48 +461,82 @@ impl Renderer {
 
         // --- UI overlay (display resolution, over the target) ---
         if let Some(ui) = ui {
-            if scene_enabled && direct {
-                // The blit wrote the swapchain image that the UI pass loads
-                // in its own rendering scope; order the two explicitly.
-                let barrier = vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                    .dst_access_mask(
-                        vk::AccessFlags::COLOR_ATTACHMENT_READ
-                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    );
-                unsafe {
-                    device.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::DependencyFlags::empty(),
-                        std::slice::from_ref(&barrier),
-                        &[],
-                        &[],
-                    );
-                }
-            }
-            // The glass backdrop copies the target, so hand the UI the image behind the view. A
-            // direct frame whose swapchain cannot be blitted from passes null: the capture is skipped
-            // and glass shows its last backdrop.
-            let target_image = if !direct {
-                self.display.image
-            } else if self.swapchain.supports_transfer_src() {
-                swapchain_image
+            if fg_ui {
+                // Frame generation: render the UI into the snapshot's
+                // layer image (transparent clear) and composite it over
+                // the target; the presenter reuses the same layer.
+                let target_image = if !direct {
+                    self.display.image
+                } else if self.swapchain.supports_transfer_src() {
+                    swapchain_image
+                } else {
+                    vk::Image::null()
+                };
+                let ui_view = self
+                    .frame_gen_ui_view(record.fg_slot)
+                    .expect("fg presenter ensured");
+                self.ui.record_in_layout_with_clear(
+                    cmd,
+                    frame,
+                    target_image,
+                    ui_view,
+                    record.display_size,
+                    ui,
+                    vk::ImageLayout::GENERAL,
+                    Some([0.0, 0.0, 0.0, 0.0]),
+                );
+                self.record_frame_gen_blend(
+                    cmd,
+                    frame,
+                    record.fg_slot,
+                    target_view,
+                    target_layout,
+                    target_size,
+                );
             } else {
-                vk::Image::null()
-            };
-            let clear = (!scene_enabled).then_some([0.0, 0.0, 0.0, 1.0]);
-            self.ui.record_in_layout_with_clear(
-                cmd,
-                frame,
-                target_image,
-                target_view,
-                target_size,
-                ui,
-                target_layout,
-                clear,
-            );
+                if scene_enabled && direct {
+                    // The blit wrote the swapchain image that the UI pass loads
+                    // in its own rendering scope; order the two explicitly.
+                    let barrier = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::COLOR_ATTACHMENT_READ
+                                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        );
+                    unsafe {
+                        device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                            vk::DependencyFlags::empty(),
+                            std::slice::from_ref(&barrier),
+                            &[],
+                            &[],
+                        );
+                    }
+                }
+                // The glass backdrop copies the target, so hand the UI the image behind the view. A
+                // direct frame whose swapchain cannot be blitted from passes null: the capture is skipped
+                // and glass shows its last backdrop.
+                let target_image = if !direct {
+                    self.display.image
+                } else if self.swapchain.supports_transfer_src() {
+                    swapchain_image
+                } else {
+                    vk::Image::null()
+                };
+                let clear = (!scene_enabled).then_some([0.0, 0.0, 0.0, 1.0]);
+                self.ui.record_in_layout_with_clear(
+                    cmd,
+                    frame,
+                    target_image,
+                    target_view,
+                    target_size,
+                    ui,
+                    target_layout,
+                    clear,
+                );
+            }
         }
 
         if !direct {
@@ -523,6 +671,7 @@ impl Renderer {
             .map_err(map_surface_error)?;
             self.phases.present_us = mark.elapsed().as_secs_f32() * 1e6;
         }
+        self.frame_gen_record_real_present();
         // Request the next acquire only AFTER presenting. The image this
         // frame just presented is what frees the swapchain image the next
         // acquire needs: requesting earlier over-commits the pool (this
