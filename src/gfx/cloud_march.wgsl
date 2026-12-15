@@ -33,7 +33,7 @@ fn cloud_march(dir: vec3<f32>, texel: vec2<u32>, amb_zenith: vec3<f32>, jitter: 
     if dir.y < 0.0 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    // March every live layer uniformly along its span (thin layers cheaply),
+    // March every live layer uniformly along its span (thin layers as a sheet),
     // composite in ray-entry order and apply aerial perspective once.
     var hits: array<CloudHit, 4>;
     var entries: array<f32, 4>;
@@ -41,8 +41,8 @@ fn cloud_march(dir: vec3<f32>, texel: vec2<u32>, amb_zenith: vec3<f32>, jitter: 
     for (var li = 0; li < 4; li++) {
         hits[li] = empty;
         entries[li] = CLOUD_NO_HIT;
-        let layer = cloud_layer_slot(cp, li, 0);
-        if cloud_layer_slot(cp, li, 1).x <= 0.0 {
+        let layer = cloud_layer_slot(li, 0);
+        if cloud_layer_slot(li, 1).x <= 0.0 {
             continue;
         }
         let o = cloud_planet_centre(cp.cam, layer);
@@ -50,21 +50,21 @@ fn cloud_march(dir: vec3<f32>, texel: vec2<u32>, amb_zenith: vec3<f32>, jitter: 
         if span.y <= span.x {
             continue;
         }
-        // Thin layers fade out sooner: at grazing angles their span is huge
-        // and a fixed step budget would streak.
-        let march_len = select(layer.w, min(layer.w, 25000.0), layer.z < 1500.0);
-        let t1 = min(span.y, span.x + march_len);
-        if t1 <= span.x {
-            continue;
+        if layer.z < CLOUD_SHEET_M {
+            hits[li] = cloud_sheet_layer(atmo, cloud_base, cloud_detail, weather_tex,
+                cloud_samp, weather_samp, tlut, lut_sampler, dir, span.x, span.y, amb_zenith,
+                li);
+        } else {
+            let t1 = min(span.y, span.x + layer.w);
+            let steps = u32(cp.look.z);
+            let dt = (t1 - span.x) / f32(max(steps, 1u));
+            hits[li] = cloud_integrate_layer(atmo, cloud_base, cloud_detail, weather_tex,
+                cloud_samp, weather_samp, tlut, skyview, lut_sampler, dir, span.x, t1, dt, dt,
+                steps, jitter, amb_zenith, 0.0, li);
         }
-        let steps = select(32u, u32(cp.look.z), layer.z >= 1500.0);
-        let dt = (t1 - span.x) / f32(max(steps, 1u));
-        hits[li] = cloud_integrate_layer(cp, atmo, cloud_base, cloud_detail, weather_tex,
-            cloud_samp, weather_samp, tlut, skyview, lut_sampler, dir, span.x, t1, dt, dt,
-            steps, jitter, amb_zenith, 0.0, li);
         entries[li] = span.x;
     }
-    let hit = cloud_apply_aerial(cp, atmo, skyview, lut_sampler, dir,
+    let hit = cloud_apply_aerial(atmo, skyview, lut_sampler, dir,
         cloud_composite_layers(hits, entries));
     return vec4<f32>(hit.light, hit.trans);
 }

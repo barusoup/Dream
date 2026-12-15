@@ -4,8 +4,8 @@
 //! (see `gfx::clouds`, `gfx::cloud_view`, `gfx::cloud_shadow`).
 //!
 //! Weather, not 3D noise, decides where clouds are: per layer a tileable 2D
-//! weather map (coverage, cloud type, wetness, top variation) is generated on
-//! the GPU, drifts with the layer wind and evolves. Developers can replace it
+//! weather map (coverage, cloud type, wetness, top variation), baked once on
+//! the CPU and read with one texture fetch per march sample, drifts with the layer wind and evolves. Developers can replace it
 //! with their own RGBA texture ([`CloudWeatherMap`]) or override regions with
 //! [`WeatherCell`]s (a storm cell next to clear sky, a front rolling in by
 //! moving a cell). The 3D noise volumes only carve detail inside the coverage
@@ -31,6 +31,50 @@
 //! angles. The GLSL-free maths lives in `gfx/cloud_common.wgsl`; the functions
 //! here mirror it.
 
+/// Lattice hash of the procedural weather map (same constants as the cloud
+/// shaders' 2D hash).
+fn weather_hash(x: u32, y: u32) -> u32 {
+    let mut h = x
+        .wrapping_mul(374_761_393)
+        .wrapping_add(y.wrapping_mul(668_265_263))
+        .wrapping_add(2_654_435_761);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^ (h >> 16)
+}
+
+/// Tiling 2D value noise at period cells per tile, in [0, 1].
+fn weather_value(p: [f32; 2], period: i32) -> f32 {
+    let corner = |cx: i32, cy: i32| {
+        let wx = cx.rem_euclid(period) as u32;
+        let wy = cy.rem_euclid(period) as u32;
+        weather_hash(wx, wy) as f32 / u32::MAX as f32
+    };
+    let (ix, iy) = (p[0].floor(), p[1].floor());
+    let (fx, fy) = (p[0] - ix, p[1] - iy);
+    let (ux, uy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let (ix, iy) = (ix as i32, iy as i32);
+    let a = corner(ix, iy);
+    let b = corner(ix + 1, iy);
+    let c = corner(ix, iy + 1);
+    let d = corner(ix + 1, iy + 1);
+    let top = a + (b - a) * ux;
+    let bottom = c + (d - c) * ux;
+    top + (bottom - top) * uy
+}
+
+/// Three-octave weather fbm (coverage) for tile coordinates p.
+fn weather_fbm3(p: [f32; 2]) -> f32 {
+    let at = |s: f32| [p[0] * s, p[1] * s];
+    weather_value(at(4.0), 4) * 0.55
+        + weather_value(at(8.0), 8) * 0.3
+        + weather_value(at(16.0), 16) * 0.15
+}
+
+/// Two-octave weather fbm (type, wetness, top variation).
+fn weather_fbm2(p: [f32; 2]) -> f32 {
+    let at = |s: f32| [p[0] * s, p[1] * s];
+    weather_value(at(4.0), 4) * 0.65 + weather_value(at(8.0), 8) * 0.35
+}
 #[cfg(test)]
 use glam::Vec3;
 use std::sync::Arc;
@@ -372,6 +416,34 @@ impl CloudWeatherMap {
         map.is_valid().then_some(map)
     }
 
+    /// The procedural weather every layer uses while no map is supplied:
+    /// `size` x `size` texels of tiling value-noise fbm, coverage in R (three
+    /// octaves) and type, wetness and top variation in G, B and A (two
+    /// octaves each). A useful starting point for a painted map.
+    pub fn procedural(size: u32) -> Self {
+        let size = size.clamp(16, 1024);
+        let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        for y in 0..size {
+            for x in 0..size {
+                let p = [
+                    (x as f32 + 0.5) / size as f32,
+                    (y as f32 + 0.5) / size as f32,
+                ];
+                let at = |dx: f32, dy: f32| [p[0] + dx, p[1] + dy];
+                rgba.push(byte(weather_fbm3(p)));
+                rgba.push(byte(weather_fbm2(at(0.37, 0.73))));
+                rgba.push(byte(weather_fbm2(at(0.61, 0.19))));
+                rgba.push(byte(weather_fbm2(at(0.13, 0.47))));
+            }
+        }
+        Self {
+            width: size,
+            height: size,
+            rgba,
+        }
+    }
+
     fn is_valid(&self) -> bool {
         self.width >= 1
             && self.height >= 1
@@ -546,25 +618,16 @@ impl CloudSettings {
     pub fn cumulus_congestus() -> Self {
         let mut settings = base_settings();
         settings.layers[0] = CloudLayer {
-            coverage: 0.44,
+            coverage: 0.33,
             density: 1.35,
             thickness: 4200.0,
             scale: 11_000.0,
-            cloud_type: 0.7,
-            detail: 0.45,
-            weather_scale: 90_000.0,
-            weather_amount: 0.5,
-            curl: 0.35,
+            cloud_type: 0.6,
+            detail: 0.5,
+            weather_scale: 60_000.0,
+            weather_amount: 0.85,
+            curl: 0.3,
             ..CloudLayer::cumulus()
-        };
-        settings.layers[1] = CloudLayer {
-            coverage: 0.18,
-            density: 0.5,
-            base_altitude: 5200.0,
-            thickness: 800.0,
-            cloud_type: CloudType::Altocumulus.value(),
-            wind: [16.0, 3.0],
-            ..CloudLayer::altocumulus()
         };
         settings.layers[2] = CloudLayer {
             coverage: 0.35,
@@ -614,6 +677,8 @@ impl CloudSettings {
             ..CloudLayer::stratus()
         };
         settings.silver_lining = 0.2;
+        // Diffuse light under a full deck casts almost no hard shadow.
+        settings.shadow_strength = 0.95;
         settings
     }
 
@@ -692,14 +757,14 @@ impl CloudSettings {
     pub fn sea_of_clouds() -> Self {
         let mut settings = base_settings();
         settings.layers[0] = CloudLayer {
-            coverage: 0.95,
-            density: 1.05,
+            coverage: 0.8,
+            density: 1.2,
             base_altitude: 1200.0,
-            thickness: 1600.0,
-            scale: 7500.0,
+            thickness: 1800.0,
+            scale: 6500.0,
             detail: 0.5,
-            cloud_type: 0.28,
-            weather_amount: 0.85,
+            cloud_type: 0.5,
+            weather_amount: 0.6,
             curl: 0.25,
             ..CloudLayer::cumulus()
         };
@@ -976,6 +1041,40 @@ pub(crate) fn coverage_shape(shape: f32, coverage: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clouds_procedural_weather_tiles_and_varies() {
+        let map = CloudWeatherMap::procedural(64);
+        assert_eq!((map.width, map.height), (64, 64));
+        assert!(map.is_valid());
+        assert_eq!(map, CloudWeatherMap::procedural(64), "deterministic");
+        assert_eq!(CloudWeatherMap::procedural(1).width, 16);
+        assert_eq!(CloudWeatherMap::procedural(1 << 20).width, 1024);
+        let at = |x: u32, y: u32, c: usize| map.rgba[((y * 64 + x) * 4) as usize + c] as i32;
+        for c in 0..4 {
+            let (mut lo, mut hi) = (255, 0);
+            let (mut seam, mut inner) = (0, 0);
+            for y in 0..64 {
+                for x in 0..64 {
+                    lo = lo.min(at(x, y, c));
+                    hi = hi.max(at(x, y, c));
+                }
+                // The wrap step (last texel to first) is no rougher than a
+                // step inside the map: the map repeats without a seam.
+                seam = seam.max((at(63, y, c) - at(0, y, c)).abs());
+                seam = seam.max((at(y, 63, c) - at(y, 0, c)).abs());
+                for x in 0..63 {
+                    inner = inner.max((at(x + 1, y, c) - at(x, y, c)).abs());
+                    inner = inner.max((at(y, x + 1, c) - at(y, x, c)).abs());
+                }
+            }
+            assert!(hi - lo > 60, "channel {c} varies: {lo}..{hi}");
+            assert!(
+                seam <= inner + 2,
+                "channel {c} seam {seam} vs inner {inner}"
+            );
+        }
+    }
 
     #[test]
     fn clouds_settings_sanitise_and_presets() {

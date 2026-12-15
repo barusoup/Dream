@@ -71,15 +71,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // ray-entry order and apply aerial perspective once. Near-camera fine/
     // coarse steps scale with distance in `cloud_integrate_layer` so close
     // and inside views stay finely sampled without overflowing the budget on
-    // 60 km horizon rays. Thin layers take a cheap uniform few-sample march.
+    // 60 km horizon rays. Thin layers render as a sheet (one sample).
     var hits: array<CloudHit, 4>;
     var entries: array<f32, 4>;
     let empty = CloudHit(vec3<f32>(0.0), 1.0, CLOUD_NO_HIT, CLOUD_NO_HIT, 0.0);
     for (var li = 0; li < 4; li++) {
         hits[li] = empty;
         entries[li] = CLOUD_NO_HIT;
-        let layer = cloud_layer_slot(cp, li, 0);
-        if cloud_layer_slot(cp, li, 1).x <= 0.0 {
+        let layer = cloud_layer_slot(li, 0);
+        if cloud_layer_slot(li, 1).x <= 0.0 {
             continue;
         }
         var span = cloud_layer_span(cloud_planet_centre(cp.cam, layer), dir, layer);
@@ -89,21 +89,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if span.y <= span.x {
             continue;
         }
-        let thin = layer.z < 1500.0;
-        let span_len = max(span.y - span.x, 1.0);
-        // Thin layers: uniform steps capped at about 900 m so grazing spans
-        // do not streak (a fixed 24 steps over a 60 km span aliased badly).
-        let thin_steps = clamp(u32(span_len / 900.0), 24u, 48u);
-        let fine = select(span_len / f32(thin_steps),
-            clamp(layer.z / max(vp.march.x * 0.75, 24.0), 16.0, 96.0), !thin);
-        let coarse = select(fine, fine * 3.5, !thin);
-        let budget = select(thin_steps, u32(vp.march.x) * 5u / 2u, !thin);
-        hits[li] = cloud_integrate_layer(cp, atmo, cloud_base, cloud_detail, weather_tex,
-            cloud_samp, weather_samp, tlut, skyview, lut_sampler, dir, span.x, span.y,
-            fine, coarse, budget, jitter, amb_zenith, vp.march.y, li);
+        if layer.z < CLOUD_SHEET_M {
+            hits[li] = cloud_sheet_layer(atmo, cloud_base, cloud_detail, weather_tex,
+                cloud_samp, weather_samp, tlut, lut_sampler, dir, span.x, span.y, amb_zenith,
+                li);
+        } else {
+            // Steps follow the layer thickness, capped by the cloud's noise scale:
+            // a thick storm deck would otherwise step past its own features at
+            // distance and quantise their edges into per-row teeth.
+            let fine = clamp(min(layer.z / max(vp.march.x * 1.1, 24.0),
+                cloud_layer_slot(li, 1).z / 200.0), 16.0, 96.0);
+            hits[li] = cloud_integrate_layer(atmo, cloud_base, cloud_detail, weather_tex,
+                cloud_samp, weather_samp, tlut, skyview, lut_sampler, dir, span.x, span.y,
+                fine, fine * 2.5, u32(vp.march.x) * 5u, jitter, amb_zenith, vp.march.y, li);
+        }
         entries[li] = span.x;
     }
-    let hit = cloud_apply_aerial(cp, atmo, skyview, lut_sampler, dir,
+    let hit = cloud_apply_aerial(atmo, skyview, lut_sampler, dir,
         cloud_composite_layers(hits, entries));
 
     var back = max(hit.back, 1.0);

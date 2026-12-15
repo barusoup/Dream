@@ -19,7 +19,9 @@
 //! resize and when the clouds are switched on.
 
 use super::SCENE_FORMAT;
-use super::clouds::{ATMO_PARAMS_SIZE, CloudParams, MarchInputs, PARAMS_SIZE, compose};
+use super::clouds::{
+    ATMO_PARAMS_SIZE, CloudParams, MarchInputs, PARAMS_SIZE, compose, compose_layers,
+};
 use super::post::{BindKind, FullscreenTarget, PostPass, create_general_image, host_uniform_slots};
 use super::vulkan::{GpuBuffer, GpuContext, GpuImage};
 use crate::render::CloudSettings;
@@ -115,7 +117,7 @@ impl CloudView {
         let march = PostPass::new(
             ctx,
             "cloud view march",
-            &compose(MARCH_WGSL),
+            &compose_layers(MARCH_WGSL),
             c"main",
             &[
                 BindKind::Uniform,

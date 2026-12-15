@@ -7,7 +7,7 @@
 //! square is snapped to whole texels, so the shadows do not swim as the camera
 //! moves. Lighting multiplies the sun by the map (`lighting_cloud_visibility`).
 
-use super::clouds::{CloudParams, PARAMS_SIZE, compose};
+use super::clouds::{CloudParams, PARAMS_SIZE, compose_layers};
 use super::post::{BindKind, PostPass, create_general_image, host_uniform_slots};
 use super::vulkan::{GpuBuffer, GpuContext, GpuImage};
 use ash::vk;
@@ -82,7 +82,7 @@ impl CloudShadow {
         let pass = PostPass::new(
             ctx,
             "cloud shadow",
-            &compose(WGSL),
+            &compose_layers(WGSL),
             c"main",
             &[
                 BindKind::Uniform,

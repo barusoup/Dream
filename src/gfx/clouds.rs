@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 const ATMO_WGSL: &str = include_str!("atmo_common.wgsl");
 const COMMON_WGSL: &str = include_str!("cloud_common.wgsl");
+const LAYERS_WGSL: &str = include_str!("cloud_layers.wgsl");
 const NOISE_BASE_WGSL: &str = include_str!("cloud_noise_base.wgsl");
 const NOISE_DETAIL_WGSL: &str = include_str!("cloud_noise_detail.wgsl");
 const MARCH_WGSL: &str = include_str!("cloud_march.wgsl");
@@ -151,7 +152,12 @@ pub(crate) fn cloud_params(
     }
     let weather_tex = match &s.weather_map {
         Some(map) => [1.0, map.width as f32, map.height as f32, 0.0],
-        None => [0.0, 1.0, 1.0, 0.0],
+        None => [
+            1.0,
+            PROCEDURAL_WEATHER_SIZE as f32,
+            PROCEDURAL_WEATHER_SIZE as f32,
+            0.0,
+        ],
     };
     CloudParams {
         cam: [
@@ -193,7 +199,7 @@ pub(crate) fn cloud_params(
 pub(crate) struct Clouds {
     ctx: Arc<GpuContext>,
     settings: CloudSettings,
-    /// Developer weather map image (a 1x1 dummy while no map is supplied).
+    /// Weather map image: the developer map, or the baked procedural map.
     weather: GpuImage,
     /// The map uploaded into `weather`, by identity.
     weather_key: Option<Arc<CloudWeatherMap>>,
@@ -264,7 +270,7 @@ impl Clouds {
         let march = PostPass::new(
             ctx,
             "cloud march",
-            &compose(MARCH_WGSL),
+            &compose_layers(MARCH_WGSL),
             c"main",
             &[
                 BindKind::Uniform,
@@ -507,22 +513,18 @@ pub(super) fn compose(pass: &str) -> String {
     format!("{ATMO_WGSL}\n{COMMON_WGSL}\n{pass}")
 }
 
-/// The weather-map image: the developer map uploaded in one shot, or a 1x1
-/// dummy (never sampled while `weather_tex.x` is 0). Uploaded copies land in
-/// `GENERAL` layout like the other cloud images.
+/// [`compose`] plus the layer maths (`cloud_layers.wgsl`), for the passes
+/// that march the layers and declare the `cp` uniform those functions read.
+pub(super) fn compose_layers(pass: &str) -> String {
+    format!("{ATMO_WGSL}\n{COMMON_WGSL}\n{LAYERS_WGSL}\n{pass}")
+}
+
+/// The weather-map image: the developer map, or the baked procedural map,
+/// uploaded in one shot. Uploaded copies land in `GENERAL` layout like the
+/// other cloud images.
 fn weather_image(ctx: &Arc<GpuContext>, map: Option<&CloudWeatherMap>) -> GpuImage {
     const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
-    let Some(map) = map else {
-        let image = ctx.create_image(
-            "cloud weather dummy",
-            1,
-            1,
-            FORMAT,
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-        );
-        crate::gfx::post::general_layout(ctx, image.image, vk::ImageAspectFlags::COLOR);
-        return image;
-    };
+    let map = map.unwrap_or_else(|| procedural_weather());
     let (w, h) = (map.width, map.height);
     let mut staging = ctx.create_transfer_buffer("cloud weather staging", map.rgba.len() as u64);
     staging.write(0, &map.rgba);
@@ -601,6 +603,15 @@ fn weather_image(ctx: &Arc<GpuContext>, map: Option<&CloudWeatherMap>) -> GpuIma
     image
 }
 
+/// Texels across the procedural weather map baked while no developer map is
+/// set: its finest octave has 16 cells per tile, so 8 texels per cell.
+const PROCEDURAL_WEATHER_SIZE: u32 = 128;
+
+/// The procedural weather map, baked once per process on first use.
+fn procedural_weather() -> &'static CloudWeatherMap {
+    static MAP: std::sync::OnceLock<CloudWeatherMap> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| CloudWeatherMap::procedural(PROCEDURAL_WEATHER_SIZE))
+}
 /// Trilinear, repeat in every axis: the noise volumes tile, and the panorama
 /// repeats in azimuth (the environment map clamps the zenith and horizon rows itself).
 fn create_repeat_sampler(ctx: &Arc<GpuContext>) -> vk::Sampler {

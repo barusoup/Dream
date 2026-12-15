@@ -33,7 +33,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = sp.grid.xy + (uv - 0.5) * sp.grid.z;
     var t = 1.0;
     if sp.sun.y > 0.0 {
-        t = cloud_sun_transmittance(cp, cloud_base, cloud_detail, weather_tex,
+        t = cloud_sun_transmittance(cloud_base, cloud_detail, weather_tex,
             cloud_samp, weather_samp, vec3<f32>(g.x, sp.sun.w, g.y), sp.sun.xyz,
             SHADOW_STEPS);
     }
