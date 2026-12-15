@@ -188,6 +188,77 @@
 //!   latch, or with warp off (the default), the frame is the ordinary
 //!   single submission, unchanged.
 //!
+//! # Frame generation
+//!
+//! Frame generation raises the *presented* rate above the *real* rate
+//! without holding any frame back. Real frames present the moment they
+//! finish (with frame warp applied when that is on); between them, a
+//! presenter thread re-projects the newest finished real frame to the
+//! newest latched camera and presents the result, extrapolating dynamic
+//! objects along the scene velocity buffer. Input latency is therefore
+//! the real frame's latency — lower than an insertion model that waits
+//! for the next real frame before showing a generated one — at the cost
+//! of generated frames being predictions: accelerating objects smear,
+//! disoccluded regions fill from history, and transparency warps with
+//! the depth behind it (the same limits as frame warp, plus object
+//! prediction error).
+//!
+//! Enable it with [`crate::gfx::Renderer::set_frame_generation`] and
+//! [`FrameGenSettings`]; it needs the same view latch as frame warp and
+//! stays inactive without one (or without timeline semaphores). How it
+//! works:
+//!
+//! 1. The render thread copies each finished frame's post-chain colour,
+//!    depth and velocity into a double-buffered snapshot ring in the
+//!    tail of the scene half of the split submission, and renders the UI
+//!    into a matching layer image in the late half (then composites
+//!    that layer over the real frame as usual). Timeline semaphores
+//!    publish both halves; the presenter waits them, so it never reads a
+//!    snapshot mid-copy and the render thread never waits for it (its
+//!    next copy into a slot waits the slot's `free` signal on the GPU).
+//! 2. The presenter thread (`dream-presenter`) paces generated frames
+//!    inside the measured real interval — evenly by default
+//!    ([`FramePacing::Even`]), or as soon as warped with
+//!    [`FramePacing::AsSoonAsPossible`] — sampling the latch fresh for
+//!    each one. Dynamic objects extrapolate by
+//!    `dt_since_real / real_frame_dt` frames of velocity, stopping past
+//!    [`FrameGenSettings::max_extrapolation_ms`]; the camera warp itself
+//!    is the frame-warp gather (exact for rotation, depth-correct for
+//!    translation) plus a wider nearest-depth seed search so displaced
+//!    silhouettes are found. The UI layer is composited unwarped over
+//!    every generated frame.
+//! 3. Generated frames submit and present on a second queue from the
+//!    same family when the device offers one (created at device
+//!    creation with higher priority), so a generated frame never waits
+//!    behind the scene submission; otherwise they submit on the main
+//!    queue through the serial tracker. The swapchain gains images
+//!    while generation is on so the presenter finds free ones.
+//!
+//! Costs, measured with `framegen_probe --preset medium` at 2560x1440
+//! on the development machine (RTX 5080, hidden window): presented rate
+//! rises from ~560 fps (generation off, MAILBOX, submit-bound test
+//! scene) to ~790 fps at 2x and ~870 fps at 3x (medians of three runs;
+//! the presenter, not the display, is the limit at those rates). The
+//! gather is the frame-warp pass (0.07 ms GPU at that size camera-only;
+//! extrapolation adds its seed search); presenter CPU time to record and submit one generated frame measured
+//! 0.2 to 1.0 ms under load, and latch-to-present for generated frames
+//! tracks it. FIFO figures in the same runs vary wildly (the hidden
+//! window does not pace FIFO like a display), so read the MAILBOX rows
+//! as the throughput signal. `Renderer::frame_generation_stats`
+//! reports the live counters (real/generated presented, present
+//! interval mean and spread, generated CPU, latch-to-present and warp
+//! times). [`FrameGenSettings::debug_tint_generated`] tints generated
+//! frames cyan for eyeball verification. Without a latch, without
+//! timeline semaphores, or with generation off (the default), frames
+//! are the ordinary single submission, unchanged.
+//!
+//! The `frame_gen` case of `scene_check` verifies object
+//! extrapolation: a frame with a moving cube and a yawing camera,
+//! warped to t0 + dt/2 with and without extrapolation against a direct
+//! render at t0 + dt/2, scored 6.1/255 mean abs diff on the cube's
+//! silhouette with extrapolation against 15.4/255 without (outside the
+//! exposed edge band: 0.75 against 1.19).
+//!
 //! # Cost
 //!
 //! Measured with the `preset_*` cases of `cargo run --release --bin
