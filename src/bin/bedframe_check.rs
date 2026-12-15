@@ -649,8 +649,14 @@ fn build_gallery_frame(ui: &mut Ui, scale: f32, logical: (f32, f32), light: bool
                 // Icons: the whole set at 16 logical px in the default
                 // Ink fit — the caption trio (Minus/Maximize/Close)
                 // sits among them at one size.
+                // 11 per row, 26 px per row plus 2 px of breathing room, so
+                // the slot grows with the set instead of overlapping below.
+                let icon_rows = Icon::ALL.len().div_ceil(11);
                 ui.slot(
-                    Style::default().fill_w().h_px(54.0).key("gal_icons"),
+                    Style::default()
+                        .fill_w()
+                        .h_px(icon_rows as f32 * 26.0 + 2.0)
+                        .key("gal_icons"),
                     move |ui, r| {
                         for (i, icon) in Icon::ALL.iter().enumerate() {
                             let (col, row) = (i % 11, i / 11);
