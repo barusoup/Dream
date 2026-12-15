@@ -33,9 +33,6 @@ struct FogParams {
     cam_to_world: mat4x4<f32>,
     // Previous unjittered view-projection, world to clip.
     prev_view_proj: mat4x4<f32>,
-    // x: fog volume count, y: local-light scatter multiplier,
-    // z: slice-distribution exponent, w: scene time (seconds).
-    vol_meta: vec4<f32>,
 };
 
 // Copy of `LightingFrame` in lighting.wgsl; same field order and layout.
@@ -76,18 +73,12 @@ fn fog_cloud_visibility(lf: LightingFrame, map: texture_2d<f32>, samp: sampler, 
 
 const FOG_PI: f32 = 3.14159265358979;
 
-// Slice coordinate s sits at near * (dist / near)^((s / n)^exponent);
-// exponent 1 is the exponential mapping. Mirrors `gfx::fog::slice_depth`.
-fn fog_slice_depth(s: f32, near: f32, dist: f32, n: f32, exponent: f32) -> f32 {
-    let t = s / n;
-    let p = select(pow(t, exponent), t, exponent == 1.0);
-    return near * exp2(log2(dist / near) * p);
+fn fog_slice_depth(s: f32, near: f32, dist: f32, n: f32) -> f32 {
+    return near * exp2(log2(dist / near) * (s / n));
 }
 
-fn fog_depth_to_slice(z: f32, near: f32, dist: f32, n: f32, exponent: f32) -> f32 {
-    let r = log2(max(z, near) / near) / log2(dist / near);
-    let p = select(pow(max(r, 0.0), 1.0 / exponent), r, exponent == 1.0);
-    return n * p;
+fn fog_depth_to_slice(z: f32, near: f32, dist: f32, n: f32) -> f32 {
+    return n * log2(max(z, near) / near) / log2(dist / near);
 }
 
 fn fog_hash(p: vec3<f32>) -> f32 {

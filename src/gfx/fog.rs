@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 const COMMON_WGSL: &str = include_str!("fog_common.wgsl");
 const INJECT_WGSL: &str = include_str!("fog_inject.wgsl");
+const INJECT_VOLUMES_WGSL: &str = include_str!("fog_inject_volumes.wgsl");
 const INTEGRATE_WGSL: &str = include_str!("fog_integrate.wgsl");
 const APPLY_WGSL: &str = include_str!("fog_apply.wgsl");
 /// Froxel texel format: scattering rgb and extinction a.
@@ -50,9 +51,6 @@ pub(crate) struct FogParams {
     tan_fov: [f32; 4],
     cam_to_world: [[f32; 4]; 4],
     prev_view_proj: [[f32; 4]; 4],
-    /// x: fog volume count, y: local-light scatter multiplier,
-    /// z: slice-distribution exponent, w: scene time (seconds).
-    vol_meta: [f32; 4],
 }
 
 /// The per-frame inputs of [`params`].
@@ -97,10 +95,11 @@ pub(crate) fn params(settings: &FogSettings, frame: &FogFrame) -> FogParams {
     let sun = frame.sun_dir.normalize_or_zero();
     FogParams {
         grid: [w as f32, h as f32, n as f32, frame.near],
+        // range.z carries the fog volume count (otherwise unused).
         range: [
             settings.distance,
             settings.sky_path_factor * settings.distance,
-            0.0,
+            frame.volume_count as f32,
             if frame.reset { 1.0 } else { 0.0 },
         ],
         density: [
@@ -132,23 +131,30 @@ pub(crate) fn params(settings: &FogSettings, frame: &FogFrame) -> FogParams {
             },
         ],
         sun_dir: [sun.x, sun.y, sun.z, 0.0],
-        sun_color: [frame.sun_color.x, frame.sun_color.y, frame.sun_color.z, 0.0],
+        // sun_color.w carries the local-light scatter multiplier.
+        sun_color: [
+            frame.sun_color.x,
+            frame.sun_color.y,
+            frame.sun_color.z,
+            settings.local_light_scatter,
+        ],
         ambient: [frame.ambient.x, frame.ambient.y, frame.ambient.z, 0.0],
-        cam_pos: [frame.cam_pos.x, frame.cam_pos.y, frame.cam_pos.z, 0.0],
+        // cam_pos.w carries the scene time (for volume noise).
+        cam_pos: [
+            frame.cam_pos.x,
+            frame.cam_pos.y,
+            frame.cam_pos.z,
+            frame.time,
+        ],
+        // tan_fov.w carries the slice-distribution exponent.
         tan_fov: [
             frame.tan_half_y * frame.aspect,
             frame.tan_half_y,
             frame.far,
-            0.0,
+            settings.slice_exponent,
         ],
         cam_to_world: c,
         prev_view_proj: p,
-        vol_meta: [
-            frame.volume_count as f32,
-            settings.local_light_scatter,
-            settings.slice_exponent,
-            frame.time,
-        ],
     }
 }
 
@@ -235,6 +241,10 @@ pub(crate) struct Fog {
     /// False until a record has run; the first record resets temporal history.
     primed: bool,
     inject: PostPass,
+    /// The volumes variant of the inject pass, recorded only when volumes
+    /// are set or a volume-only knob differs from its default; the plain
+    /// `inject` shader keeps its original form so default fog is unchanged.
+    inject_volumes: PostPass,
     integrate: PostPass,
     apply: PostPass,
     linear: vk::Sampler,
@@ -308,7 +318,6 @@ impl Fog {
             BindKind::Sampled,
             BindKind::StorageBuffer,
             BindKind::StorageBuffer,
-            BindKind::StorageBuffer,
         ];
         let inject = PostPass::new(
             ctx,
@@ -316,6 +325,15 @@ impl Fog {
             &format!("{COMMON_WGSL}\n{INJECT_WGSL}"),
             c"main",
             &inject_kinds,
+        );
+        let mut inject_volumes_kinds = inject_kinds.to_vec();
+        inject_volumes_kinds.push(BindKind::StorageBuffer);
+        let inject_volumes = PostPass::new(
+            ctx,
+            "fog inject volumes",
+            &format!("{COMMON_WGSL}\n{INJECT_VOLUMES_WGSL}"),
+            c"main",
+            &inject_volumes_kinds,
         );
         let integrate = PostPass::new(
             ctx,
@@ -395,6 +413,7 @@ impl Fog {
             write: 0,
             primed: false,
             inject,
+            inject_volumes,
             integrate,
             apply,
             linear,
@@ -482,7 +501,7 @@ impl Fog {
         mark: &mut dyn FnMut(&'static str),
     ) {
         let mut block = *block;
-        let volume_count = block.vol_meta[0] as u32;
+        let volume_count = block.range[2] as u32;
         if !self.primed || self.last_volume_count != Some(volume_count) {
             // An unused history volume may contain stale VRAM until first
             // inject, and a changed volume count invalidates the history
@@ -499,7 +518,15 @@ impl Fog {
         let read = 1 - write;
 
         mark("fog inject");
-        let inject = &self.inject;
+        // The volumes variant only when volumes are set or a knob it owns
+        // differs from the default; otherwise the plain pass runs its
+        // original shader unchanged.
+        let use_volumes = volume_count > 0 || block.sun_color[3] != 1.0 || block.tan_fov[3] != 1.0;
+        let inject = if use_volumes {
+            &self.inject_volumes
+        } else {
+            &self.inject
+        };
         inject.bind_uniform(slot, 0, params, PARAMS_SIZE);
         inject.bind_sampled(slot, 1, self.volumes[read].view);
         inject.bind_sampler(slot, 2, self.linear);
@@ -527,11 +554,13 @@ impl Fog {
             9,
             targets.clusters.unwrap_or(self.dummy_clusters.buffer),
         );
-        inject.bind_storage_buffer_handle(
-            slot,
-            10,
-            targets.volumes.unwrap_or(self.dummy_volumes.buffer),
-        );
+        if use_volumes {
+            inject.bind_storage_buffer_handle(
+                slot,
+                10,
+                targets.volumes.unwrap_or(self.dummy_volumes.buffer),
+            );
+        }
         inject.dispatch_layers(cmd, slot, w, h, n);
 
         mark("fog integrate");
@@ -627,13 +656,12 @@ mod tests {
 
     #[test]
     fn fog_params_block_matches_wgsl_layout() {
-        // Eleven vec4s, then two mat4s, then the appended vol_meta vec4:
-        // 176 + 128 + 16 = 320 bytes.
-        assert_eq!(std::mem::size_of::<FogParams>(), 320);
+        // Eleven vec4s, then two mat4s: 176 + 128 bytes. The layout is the
+        // original one; volume parameters ride in unused components.
+        assert_eq!(std::mem::size_of::<FogParams>(), 304);
         assert_eq!(std::mem::offset_of!(FogParams, tan_fov), 160);
         assert_eq!(std::mem::offset_of!(FogParams, cam_to_world), 176);
         assert_eq!(std::mem::offset_of!(FogParams, prev_view_proj), 240);
-        assert_eq!(std::mem::offset_of!(FogParams, vol_meta), 304);
         // The shadow lighting block is the scene's LightingFrame: 560 bytes.
         assert_eq!(LIGHTING_SIZE, 560);
         // One fog volume record: eight vec4s.
@@ -720,7 +748,13 @@ mod tests {
         assert_eq!(block.tan_fov[0], 1.0);
         assert!((block.wind[0] + 3.0).abs() < 1e-5);
         assert_eq!(block.wind[3], settings.history_weight);
-        assert_eq!(block.vol_meta, [3.0, 1.0, 1.0, 2.0]);
+        // Volume parameters ride in unused components: range.z count,
+        // sun_color.w local-light scatter, tan_fov.w slice exponent,
+        // cam_pos.w scene time.
+        assert_eq!(block.range[2], 3.0);
+        assert_eq!(block.sun_color[3], 1.0);
+        assert_eq!(block.tan_fov[3], 1.0);
+        assert_eq!(block.cam_pos[3], 2.0);
         assert!(block.light[3] >= 0.0 && block.light[3] < 1.0);
 
         // The new knobs reach the block (and temporal off zeroes the weight).
@@ -733,6 +767,9 @@ mod tests {
         let block = params(&custom, &frame);
         assert_eq!(block.wind[3], 0.0);
         assert_eq!(block.range[1], 3.0 * custom.distance);
-        assert_eq!(block.vol_meta, [3.0, 2.5, 1.5, 2.0]);
+        assert_eq!(block.range[2], 3.0);
+        assert_eq!(block.sun_color[3], 2.5);
+        assert_eq!(block.tan_fov[3], 1.5);
+        assert_eq!(block.cam_pos[3], 2.0);
     }
 }

@@ -30,26 +30,8 @@ struct ClusterBuffer {
 };
 @group(0) @binding(9) var<storage, read> fog_clusters: ClusterBuffer;
 
-// Local fog volume records (see `FogVolumeRecord` in render/fog.rs). Gated
-// on `fog.vol_meta.x`; the dummy bound when no volumes are set is never read
-// past that gate.
-struct FogVolumeRecord {
-    position_shape: vec4<f32>,      // xyz position (world), w shape (0 box, 1 ellipsoid)
-    rotation: vec4<f32>,            // xyzw quaternion (local axes to world axes)
-    half_extents_density: vec4<f32>, // xyz half extents / radii, w density (1/m)
-    albedo_edge: vec4<f32>,         // rgb albedo, w edge falloff (fraction of extent)
-    emission_noise: vec4<f32>,      // rgb emission, w noise strength
-    noise_speed_scale: vec4<f32>,   // xyz noise speed (m/s), w noise scale (m)
-    aabb_min_height: vec4<f32>,     // xyz AABB minimum (world), w height falloff (1/m)
-    aabb_max: vec4<f32>,            // xyz AABB maximum (world), w unused
-};
-struct FogVolumeBuffer {
-    volumes: array<FogVolumeRecord>,
-};
-@group(0) @binding(10) var<storage, read> fog_volumes: FogVolumeBuffer;
-
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let width = u32(fog.grid.x);
     let height = u32(fog.grid.y);
     let slices = u32(fog.grid.z);
@@ -59,54 +41,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
     let near = fog.grid.w;
     let dist = fog.range.x;
     let n = fog.grid.z;
-    let exponent = fog.vol_meta.z;
     let k = f32(gid.z);
     let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(f32(width), f32(height));
     let ndc = uv * 2.0 - vec2<f32>(1.0);
+    let tan_x = fog.tan_fov.x;
+    let tan_y = fog.tan_fov.y;
 
     // World position of a froxel at slice coordinate s (view-depth z).
-    let world = fog_world_at(fog, ndc, fog_slice_depth(k + fog.light.w, near, dist, n, exponent));
+    let world = fog_world_at(fog, ndc, fog_slice_depth(k + fog.light.w, near, dist, n));
     let density = fog_density(fog, world);
-
-    // Local fog volumes covering this froxel. The density terms need no
-    // lighting yet (the sun, ambient and local-light terms below are the
-    // same for every volume at this froxel), so accumulate the
-    // albedo-weighted density and the emission, then light the sum once.
-    // Volumes are culled per workgroup: every thread of this workgroup
-    // computes the same AABB of its 8x8 froxel footprint over this slice's
-    // depth span, and only volumes overlapping it are tested per froxel.
-    var vol_density = 0.0;
-    var vol_albedo = vec3<f32>(0.0);
-    var vol_emission = vec3<f32>(0.0);
-    let volume_count = u32(fog.vol_meta.x + 0.5);
-    if volume_count > 0u {
-        let cell = vec2<i32>(gid.xy) - vec2<i32>(lid.xy);
-        let wg = fog_workgroup_aabb(fog, cell, k, near, dist, n, exponent);
-        let wg_min = wg[0];
-        let wg_max = wg[1];
-        for (var i = 0u; i < volume_count; i++) {
-            let rec = fog_volumes.volumes[i];
-            if any(rec.aabb_min_height.xyz > wg_max) || any(rec.aabb_max.xyz < wg_min) {
-                continue;
-            }
-            let d = fog_volume_shape_density(rec, world, fog.vol_meta.w);
-            if d <= 1e-7 {
-                continue;
-            }
-            vol_density += d;
-            vol_albedo += d * rec.albedo_edge.rgb;
-            vol_emission += d * rec.emission_noise.rgb;
-        }
-    }
-
     var value = vec4<f32>(0.0);
-    let total_density = density + vol_density;
-    if total_density > 1e-7 {
+    if density > 1e-7 {
         let cam = fog.cam_pos.xyz;
         let dir = normalize(world - cam);
         let cos_sd = dot(dir, fog.sun_dir.xyz);
         let vis = fog_shadow(lf, shadow_map, shadow_cmp, world)
             * fog_cloud_visibility(lf, cloud_shadow_map, lin, world);
+        let albedo = fog.scatter.rgb;
         let sun_term = fog.sun_color.rgb * vis * fog_hg(cos_sd, fog.scatter.w) * fog.light.y;
         let ambient = fog.ambient.rgb * fog.light.x;
         // Local lights scatter in the fog like the sun: colour * windowed
@@ -117,7 +68,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
         var local = vec3<f32>(0.0);
         if lf.clusters.x > 0.5 {
             let frag = uv * lf.screen.xy;
-            let view_depth = fog_slice_depth(k + fog.light.w, near, dist, n, exponent);
+            let view_depth = fog_slice_depth(k + fog.light.w, near, dist, n);
             let cid = fog_cluster_index(lf, frag, view_depth);
             let offset = fog_clusters.data[cid * 2u];
             let count = fog_clusters.data[cid * 2u + 1u];
@@ -150,103 +101,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
                     * fog_hg(dot(dir, l), fog.scatter.w);
             }
         }
-        let lighting = sun_term + ambient + local * fog.vol_meta.y;
-        let scatter = fog.scatter.rgb * density * lighting
-            + vol_albedo * lighting + vol_emission;
-        value = vec4<f32>(scatter, total_density);
+        let scatter = albedo * density * (sun_term + ambient + local);
+        value = vec4<f32>(scatter, density);
     }
 
     // Reproject the unjittered centre of this froxel into the previous volume.
     if fog.wind.w > 0.0 && fog.range.w < 0.5 {
-        let centre = fog_world_at(fog, ndc, fog_slice_depth(k + 0.5, near, dist, n, exponent));
+        let centre = fog_world_at(fog, ndc, fog_slice_depth(k + 0.5, near, dist, n));
         let prev = fog.prev_view_proj * vec4<f32>(centre, 1.0);
         if prev.w > near && prev.w < dist {
             let uvp = prev.xy / prev.w * 0.5 + vec2<f32>(0.5);
-            let sp = fog_depth_to_slice(prev.w, near, dist, n, exponent);
+            let sp = fog_depth_to_slice(prev.w, near, dist, n);
             if uvp.x >= 0.0 && uvp.x <= 1.0 && uvp.y >= 0.0 && uvp.y <= 1.0 {
                 // Injected texels are centred on their slice: texel k sits at s = k + 0.5.
                 let hist = textureSampleLevel(history, lin, vec3<f32>(uvp, sp / n), 0.0);
-                var weight = fog.wind.w;
-                if volume_count > 0u {
-                    // A volume that moved (or noise that turned over) leaves
-                    // history from the wrong place behind: where the fresh
-                    // extinction disagrees with the reprojected history,
-                    // trust the fresh sample instead of smearing the volume
-                    // along its motion. Static volumes agree and keep the
-                    // full temporal weight.
-                    weight *= exp(-abs(value.a - hist.a) * 12.0);
-                }
-                value = mix(value, hist, weight);
+                value = mix(value, hist, fog.wind.w);
             }
         }
     }
     textureStore(current, vec3<i32>(vec2<i32>(gid.xy), i32(gid.z)), value);
-}
-
-// Rotate `v` by the unit quaternion `q` (xyzw).
-fn fog_quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
-    let uv = cross(q.xyz, v);
-    return v + 2.0 * (q.w * uv + cross(q.xyz, uv));
-}
-
-// Extinction (1/m) of one volume at a world position and scene time: shape
-// SDF with edge falloff, height falloff from the bottom of the volume's
-// AABB, and animated noise (mean 1). Mirrors `fog_volume_density` in
-// render/fog.rs.
-fn fog_volume_shape_density(rec: FogVolumeRecord, world: vec3<f32>, time: f32) -> f32 {
-    let rel = world - rec.position_shape.xyz;
-    // World to local: rotate by the conjugate quaternion.
-    let inv = vec4<f32>(-rec.rotation.xyz, rec.rotation.w);
-    let local = fog_quat_rotate(inv, rel);
-    let q = local / rec.half_extents_density.xyz;
-    var m = length(q);
-    if rec.position_shape.w < 0.5 {
-        m = max(abs(q.x), max(abs(q.y), abs(q.z)));
-    }
-    let edge = rec.albedo_edge.w;
-    var factor = 1.0;
-    if edge > 0.0 {
-        factor = 1.0 - smoothstep(1.0 - edge, 1.0, m);
-    } else {
-        factor = select(0.0, 1.0, m <= 1.0);
-    }
-    if factor <= 0.0 {
-        return 0.0;
-    }
-    let height = exp(-rec.aabb_min_height.w * max(world.y - rec.aabb_min_height.y, 0.0));
-    var noise_factor = 1.0;
-    let strength = rec.emission_noise.w;
-    if strength > 0.0 {
-        let at = (world - rec.noise_speed_scale.xyz * time) / rec.noise_speed_scale.w;
-        noise_factor = 1.0 - strength + 2.0 * strength * fog_fbm(at);
-    }
-    return rec.half_extents_density.w * factor * height * noise_factor;
-}
-
-// World-space AABB of this workgroup's froxel footprint: the 8x8 screen cell
-// at the slice's near and far depth bounds. Every thread computes the same
-// box, so no workgroup reduction is needed. `cell` is the workgroup's first
-// froxel (global id minus local id). Returns (min, max).
-fn fog_workgroup_aabb(p: FogParams, cell: vec2<i32>, k: f32, near: f32, dist: f32, n: f32, exponent: f32) -> array<vec3<f32>, 2> {
-    let grid = vec2<f32>(p.grid.xy);
-    let lo = clamp(vec2<f32>(cell) / grid, vec2<f32>(0.0), vec2<f32>(1.0));
-    let hi = clamp(vec2<f32>(cell + vec2<i32>(8)) / grid, vec2<f32>(0.0), vec2<f32>(1.0));
-    let z0 = fog_slice_depth(k, near, dist, n, exponent);
-    let z1 = fog_slice_depth(k + 1.0, near, dist, n, exponent);
-    var mn = vec3<f32>(1e30);
-    var mx = vec3<f32>(-1e30);
-    for (var ix = 0u; ix < 2u; ix++) {
-        for (var iy = 0u; iy < 2u; iy++) {
-            for (var iz = 0u; iz < 2u; iz++) {
-                let uv = vec2<f32>(select(lo.x, hi.x, ix == 1u), select(lo.y, hi.y, iy == 1u));
-                let z = select(z0, z1, iz == 1u);
-                let wpos = fog_world_at(p, uv * 2.0 - vec2<f32>(1.0), z);
-                mn = min(mn, wpos);
-                mx = max(mx, wpos);
-            }
-        }
-    }
-    return array<vec3<f32>, 2>(mn, mx);
 }
 
 // Cluster index of a froxel centre: `frag` in render-target pixels at view

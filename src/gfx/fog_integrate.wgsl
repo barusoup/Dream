@@ -27,13 +27,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var k = 0u; k < slices; k++) {
         let v = textureLoad(injected, vec3<i32>(xy, i32(k)), 0);
         // Slice thickness: the exponential ratio step at exponent 1 (the
-        // original form), the general slice-depth difference otherwise.
+        // original form), the general slice-depth difference otherwise. The
+        // exponent rides in `fog.tan_fov.w`.
         var dz: f32;
-        if fog.vol_meta.z == 1.0 {
+        if fog.tan_fov.w == 1.0 {
             dz = z * ratio_m1;
             z *= ratio;
         } else {
-            let z1 = fog_slice_depth(f32(k + 1u), near, dist, n, fog.vol_meta.z);
+            let z1 = fog_slice_depth_x(f32(k + 1u), near, dist, n, fog.tan_fov.w);
             dz = z1 - z;
             z = z1;
         }
@@ -44,4 +45,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         transmittance *= step;
         textureStore(integrated, vec3<i32>(xy, i32(k)), vec4<f32>(acc, transmittance));
     }
+}
+
+// Slice coordinate to view depth with the distribution exponent (see
+// `slice_depth` in gfx/fog.rs); exponent 1 is the exponential mapping of
+// fog_common.wgsl, taken exactly.
+fn fog_slice_depth_x(s: f32, near: f32, dist: f32, n: f32, exponent: f32) -> f32 {
+    let t = s / n;
+    var p = t;
+    if exponent != 1.0 {
+        p = pow(t, exponent);
+    }
+    return near * exp2(log2(dist / near) * p);
 }

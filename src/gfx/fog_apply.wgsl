@@ -46,7 +46,7 @@ fn fs_main(in: ApplyVsOut) -> @location(0) vec4<f32> {
 
     if !sky && z <= dist {
         // Integrated froxels: texel k holds the total up to the end of slice k.
-        let s = fog_depth_to_slice(z, near, dist, n, fog.vol_meta.z);
+        let s = fog_depth_to_slice_x(z, near, dist, n, fog.tan_fov.w);
         let w = clamp((s - 0.5) / n, 0.0, 1.0);
         let v = textureSampleLevel(integrated, lin, vec3<f32>(uv, w), 0.0);
         return vec4<f32>(v.rgb, v.a);
@@ -68,4 +68,15 @@ fn fs_main(in: ApplyVsOut) -> @location(0) vec4<f32> {
     let source = fog.ambient.rgb * fog.light.x + fog.sun_color.rgb * fog.light.y * fog_hg(cos_sd, fog.scatter.w);
     let in_scatter = v_end.rgb + v_end.a * fog.scatter.rgb * source * (1.0 - tf);
     return vec4<f32>(in_scatter, v_end.a * tf);
+}
+
+// Depth to slice coordinate with the distribution exponent in
+// `fog.tan_fov.w` (see `depth_to_slice` in gfx/fog.rs); exponent 1 is the
+// exponential mapping of fog_common.wgsl, taken with its exact expression.
+fn fog_depth_to_slice_x(z: f32, near: f32, dist: f32, n: f32, exponent: f32) -> f32 {
+    if exponent == 1.0 {
+        return n * log2(max(z, near) / near) / log2(dist / near);
+    }
+    let r = log2(max(z, near) / near) / log2(dist / near);
+    return n * pow(max(r, 0.0), 1.0 / exponent);
 }
