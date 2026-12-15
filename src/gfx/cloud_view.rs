@@ -68,6 +68,8 @@ pub(crate) struct ViewInputs<'a> {
     pub atmo: MarchInputs<'a>,
     pub base: vk::ImageView,
     pub detail: vk::ImageView,
+    /// Developer weather map (a dummy while none is supplied).
+    pub weather: vk::ImageView,
     /// The repeat sampler of the noise volumes.
     pub sampler: vk::Sampler,
     /// Linear view depth of the scene (metres, R32F), read by the march and composite.
@@ -128,6 +130,8 @@ impl CloudView {
                 BindKind::Sampled,
                 BindKind::Storage(COLOUR_FORMAT),
                 BindKind::Storage(DIST_FORMAT),
+                BindKind::Sampled,
+                BindKind::Sampler,
             ],
         );
         let resolve = PostPass::new(
@@ -219,14 +223,16 @@ impl CloudView {
         // Step growth per metre along the ray. Faster growth streaks the
         // distant clouds horizontally at every quality (visible in
         // scene_check's horizon shots), so quality scales the fine step and
-        // the budget, not the growth.
-        let growth = 0.00018;
+        // the budget, not the growth. The layered march samples more per ray
+        // than the single layer did, so growth is a little faster than the
+        // old 0.00018 to hold the budget at distance.
+        let growth = 0.00022;
         let block = ViewParams {
             inv_vp: view.inv_vp.to_cols_array_2d(),
             prev_vp: view.prev_vp.to_cols_array_2d(),
             cam: cp.cam,
             fwd: [view.forward.x, view.forward.y, view.forward.z, 0.0],
-            layer: cp.layer,
+            layer: cp.layers[0],
             screen: [
                 self.size.0 as f32,
                 self.size.1 as f32,
@@ -269,6 +275,8 @@ impl CloudView {
         m.bind_sampled(slot, 9, inputs.depth);
         m.bind_storage(slot, 10, self.low_colour.view, COLOUR_FORMAT);
         m.bind_storage(slot, 11, self.low_dist.view, DIST_FORMAT);
+        m.bind_sampled(slot, 12, inputs.weather);
+        m.bind_sampler(slot, 13, inputs.sampler);
         mark("cloud march");
         m.dispatch(cmd, slot, self.low.0, self.low.1);
 

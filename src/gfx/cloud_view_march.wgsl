@@ -18,6 +18,9 @@
 @group(0) @binding(9) var scene_depth: texture_2d<f32>;
 @group(0) @binding(10) var low_colour: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(11) var low_dist: texture_storage_2d<rg32float, write>;
+// Developer weather map (a dummy while none is supplied).
+@group(0) @binding(12) var weather_tex: texture_2d<f32>;
+@group(0) @binding(13) var weather_samp: sampler;
 
 // Farthest linear depth of the render-target pixels at q, read from the depth
 // texture, which may be at a coarser resolution than the render target.
@@ -59,29 +62,49 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let zenith_uv = atmo_skyview_uv(atmo, vec3<f32>(0.0, 1.0, 0.0), sun);
     let amb_zenith = textureSampleLevel(skyview, lut_sampler, zenith_uv, 0.0).rgb * atmo.camera.w;
 
-    var hit = CloudHit(vec3<f32>(0.0), 1.0, CLOUD_NO_HIT, CLOUD_NO_HIT);
-    var span = cloud_layer_span(cloud_planet_centre(cp.cam, cp.layer), dir, cp.layer);
-    if geom {
-        span.y = min(span.y, z / max(dot(dir, vp.fwd.xyz), 1e-3));
+    let jitter = fract(
+        0.7548776662 * f32(fp.x)
+            + 0.5698402910 * f32(fp.y)
+            + 0.61803398875 * f32(frame / 4u),
+    );
+    // March every live layer over its depth-clipped span, composite in
+    // ray-entry order and apply aerial perspective once. Near-camera fine/
+    // coarse steps scale with distance in `cloud_integrate_layer` so close
+    // and inside views stay finely sampled without overflowing the budget on
+    // 60 km horizon rays. Thin layers take a cheap uniform few-sample march.
+    var hits: array<CloudHit, 4>;
+    var entries: array<f32, 4>;
+    let empty = CloudHit(vec3<f32>(0.0), 1.0, CLOUD_NO_HIT, CLOUD_NO_HIT, 0.0);
+    for (var li = 0; li < 4; li++) {
+        hits[li] = empty;
+        entries[li] = CLOUD_NO_HIT;
+        let layer = cloud_layer_slot(cp, li, 0);
+        if cloud_layer_slot(cp, li, 1).x <= 0.0 {
+            continue;
+        }
+        var span = cloud_layer_span(cloud_planet_centre(cp.cam, layer), dir, layer);
+        if geom {
+            span.y = min(span.y, z / max(dot(dir, vp.fwd.xyz), 1e-3));
+        }
+        if span.y <= span.x {
+            continue;
+        }
+        let thin = layer.z < 1500.0;
+        let span_len = max(span.y - span.x, 1.0);
+        // Thin layers: uniform steps capped at about 900 m so grazing spans
+        // do not streak (a fixed 24 steps over a 60 km span aliased badly).
+        let thin_steps = clamp(u32(span_len / 900.0), 24u, 48u);
+        let fine = select(span_len / f32(thin_steps),
+            clamp(layer.z / max(vp.march.x * 0.75, 24.0), 16.0, 96.0), !thin);
+        let coarse = select(fine, fine * 3.5, !thin);
+        let budget = select(thin_steps, u32(vp.march.x) * 5u / 2u, !thin);
+        hits[li] = cloud_integrate_layer(cp, atmo, cloud_base, cloud_detail, weather_tex,
+            cloud_samp, weather_samp, tlut, skyview, lut_sampler, dir, span.x, span.y,
+            fine, coarse, budget, jitter, amb_zenith, vp.march.y, li);
+        entries[li] = span.x;
     }
-    if cp.shape.x > 0.0 && span.y > span.x {
-        // Near-camera fine/coarse steps scaled with distance in `cloud_integrate`
-        // so close/inside views stay finely sampled without overflowing budget on
-        // 60 km horizon rays. The fine cap sits above every quality's step for
-        // the default layer, so Low really is coarser than Medium (with the
-        // old 48 m cap Low and Medium sampled identically).
-        let fine = clamp(cp.layer.z / max(vp.march.x * 1.1, 24.0), 16.0, 96.0);
-        let coarse = fine * 2.5;
-        let budget = u32(vp.march.x) * 5u;
-        let jitter = fract(
-            0.7548776662 * f32(fp.x)
-                + 0.5698402910 * f32(fp.y)
-                + 0.61803398875 * f32(frame / 4u),
-        );
-        hit = cloud_integrate(cp, atmo, cloud_base, cloud_detail, cloud_samp, tlut, skyview,
-            lut_sampler, dir, span.x, span.y, fine, coarse, budget, jitter, amb_zenith,
-            vp.march.y);
-    }
+    let hit = cloud_apply_aerial(cp, atmo, skyview, lut_sampler, dir,
+        cloud_composite_layers(hits, entries));
 
     var back = max(hit.back, 1.0);
     if geom {

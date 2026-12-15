@@ -22,28 +22,50 @@
 @group(0) @binding(8) var panorama: texture_storage_2d<rgba16float, write>;
 // The previous frame's panorama.
 @group(0) @binding(9) var prev_panorama: texture_2d<f32>;
+// Developer weather map (a dummy while none is supplied).
+@group(0) @binding(10) var weather_tex: texture_2d<f32>;
+@group(0) @binding(11) var weather_samp: sampler;
 
 // Weight of a refreshed texel's new sample against its previous value.
 const PANORAMA_BLEND: f32 = 0.35;
 
 fn cloud_march(dir: vec3<f32>, texel: vec2<u32>, amb_zenith: vec3<f32>, jitter: f32) -> vec4<f32> {
-    if cp.shape.x <= 0.0 || dir.y < 0.0 {
+    if dir.y < 0.0 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    let o = cloud_planet_centre(cp.cam, cp.layer);
-    let span = cloud_layer_span(o, dir, cp.layer);
-    if span.y <= span.x {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    // March every live layer uniformly along its span (thin layers cheaply),
+    // composite in ray-entry order and apply aerial perspective once.
+    var hits: array<CloudHit, 4>;
+    var entries: array<f32, 4>;
+    let empty = CloudHit(vec3<f32>(0.0), 1.0, CLOUD_NO_HIT, CLOUD_NO_HIT, 0.0);
+    for (var li = 0; li < 4; li++) {
+        hits[li] = empty;
+        entries[li] = CLOUD_NO_HIT;
+        let layer = cloud_layer_slot(cp, li, 0);
+        if cloud_layer_slot(cp, li, 1).x <= 0.0 {
+            continue;
+        }
+        let o = cloud_planet_centre(cp.cam, layer);
+        let span = cloud_layer_span(o, dir, layer);
+        if span.y <= span.x {
+            continue;
+        }
+        // Thin layers fade out sooner: at grazing angles their span is huge
+        // and a fixed step budget would streak.
+        let march_len = select(layer.w, min(layer.w, 25000.0), layer.z < 1500.0);
+        let t1 = min(span.y, span.x + march_len);
+        if t1 <= span.x {
+            continue;
+        }
+        let steps = select(32u, u32(cp.look.z), layer.z >= 1500.0);
+        let dt = (t1 - span.x) / f32(max(steps, 1u));
+        hits[li] = cloud_integrate_layer(cp, atmo, cloud_base, cloud_detail, weather_tex,
+            cloud_samp, weather_samp, tlut, skyview, lut_sampler, dir, span.x, t1, dt, dt,
+            steps, jitter, amb_zenith, 0.0, li);
+        entries[li] = span.x;
     }
-    // Uniform panorama march along `[span.x, min(span.y, span.x + max_dist)]`.
-    let steps = cp.look.z;
-    let t1 = min(span.y, span.x + cp.layer.w);
-    if t1 <= span.x {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    }
-    let dt = (t1 - span.x) / steps;
-    let hit = cloud_integrate(cp, atmo, cloud_base, cloud_detail, cloud_samp, tlut, skyview,
-        lut_sampler, dir, span.x, t1, dt, dt, u32(steps), jitter, amb_zenith, 0.0);
+    let hit = cloud_apply_aerial(cp, atmo, skyview, lut_sampler, dir,
+        cloud_composite_layers(hits, entries));
     return vec4<f32>(hit.light, hit.trans);
 }
 

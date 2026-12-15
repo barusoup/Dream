@@ -91,6 +91,8 @@ impl CloudShadow {
                 BindKind::Sampled3d,
                 BindKind::Sampler,
                 BindKind::Storage(SHADOW_FORMAT),
+                BindKind::Sampled,
+                BindKind::Sampler,
             ],
         );
         Self {
@@ -108,7 +110,8 @@ impl CloudShadow {
 
     /// Record the map of frame `slot` for the sun direction `sun` (to the sun), with
     /// the cloud block `cp` (the camera of this frame) and the square `grid`.
-    /// `textures` are the noise volumes' base and detail views and their sampler.
+    /// `textures` are the noise volumes' base and detail views, their sampler
+    /// and the weather map view.
     pub(crate) fn record(
         &mut self,
         cmd: vk::CommandBuffer,
@@ -116,10 +119,10 @@ impl CloudShadow {
         cp: &CloudParams,
         grid: &ShadowGrid,
         sun: Vec3,
-        textures: (vk::ImageView, vk::ImageView, vk::Sampler),
+        textures: (vk::ImageView, vk::ImageView, vk::Sampler, vk::ImageView),
     ) {
         let slots = self.cloud.len();
-        let (base, detail, sampler) = textures;
+        let (base, detail, sampler, weather) = textures;
         let block = ShadowParams {
             grid: [
                 grid.centre[0],
@@ -138,6 +141,8 @@ impl CloudShadow {
         pass.bind_sampled(slot, 3, detail);
         pass.bind_sampler(slot, 4, sampler);
         pass.bind_storage(slot, 5, self.view(slot), SHADOW_FORMAT);
+        pass.bind_sampled(slot, 6, weather);
+        pass.bind_sampler(slot, 7, sampler);
         pass.dispatch(cmd, slot, SHADOW_SIZE, SHADOW_SIZE);
     }
 }

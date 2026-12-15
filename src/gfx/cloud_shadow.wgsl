@@ -19,6 +19,9 @@ const SHADOW_STEPS: u32 = 12u;
 @group(0) @binding(3) var cloud_detail: texture_3d<f32>;
 @group(0) @binding(4) var cloud_samp: sampler;
 @group(0) @binding(5) var out_map: texture_storage_2d<r32float, write>;
+// Developer weather map (a dummy while none is supplied).
+@group(0) @binding(6) var weather_tex: texture_2d<f32>;
+@group(0) @binding(7) var weather_samp: sampler;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -30,8 +33,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = sp.grid.xy + (uv - 0.5) * sp.grid.z;
     var t = 1.0;
     if sp.sun.y > 0.0 {
-        t = cloud_sun_transmittance(cp, cloud_base, cloud_detail, cloud_samp,
-            vec3<f32>(g.x, sp.sun.w, g.y), sp.sun.xyz, SHADOW_STEPS);
+        t = cloud_sun_transmittance(cp, cloud_base, cloud_detail, weather_tex,
+            cloud_samp, weather_samp, vec3<f32>(g.x, sp.sun.w, g.y), sp.sun.xyz,
+            SHADOW_STEPS);
     }
     textureStore(out_map, vec2<i32>(gid.xy), vec4<f32>(t, 0.0, 0.0, 0.0));
 }
