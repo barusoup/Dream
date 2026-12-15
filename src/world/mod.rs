@@ -272,6 +272,32 @@ struct Slot {
     instance: Option<Instance>,
 }
 
+/// Content hash of everything the sun shadow cascades draw: each active
+/// instance's model, shadow level, transform and culling state. `None` while
+/// any active instance is animating, because its vertices can change without
+/// a transform change; the renderer then skips the cascade cache for the frame.
+fn shadow_scene_hash(active: &[u32], slots: &[Slot]) -> Option<u64> {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ (active.len() as u64);
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+        hash ^= hash >> 29;
+    };
+    for &s in active {
+        let inst = slots[s as usize].instance.as_ref()?;
+        if inst.levels.iter().flatten().any(|mi| mi.is_animating()) {
+            return None;
+        }
+        mix(inst.model as u64);
+        mix(inst.shadow_level as u64);
+        mix(inst.distance_culled as u64);
+        for value in inst.last_transform.to_cols_array() {
+            mix(value.to_bits() as u64);
+        }
+    }
+    Some(hash)
+}
+
 /// The scene container. See the [module documentation](self).
 pub struct World {
     ctx: Arc<crate::gfx::GpuContext>,
@@ -633,7 +659,10 @@ impl World {
 
     /// [`Self::render`] plus `extra`, called in every pass after the world's
     /// own draws: custom geometry goes there, and it is drawn in shadow passes
-    /// too when it casts shadows (check [`DrawCtx::is_shadow_pass`]).
+    /// too when it casts shadows (check [`DrawCtx::is_shadow_pass`]). The sun
+    /// shadow cascade cache hashes only the world's instances, so call
+    /// [`crate::gfx::Renderer::invalidate_shadows`] when the extra geometry
+    /// moves or changes shape.
     pub fn render_with<F>(
         &mut self,
         renderer: &mut Renderer,
@@ -705,6 +734,10 @@ impl World {
         };
 
         visibility::prepare(&mut frame, dt);
+        // Let the renderer's sun shadow cascade cache skip layers whose fit,
+        // sun direction and scene content did not change this frame.
+        let shadow_hash = shadow_scene_hash(frame.active, frame.slots);
+        renderer.set_shadow_scene_hash(shadow_hash);
         rt_instances::build(&mut frame, renderer);
         let scene = SceneFrame {
             camera,

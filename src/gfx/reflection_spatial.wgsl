@@ -1,8 +1,10 @@
 // Screen-space reflections, pass 3: edge-aware spatial filter. A 5x5 kernel
-// whose radius grows with roughness (0 below roughness 0.05, about 3 texels at
-// max_roughness); mirror-like pixels are copied unfiltered so sharp reflections
-// stay sharp. Neighbours are weighted by a Gaussian, by linear-depth similarity
-// and by normal similarity, and blended premultiplied by confidence.
+// whose outer-tap spacing grows with roughness from 1 texel just above
+// roughness 0.05 to 3 texels at max_roughness; mirror-like pixels (roughness
+// below 0.05) are copied unfiltered so sharp reflections stay sharp.
+// Neighbours are weighted by a Gaussian, by linear-depth similarity, by
+// normal similarity and by roughness similarity, and blended premultiplied
+// by confidence.
 //
 // Mirror of `ReflectionParams`; see reflection_trace.wgsl.
 
@@ -66,9 +68,11 @@ fn spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
     let surf = surface_at(q);
     let rough = surf.b;
     let max_rough = P.surface.x;
-    let radius = 3.0 * clamp((rough - 0.05) / max(max_rough - 0.05, 1e-3), 0.0, 1.0);
+    // A rough surface always spreads its 5x5 kernel over at least adjacent
+    // texels; mirror-like pixels (rough < 0.05) stay unfiltered.
+    let radius = clamp(1.0 + 2.0 * (rough - 0.05) / max(max_rough - 0.05, 1e-3), 1.0, 3.0);
     let dc = depth_at(q);
-    if rough < 0.05 || radius < 0.5 || dc >= SKY_DEPTH * 0.5 || surf.a <= 0.1 {
+    if rough < 0.05 || dc >= SKY_DEPTH * 0.5 || surf.a <= 0.1 {
         textureStore(out_tex, q, centre);
         return;
     }
@@ -78,22 +82,22 @@ fn spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sum_w = 0.0;
     for (var dy = -2; dy <= 2; dy++) {
         for (var dx = -2; dx <= 2; dx++) {
-            let offset = vec2<i32>(round(vec2<f32>(f32(dx), f32(dy)) * radius * 0.5));
+            let step_v = vec2<f32>(f32(dx), f32(dy)) * radius * 0.5;
+            let offset = vec2<i32>(sign(step_v) * floor(abs(step_v) + vec2<f32>(0.5)));
             let sq = clamp(q + offset, vec2<i32>(0), max_q);
             let ds = depth_at(sq);
             if ds >= SKY_DEPTH * 0.5 {
                 continue;
             }
             let ss = surface_at(sq);
-            var ns = nc;
-            if ss.a > 0.1 {
-                ns = view_normal(ss);
-            }
+            if ss.a <= 0.1 { continue; }
+            let ns = view_normal(ss);
             let s = textureLoad(acc, sq, 0);
             let w_gauss = exp(-0.25 * f32(dx * dx + dy * dy));
             let w_depth = clamp(1.0 - abs(ds - dc) / (dc * DEPTH_EDGE + 1e-3), 0.0, 1.0);
             let w_normal = pow(max(dot(nc, ns), 0.0), 16.0);
-            let w = w_gauss * w_depth * w_normal;
+            let w_rough = exp(-abs(ss.b - rough) * 4.0);
+            let w = w_gauss * w_depth * w_normal * w_rough;
             sum_pm += s.rgb * s.a * w;
             sum_c += s.a * w;
             sum_w += w;

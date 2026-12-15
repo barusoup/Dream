@@ -96,8 +96,14 @@ fn shade_hit(origin: vec3<f32>, direction: vec3<f32>, max_t: f32, pixel: vec2<i3
     let sun_dir = normalize(P.sun_direction.xyz);
     let vis = visibility(world_pos + n * 0.03, sun_dir);
     let diffuse = max(dot(n, sun_dir), 0.0) * vis;
-    let reflectance = 1.0 - clamp(mat.params.y, 0.0, 1.0);
-    return vec4<f32>(mat.base.rgb * (fallback_sky(n) * reflectance + P.sun_color.rgb * (diffuse / PI) * reflectance) + mat.emissive.rgb, 1.0);
+    let metal = clamp(mat.params.y, 0.0, 1.0);
+    let reflectance = 1.0 - metal;
+    let f0 = mix(vec3<f32>(0.04), mat.base.rgb, metal);
+    // Off-screen fallback: sky + sun diffuse and a normal-direction sky
+    // reflection weighted by F0, so metals do not read as black outside the
+    // screen without the grazing-direction shimmer of a mirror lookup here.
+    let env_spec = fallback_sky(n) * f0;
+    return vec4<f32>(mat.base.rgb * (fallback_sky(n) * reflectance + P.sun_color.rgb * (diffuse / PI) * reflectance) + env_spec + mat.emissive.rgb, 1.0);
 }
 fn hash(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453); }
 @compute @workgroup_size(8, 8)

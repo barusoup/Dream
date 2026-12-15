@@ -96,12 +96,22 @@ fn denoise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
             let sv = view_of(sq, ds);
-            let ns = normal_at(sq, scale, full_max, nc);
             let plane = abs(dot(sv - pv, nc));
+            let pw = exp(-plane * plane / (2.0 * plane_tol * plane_tol));
+            // Plane weight under 1% cannot be rescued by the other factors:
+            // reject before the extra surface load and normal transform.
+            if pw < 0.01 {
+                continue;
+            }
+            let ns = normal_at(sq, scale, full_max, nc);
+            // dot^16 by four squarings (pow is ~20 instructions on some GPUs).
+            let nd = max(dot(nc, ns), 0.0);
+            let nd2 = nd * nd;
+            let nd4 = nd2 * nd2;
+            let nd8 = nd4 * nd4;
+            let nw = nd8 * nd8;
             let gw = exp(-f32(dx * dx + dy * dy) / 4.5);
             let dw = 1.0 - rel / DEPTH_EDGE;
-            let nw = pow(max(dot(nc, ns), 0.0), 16.0);
-            let pw = exp(-plane * plane / (2.0 * plane_tol * plane_tol));
             let w = gw * dw * nw * pw;
             sum += textureLoad(raw, sq, 0) * w;
             total += w;

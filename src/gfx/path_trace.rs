@@ -160,6 +160,8 @@ impl PtParams {
 pub(crate) struct PtInputs<'a> {
     pub surface: vk::ImageView,
     pub velocity: vk::ImageView,
+    /// This frame's lit scene colour (first-hit screen-space radiance reuse).
+    pub colour: vk::ImageView,
     /// Shared linear depth of this frame (reference primary normals).
     pub depth: Option<vk::ImageView>,
     pub rt: RtFrameBinds<'a>,
@@ -253,6 +255,7 @@ impl PathTrace {
             BindKind::StorageBuffer,
             BindKind::StorageBuffer,
             BindKind::StorageBuffer,
+            BindKind::Sampled,
         ];
         let temporal_kinds = [
             BindKind::Uniform,
@@ -501,6 +504,7 @@ impl PathTrace {
             .bind_storage_buffer(slot, 11, inputs.rt.prim_indices);
         self.trace_pass
             .bind_storage_buffer(slot, 12, inputs.rt.mesh_prims);
+        self.trace_pass.bind_sampled(slot, 13, inputs.colour);
         self.trace_pass.dispatch(cmd, slot, ww, wh);
 
         // 2. Temporal accumulation into history[write].

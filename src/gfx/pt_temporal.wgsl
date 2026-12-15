@@ -1,10 +1,12 @@
 // Real-time path tracing, pass 2: temporal accumulation of the raw
 // diffuse and specular estimates. Reprojects the previous history with
 // the scene velocity, rejects history whose stored depth disagrees with
-// the current surface (disocclusion), clips the reprojected history to
-// the current 3x3 neighbourhood, and blends with the current weight
-// (denoise.x). Mirror of PtParams in pt_trace.wgsl; depth_now/depth_prev
-// are the shared linear depth at its own resolution (depth.xy).
+// the current surface (disocclusion), clips the diffuse history to the
+// current 3x3 min/max box and the specular history to the local mean plus
+// or minus 1.5 sigma (SVGF-style variance clipping, floor 0.015), and
+// blends with the current weight (denoise.x). Mirror of PtParams in
+// pt_trace.wgsl; depth_now/depth_prev are the shared linear depth at its
+// own resolution (depth.xy).
 struct PtParams {
     size: vec4<f32>, full: vec4<f32>, depth: vec4<f32>, proj: vec4<f32>,
     view_from_world: mat4x4<f32>, world_from_view: mat4x4<f32>,
@@ -65,7 +67,7 @@ fn accumulate_pt(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     var mn_d = cur_d; var mx_d = cur_d;
-    var mn_s = cur_s; var mx_s = cur_s;
+    var sum_s = cur_s; var sum2_s = cur_s * cur_s; var n_s = 1.0;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
             let nq = clamp(q + vec2<i32>(dx, dy), vec2<i32>(0), max_q);
@@ -74,7 +76,7 @@ fn accumulate_pt(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let sd = textureLoad(diffuse_cur, nq, 0);
                 mn_d = min(mn_d, sd); mx_d = max(mx_d, sd);
                 let ss = textureLoad(specular_cur, nq, 0);
-                mn_s = min(mn_s, ss); mx_s = max(mx_s, ss);
+                sum_s += ss; sum2_s += ss * ss; n_s += 1.0;
             }
         }
     }
@@ -86,8 +88,12 @@ fn accumulate_pt(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(specular_out, q, cur_s);
         return;
     }
-    let half_s = max(0.5 * (mx_s - mn_s) * 1.4, vec4<f32>(0.025, 0.025, 0.025, 0.04));
-    let centre_s = 0.5 * (mn_s + mx_s);
-    let hist_s = clamp(textureSampleLevel(specular_hist, hist_sampler, prev_uv, 0.0), centre_s - half_s, centre_s + half_s);
+    // SVGF-style variance clipping for the specular history: keep it unless
+    // it leaves 1.5 sigma of the current neighbourhood, with a small floor so
+    // smooth metal can accumulate while moving highlights still react.
+    let mean_s = sum_s / n_s;
+    let var_s = max(sum2_s / n_s - mean_s * mean_s, vec4<f32>(0.0));
+    let half_s = max(sqrt(var_s) * 1.5, vec4<f32>(0.015, 0.015, 0.015, 0.0));
+    let hist_s = clamp(textureSampleLevel(specular_hist, hist_sampler, prev_uv, 0.0), mean_s - half_s, mean_s + half_s);
     textureStore(specular_out, q, mix(hist_s, cur_s, weight));
 }

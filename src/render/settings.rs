@@ -348,6 +348,13 @@ pub enum PathTracingMode {
 /// them and flat triangle normals otherwise; textures and normal maps are
 /// not sampled at secondary hits.
 ///
+/// Real-time mode regularizes secondary roughness with path depth (bounding
+/// secondary metal NEE fireflies), reuses the forward pass's lit colour for
+/// first hits that agree with the screen depth, clips its specular history
+/// to the local mean and variance, and a-trous filters with depth, normal and
+/// roughness weights. [`PathTracingMode::Reference`] runs none of these
+/// approximations, so it stays an unbiased ground truth.
+///
 /// Build from a preset ([`Self::medium`], [`Self::high`], [`Self::ultra`])
 /// or [`Default::default`] (medium), and assign the fields you change. The
 /// struct is `#[non_exhaustive]`. Values are clamped by

@@ -103,17 +103,24 @@ fn cloud_column_top(col: f32, cov: f32, ty: f32, top_var: f32) -> f32 {
 // (see `cloud_weather`). The weather decides coverage, type and wetness; the
 // 3D volumes only carve detail inside it. Wind shifts x and z (through the
 // layer stretch), evolution scrolls the noise along its y axis, and curl
-// bends the detail samples. Erosion is height-aware: inverted-Worley billows
-// carve cauliflower lobes near cumulus tops, fine noise wisps the bases.
+// bends the fine erosion samples. The noise frame is rotated off the world
+// axes so the 4-cell base tile does not read as a square grid of blobs.
+// Erosion is height-aware: inverted-Worley billows carve cauliflower lobes
+// near cumulus tops, fine noise wisps the bases and edges.
 //
-// `lod` skips the detail (curl, billows, erosion) and returns the base shape
-// only: the far steps of the light march, the cloud-on-cloud dimming and the
-// shadow map need the optical depth of the cloud mass, not its edges.
+// `fine_lod` scales the detail volume: the curl warp, the billows at period
+// scale / 3 and the wispy erosion at period scale / 20. Marches fade it out
+// as their step grows past the features' sampled size: distant samples then
+// cost the base and column fetches only, stay temporally stable instead of
+// aliasing into grit, and the march gets cheaper toward the horizon.
+// `fine_lod <= 0` skips the detail volume entirely and uses the base volume's
+// 8- and 16-cell Worley channels as free billows instead.
 // Samples are ordered cheapest-exit first: the weather coverage, then one
 // base fetch with an exact empty bound, and only then the column signal and
 // the detail fetches, so empty space costs one or two fetches.
 fn cloud_density(shape_tex: texture_3d<f32>, detail_tex: texture_3d<f32>,
-    samp: sampler, world: vec3<f32>, h: f32, li: i32, weather: vec4<f32>, lod: bool) -> f32 {
+    samp: sampler, world: vec3<f32>, h: f32, li: i32, weather: vec4<f32>,
+    fine_lod: f32) -> f32 {
     if h <= 0.0 || h >= 1.0 {
         return 0.0;
     }
@@ -131,8 +138,12 @@ fn cloud_density(shape_tex: texture_3d<f32>, detail_tex: texture_3d<f32>,
     let w_cb = smoothstep(0.62, 0.88, ty);
     let w_stratus = 1.0 - smoothstep(0.12, 0.38, ty);
     let w_cumulus = clamp(1.0 - w_cb - w_stratus, 0.0, 1.0);
-    var p = vec3<f32>(world.x * stretch_p.x + drift.x * t, world.y,
+    let p0 = vec3<f32>(world.x * stretch_p.x + drift.x * t, world.y,
         world.z * stretch_p.y + drift.y * t);
+    // Fixed rotation of the noise frame (cos/sin of 0.55 rad): breaks the
+    // world-axis alignment of the tiled base cells without a fetch.
+    let p = vec3<f32>(p0.x * 0.8525245 - p0.z * 0.5226872, p0.y,
+        p0.x * 0.5226872 + p0.z * 0.8525245);
     let evo = vec3<f32>(0.0, drift.z * t, 0.0);
     // Low-frequency Perlin-Worley at period scale: the cloud map. The y axis
     // is stretched (features 2.2x taller than wide) so columns stay coherent
@@ -168,21 +179,25 @@ fn cloud_density(shape_tex: texture_3d<f32>, detail_tex: texture_3d<f32>,
     // A cumulonimbus anvil spreads at the top: coverage widens there.
     let cov_h = mix(cov, min(cov + 0.3, 1.0), w_cb * smoothstep(0.8, 0.95, he));
     let scale_out = shape_p.y * weather.z * stretch_p.z;
-    if lod {
-        let shaped = clamp(base_v.r + (0.55 - he) * grad, 0.0, 1.0);
-        return cloud_coverage_shape(shaped, cov_h) * prof * scale_out;
-    }
-    // Curl bends only the detail samples: the base shape stays put while the
-    // billow and erosion detail writhes.
-    if style.w > 0.0 {
-        let curl_v = textureSampleLevel(detail_tex, samp, p * (2.0 / scale) + evo, 0.0);
-        p.x += (curl_v.g - 0.5) * style.w * scale * 0.12;
-        p.z += (curl_v.b - 0.5) * style.w * scale * 0.12;
-    }
-    // Billows: Worley fbm at period scale / 3 carves rounded cauliflower
-    // lobes, strongest near cumulus tops and weakest in sheets.
-    let billow = textureSampleLevel(detail_tex, samp, p * (3.0 / scale) + evo, 0.0).r;
+    // Billows: the detail volume's Worley fbm at period scale / 3 carves the
+    // rounded cauliflower lobes. When detail LOD is off, the base volume's
+    // 8- and 16-cell Worley channels blend into a free stand-in.
     let billow_w = smoothstep(0.3, 0.85, he) * (1.0 - 0.7 * w_stratus);
+    var pd = p;
+    var billow = clamp(base_v.b * 0.6 + base_v.a * 0.4, 0.0, 1.0);
+    if fine_lod > 0.05 {
+        let detail_w = smoothstep(0.05, 0.3, fine_lod);
+        // Curl bends the detail samples: the base shape stays put while the
+        // billows and wispy erosion writhe.
+        if style.w > 0.0 && detail_w > 0.01 {
+            let curl_v = textureSampleLevel(detail_tex, samp, p * (2.0 / scale) + evo, 0.0);
+            let warp = style.w * scale * 0.12 * detail_w;
+            pd.x += (curl_v.g - 0.5) * warp;
+            pd.z += (curl_v.b - 0.5) * warp;
+        }
+        let billow_detail = textureSampleLevel(detail_tex, samp, pd * (3.0 / scale) + evo, 0.0).r;
+        billow = mix(billow, billow_detail, detail_w);
+    }
     let lo = (1.0 - billow) * mix(0.3, 0.18, billow_w);
     let shaped = clamp(cloud_remap(base_v.r, lo, 1.0, 0.0, 1.0) + (0.55 - he) * grad, 0.0, 1.0);
     let d = cloud_coverage_shape(shaped, cov_h) * prof;
@@ -191,9 +206,12 @@ fn cloud_density(shape_tex: texture_3d<f32>, detail_tex: texture_3d<f32>,
     }
     // Fine erosion at period scale / 20: wispy at the base and the edges,
     // gentler inside billowing tops so the lobes stay crisp and solid.
-    let fine = textureSampleLevel(detail_tex, samp, p * (20.0 / scale) + evo, 0.0).r;
-    let erode = shape_p.w * 0.5
+    let erode = shape_p.w * 0.5 * fine_lod
         * (1.0 + 0.5 * (1.0 - smoothstep(0.0, 0.3, he)) - 0.4 * billow_w * smoothstep(0.3, 0.9, he));
+    if erode <= 1e-4 {
+        return d * scale_out;
+    }
+    let fine = textureSampleLevel(detail_tex, samp, pd * (20.0 / scale) + evo, 0.0).r;
     return cloud_remap(d, fine * clamp(erode, 0.0, 1.0), 1.0, 0.0, 1.0) * scale_out;
 }
 // Optical depth toward the sun from a point (planet frame, metres) through the
@@ -203,7 +221,7 @@ fn cloud_density(shape_tex: texture_3d<f32>, detail_tex: texture_3d<f32>,
 // cloud-on-cloud term: a sample in a low layer dims by the layers above it.
 fn cloud_layer_sun_tau(shape_tex: texture_3d<f32>,
     detail_tex: texture_3d<f32>, samp: sampler, local: vec3<f32>, sun: vec3<f32>,
-    o: vec3<f32>, cam: vec3<f32>, li: i32, steps: u32, weather: vec4<f32>, lod: bool) -> f32 {
+    o: vec3<f32>, cam: vec3<f32>, li: i32, steps: u32, weather: vec4<f32>, base_only: bool) -> f32 {
     let layer = cloud_layer_slot(li, 0);
     if cloud_layer_slot(li, 1).x <= 0.0 || steps == 0u {
         return 0.0;
@@ -233,7 +251,7 @@ fn cloud_layer_sun_tau(shape_tex: texture_3d<f32>,
         let q = local + sun * (t0 + (f32(j) + 0.5) * dt);
         let h = (length(q) - rb) / layer.z;
         tau += cloud_density(shape_tex, detail_tex, samp, cam + (q - o), h, li,
-            weather, lod) * CLOUD_EXTINCTION * dt;
+            weather, select(1.0, 0.0, base_only)) * CLOUD_EXTINCTION * dt;
         if tau > 7.0 {
             break;
         }
@@ -258,9 +276,11 @@ fn cloud_light_depth(shape_tex: texture_3d<f32>,
         let q = local + sun * (s + 0.5 * dt);
         let h = (length(q) - rb) / layer.z;
         // Full detail for the first two steps (the self-shadowing of the
-        // billows next to the sample), base shape beyond.
+        // billows next to the sample), base shape and free billows beyond:
+        // the far light steps only need the cloud mass's optical depth.
+        let fine_lod = select(1.0, 0.0, j >= 2u);
         tau += cloud_density(shape_tex, detail_tex, samp, cam + (q - o), h, li,
-            weather, j >= 2u) * CLOUD_EXTINCTION * dt;
+            weather, fine_lod) * CLOUD_EXTINCTION * dt;
         s += dt;
         dt *= 1.6;
     }
@@ -279,6 +299,11 @@ fn cloud_light_depth(shape_tex: texture_3d<f32>,
         var up_w = cloud_weather_base(weather_tex, wsamp, lj, world);
         if has_cells {
             up_w = cloud_weather_cells(lj, world.xz, up_w);
+        }
+        // A nearly clear upper layer would cost its march for almost no
+        // extinction; skip it.
+        if up_w.x <= 0.06 {
+            continue;
         }
         let up_steps = select(1u, 2u, above.z >= 1500.0);
         tau += cloud_layer_sun_tau(shape_tex, detail_tex, samp, local, sun, o, cam,
@@ -470,7 +495,7 @@ fn cloud_sheet_layer(atmo: AtmoParams, shape_tex: texture_3d<f32>,
     if has_cells {
         weather = cloud_weather_cells(li, world.xz, weather);
     }
-    let d = cloud_density(shape_tex, detail_tex, samp, world, 0.5, li, weather, false);
+    let d = cloud_density(shape_tex, detail_tex, samp, world, 0.5, li, weather, 1.0);
     if d <= 0.0 {
         return empty;
     }
@@ -548,7 +573,13 @@ fn cloud_integrate_layer(atmo: AtmoParams, shape_tex: texture_3d<f32>,
         if has_cells {
             weather = cloud_weather_cells(li, world.xz, weather);
         }
-        let d = cloud_density(shape_tex, detail_tex, samp, world, h, li, weather, false);
+        // Detail LOD from the step length: the fine erosion is period scale
+        // / 20 (cells about scale/80), so detail is kept below scale/165 and
+        // faded out by scale/65. Far samples then drop to the base and column
+        // fetches with free billows: clean and cheap.
+        let layer_scale = cloud_layer_slot(li, 1).z;
+        let fine_lod = 1.0 - smoothstep(layer_scale * 0.006, layer_scale * 0.015, fine_t);
+        let d = cloud_density(shape_tex, detail_tex, samp, world, h, li, weather, fine_lod);
         if !fine_mode {
             if d > 0.0 {
                 fine_mode = true;

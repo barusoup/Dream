@@ -47,6 +47,25 @@
 //! hit agrees with its depth. Other hits use material factors, emission, sky
 //! and a shadow-tested sun. Both tiers feed the next frame's forward shading.
 //!
+//! # Sun shadow cache
+//!
+//! Each sun-shadow cascade layer caches what it holds: its fitted light
+//! matrix, the sun direction bits and the scene content hash. A scheduled
+//! layer re-renders only when one of those changes (far-cascade staggering
+//! still applies); when nothing changed the frame records no shadow pass and
+//! no barrier for that layer, and untouched layers stay readable. When every
+//! layer is clean the shadow stage emits no GPU work.
+//!
+//! [`crate::world::World`] hashes every active instance's model, shadow level,
+//! culling state and transform, and supplies `None` while any active instance
+//! is animating (deforming vertices cannot be hashed cheaply), which disables
+//! the cache for that frame. Direct [`crate::gfx::Renderer::render_scene`]
+//! callers also run without a hash, so custom draw callbacks always render.
+//! Geometry added through [`crate::world::World::render_with`]'s extra callback
+//! is not part of the hash: call [`crate::gfx::Renderer::invalidate_shadows`]
+//! when it moves or changes shape. Camera motion changes the cascade fits, so
+//! the map follows the camera.
+//!
 //! # Ray-traced shadows
 //!
 //! Direct-light shadows can also be ray-traced: set
@@ -119,6 +138,20 @@
 //! and ambient occlusion comes from the paths. Ray-traced direct shadows,
 //! when configured, still shade direct light.
 //!
+//! Real-time mode adds two variance controls that the reference deliberately
+//! does not run, so the reference stays an unbiased ground truth. First,
+//! path-space roughness regularization (Kaplanyan & Dachsbacher 2013; OPSR
+//! 2021): secondary vertices add 0.02 to alpha = roughness^2 per path depth,
+//! which bounds the GGX peak of secondary sun and local-light NEE at smooth
+//! metal hits, the source of extreme metal fireflies, while barely changing
+//! rough surfaces. Second, first-hit screen-space radiance reuse: when the
+//! first hit of a traced leg agrees with this frame's linear depth, it reads
+//! the forward pass's lit colour instead of shading and tracing further (the
+//! same idea as the RT reflection trace). The temporal pass clips the
+//! specular history to 1.5 sigma of the current neighbourhood (SVGF-style
+//! variance clipping, floor 0.015) and the a-trous passes filter both
+//! estimates guided by depth, normal and roughness.
+//!
 //! [`PathTracingMode::Reference`] instead traces full primary rays from
 //! the unjittered camera and accumulates the running mean (rgba32f) while
 //! the camera, environment, lights and traced instance contents are
@@ -151,11 +184,13 @@
 //! default when it is not; see [`PathTracingSettings`].
 //!
 //! Measured against the reference (`scene_check`, mean abs diff inside
-//! the frame, /255): real-time path tracing 1.179 and the one-bounce RT
-//! path 2.432, down from 3.571 and 4.904 before the
+//! the frame, /255): real-time path tracing 1.260 and the one-bounce RT
+//! path 2.438, down from 3.571 and 4.904 before the
 //! primary sky matched the sky pass (the grey horizon band in the
 //! reference accounted for most of the gap). The white furnace stays at
-//! 0.00% relative error.
+//! 0.00% relative error. With first-hit reuse, the default 1280x720
+//! `pt_realtime` path-tracing pass measured 0.072 to 0.075 ms against
+//! 0.076 ms before it, within GPU timing noise.
 //!
 //! Measured path-tracing pass GPU time on the primary dev machine
 //! (RTX 5080, `scene_check --only pt_costs`, 1 sample per pixel, minimum
@@ -164,9 +199,12 @@
 //! 0.053 / 0.228 / 0.223 ms at 1 / 3 / 5 bounces and scale 1.0 gives
 //! 1.296 / 1.341 / 1.341 ms. At 2560x1440, scale 0.5 gives 0.187 / 1.400 /
 //! 0.586 ms and scale 1.0 gives 0.721 / 0.851 / 0.877 ms (maxima up to
-//! about 12 ms). Bounce count matters little in this open test scene
-//! because most paths terminate against the sky after one or two hits;
-//! resolution scale and samples per pixel dominate.
+//! about 12 ms). GPU clocks in the hidden window move these numbers a lot: a
+//! later run of the 1280x720 grid on the same machine measured 0.060 / 0.087 /
+//! 0.097 ms at scale 0.5 and 0.193 / 0.213 / 0.221 ms at scale 1.0. Bounce
+//! count matters little in this open test scene because most paths terminate
+//! against the sky after one or two hits; resolution scale and samples per
+//! pixel dominate.
 //!
 //! # The frame
 //!
@@ -429,21 +467,20 @@
 //! Clouds add to the post pass (the cloud shadow map is recorded before the
 //! scene pass). Measured by `scene_check`'s `clouds_timing` case (mean of the
 //! last 60 frames) on the development machine with TAA, ground camera on the
-//! horizon at 1280x720, fair weather, on an otherwise idle GPU:
-//! 0.11 ms with clouds off, 0.50 ms with [`CloudQuality::Low`], 0.52 ms with
-//! `Medium` and 0.56 ms with `High`. Inside the layer at 1280x720: 0.12, 1.0,
-//! 1.06 and 1.3 ms. At 2560x1440 the horizon view measured 0.24 ms off and
-//! 1.1 to 1.9 ms with clouds on across the qualities; inside the layer 0.26 ms
-//! off and 2.1 to 2.4 ms with clouds on. The single-layer renderer measured
-//! 0.11, 0.40, 0.45 and 0.48 ms on the same horizon view: the layers, weather
-//! texture and height-aware erosion cost about 16% more at `Medium`. Per pass
-//! at 720p `Medium` the march is 0.14 ms on the horizon and 0.26 ms inside,
-//! the resolve 0.1 to 0.3 ms, the cloud environment map 0.14 ms, the panorama
-//! refresh about 0.02 ms and the cloud shadow map under 0.01 ms; at 1440p the
-//! march is roughly four times the 720p figure. Each extra thick layer in view
-//! adds a march of its own; a sheet layer (thinner than 1500 m) costs one
-//! density sample per pixel. Other GPU work inflates the full-resolution
-//! passes, so measure on an idle GPU.
+//! horizon at 1280x720, fair weather, with other GPU work resident:
+//! 0.12 ms with clouds off, and 0.52 to 0.63 ms with clouds on across
+//! [`CloudQuality::Low`] to `High` (the quality differences were smaller than
+//! the run-to-run spread). Inside the layer at 1280x720: 0.14 ms off, 0.98 ms
+//! `Low`, 1.16 ms `Medium` and 1.30 ms `High`. At 2560x1440 the horizon view
+//! measured 0.24 ms off and 1.63 to 1.80 ms with clouds on; inside the layer
+//! 0.26 ms off and 2.04 to 2.34 ms with clouds on. Per pass at 720p `Medium`
+//! the march is 0.16 ms on the horizon and 0.46 ms inside, the resolve 0.11
+//! to 0.17 ms, the cloud environment map 0.14 to 0.15 ms, the panorama refresh
+//! about 0.02 ms and the cloud shadow map under 0.01 ms; at 1440p the march is
+//! 0.69 to 0.85 ms on the horizon and 1.18 to 1.36 ms inside. Each extra thick
+//! layer in view adds a march of its own; a sheet layer (thinner than 1500 m)
+//! costs one density sample per pixel. Other GPU work inflates the
+//! full-resolution passes, so measure on an idle GPU.
 //! The view cost scales with render size and view steps; the panorama and the
 //! shadow map are fixed-size.
 //!
@@ -466,6 +503,22 @@
 //! cloud shadow map multiplies all layers. Deep inside thick decks a diffuse
 //! transmission term carries the sunlight the scattering octaves lose, so an
 //! overcast base reads grey rather than sky-blue.
+//!
+//! The noise frame is rotated 0.55 rad off the world axes so the 4-cell base
+//! tile does not read as a square grid, and detail (curl warp, billows at
+//! `scale / 3`, wispy erosion at `scale / 20`) fades out between `scale * 0.006`
+//! and `scale * 0.015` of ray step. Past that band the base volume's 8- and
+//! 16-cell Worley channels stand in for the billows at no extra fetch; the
+//! light march takes full detail on its first two steps and base shape after
+//! that, upper-layer cloud-on-cloud transmittance and shadow-map samples for
+//! higher layers use base shape only, and a higher layer whose coverage is
+//! below 0.06 is skipped. Far samples therefore fetch less and stay stable
+//! instead of aliasing into grit. The default
+//! [`CloudSettings::fair_weather`] cumulus layer uses coverage 0.25, weather
+//! scale 50 km, density 1.35, scale 9 km, detail 0.55, curl 0.3 and thickness
+//! 2.5 km, with the faint cirrus layer at coverage 0.085 and density 0.16,
+//! leaving broad clearings and clustered towers instead of a dense uniform
+//! field.
 //!
 //! The weather map decides where clouds are; the 3D noise only carves detail
 //! inside it. Per layer, a tileable 2D map in world XZ (coverage, cloud type,

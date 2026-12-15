@@ -283,23 +283,14 @@ fn horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
         let n_angle = slice_angle(n, facing, in_u);
         let slice_len = length(vec2<f32>(dot(n, facing), dot(n, in_u)));
 
-        let step_a = PI / 32.0;
-        let dc_a = cos(step_a);
-        let ds_a = sin(step_a);
-        let b0 = -PI * 0.5 + 0.5 * step_a;
-        var cb = cos(b0);
-        var sb = sin(b0);
-        let cn = cos(n_angle);
-        let sn = sin(n_angle);
-        var slice_total = 0.0;
-        for (var k = 0u; k < 32u; k++) {
-            slice_total += cb * abs(sb * cn + cb * sn);
-            let next_cb = cb * dc_a - sb * ds_a;
-            let next_sb = sb * dc_a + cb * ds_a;
-            cb = next_cb;
-            sb = next_sb;
-        }
-        let inv_slice_total = 1.0 / max(slice_total, 1e-6);
+        // Analytic normalisation of the 32-sector cosine-lobe sum. The
+        // integral of cos(b) |sin(b + n)| over the hemisphere is
+        // cos(n) + n sin(n) for |n| <= pi/2, and the 32 midpoint sectors
+        // approximate it by 32/pi times that, so the inverse of the discrete
+        // slice total has a closed form. The sector sum is pi-periodic in n,
+        // so reduce n into [-pi/2, pi/2] first (back-facing normals).
+        let n_red = n_angle - PI * round(n_angle / PI);
+        let inv_slice_total = (PI / 32.0) / max(cos(n_red) + n_red * sin(n_red), 1e-4);
 
         var occ_ao = 0u;
         var occ_gi = 0u;
@@ -308,7 +299,8 @@ fn horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var side = -1.0; side <= 1.0; side += 2.0) {
             for (var j = 0u; j < steps; j++) {
                 let t0 = (f32(j) + noise2) / f32(steps);
-                let t = pow(t0, 1.55);
+                // ~t0^1.55: t0 * sqrt(t0) is within 3% and avoids a pow.
+                let t = t0 * sqrt(t0);
                 let step_px = max(t * radius_px, 1.0 + f32(j));
                 let sq = qf + vec2<f32>(0.5) + side * omega * step_px;
                 let sqi = vec2<i32>(floor(sq));
@@ -338,7 +330,8 @@ fn horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
 
                 if gi_on && dist < gi_radius {
                     let newly = bits & ~occ_gi;
-                    if newly != 0u {
+                    let dist_fade = 1.0 - smoothstep(0.65 * gi_radius, gi_radius, dist);
+                    if newly != 0u && dist_fade > 0.002 {
                         let sfq = min(sqi * scale, full_max);
                         var radiance = textureLoad(colour_tex, sfq, 0).rgb;
                         let lum = dot(radiance, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -352,7 +345,6 @@ fn horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
                         if ss.a > 0.1 {
                             ns = world_to_view_normal(decode_world_normal(ss));
                         }
-                        let dist_fade = 1.0 - smoothstep(0.65 * gi_radius, gi_radius, dist);
                         let w = sector_bits_weight(newly, n_angle)
                             * inv_slice_total
                             * dist_fade
@@ -371,19 +363,10 @@ fn horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
             if occ_ao == 0u {
                 visible += slice_len;
             } else if occ_ao != 0xFFFFFFFFu {
-                var cb_o = cos(b0);
-                var sb_o = sin(b0);
-                var slice_occ = 0.0;
-                for (var k = 0u; k < 32u; k++) {
-                    if ((occ_ao >> k) & 1u) == 1u {
-                        slice_occ += cb_o * abs(sb_o * cn + cb_o * sn);
-                    }
-                    let next_cb = cb_o * dc_a - sb_o * ds_a;
-                    let next_sb = sb_o * dc_a + cb_o * ds_a;
-                    cb_o = next_cb;
-                    sb_o = next_sb;
-                }
-                visible += slice_len * (1.0 - slice_occ * inv_slice_total);
+                // Sum only the set sectors (popcount order) instead of
+                // rotating through all 32 sectors of the hemisphere.
+                let occ = min(sector_bits_weight(occ_ao, n_angle) * inv_slice_total, 1.0);
+                visible += slice_len * (1.0 - occ);
             }
         }
         if gi_on {

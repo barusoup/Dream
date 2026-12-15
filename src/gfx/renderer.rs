@@ -462,6 +462,7 @@ impl Renderer {
             shadows: None,
             shadow_generation: 0,
             shadow_all_dirty: true,
+            shadow_scene: None,
             shadow_scene_pipeline: None,
             shadow_pulling_pipeline: shadow_pulling,
             local_lights: Vec::new(),

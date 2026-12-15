@@ -1,8 +1,9 @@
 // Screen-space reflections, pass 2: temporal accumulation. The previous
 // accumulated result is reprojected with the surface velocity, rejected where its
-// stored depth disagrees with the current surface, clamped to the current 3x3
-// neighbourhood (widened by 25%) and blended with the current trace. The blend
-// is premultiplied by confidence, so misses do not darken hits, and renormalised.
+// stored depth disagrees with the current surface, clamped to the local mean
+// plus or minus 1.5 sigma of the confident samples in the current 3x3
+// neighbourhood (floor 0.02) and blended with the current trace. The blend is
+// premultiplied by confidence, so misses do not darken hits, and renormalised.
 //
 // Mirror of `ReflectionParams`; see reflection_trace.wgsl.
 
@@ -59,16 +60,17 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let vel = textureLoad(velocity, min(q * scale, full_max), 0).xy;
     let prev_uv = qf * P.size.zw + vel;
 
-    // Current neighbourhood of confident samples, for clamping the history.
-    var mn = vec3<f32>(1e9);
-    var mx = vec3<f32>(-1e9);
+    // Current neighbourhood of confident samples, for variance clipping the
+    // history (SVGF-style: keep history within 1.5 sigma of the local mean).
+    var sum = vec3<f32>(0.0);
+    var sum2 = vec3<f32>(0.0);
     var count = 0.0;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
             let s = textureLoad(raw, clamp(q + vec2<i32>(dx, dy), vec2<i32>(0), max_q), 0);
             if s.a > 0.01 {
-                mn = min(mn, s.rgb);
-                mx = max(mx, s.rgb);
+                sum += s.rgb;
+                sum2 += s.rgb * s.rgb;
                 count += 1.0;
             }
         }
@@ -93,9 +95,10 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hist = textureSampleLevel(history, history_sampler, prev_uv, 0.0);
     var hist_rgb = hist.rgb;
     if count > 0.0 {
-        let centre = 0.5 * (mn + mx);
-        let half_range = 0.5 * (mx - mn) * 1.25 + vec3<f32>(1e-3);
-        hist_rgb = clamp(hist_rgb, centre - half_range, centre + half_range);
+        let mean = sum / count;
+        let sigma = sqrt(max(sum2 / count - mean * mean, vec3<f32>(0.0)));
+        let half_range = max(sigma * 1.5, vec3<f32>(0.02));
+        hist_rgb = clamp(hist_rgb, mean - half_range, mean + half_range);
     }
     let pm = mix(hist_rgb * hist.a, cur.rgb * cur.a, weight);
     let conf = mix(hist.a, cur.a, weight);

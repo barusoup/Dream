@@ -388,6 +388,7 @@ impl Renderer {
                         let inputs = PtInputs {
                             surface: self.targets.surface.view,
                             velocity: self.targets.velocity.view,
+                            colour: self.targets.color.view,
                             depth: depth_views.map(|views| views.now),
                             rt: rt_binds,
                             lights,

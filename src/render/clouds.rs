@@ -11,7 +11,10 @@
 //! moving a cell). The 3D noise volumes only carve detail inside the coverage
 //! the weather gives. Each layer blends height profiles by its effective cloud
 //! type (stratus to cumulonimbus): flat bases, billowy cumulus tops, thin
-//! streaky cirrus, and a cumulonimbus anvil shelf.
+//! streaky cirrus, and a cumulonimbus anvil shelf. The density noise frame is
+//! rotated off the world axes, and fine detail fades out with the ray step
+//! size (using base-volume Worley channels as a free billow stand-in beyond
+//! the fine band), so distant samples stay stable and cheaper.
 //!
 //! The view clouds are ray-marched per pixel at quarter resolution and
 //! reprojected between frames. They composite the layers in ray order, so the
@@ -195,16 +198,21 @@ impl CloudLayer {
         }
     }
 
-    /// Scattered fair-weather cumulus: flat base, billowy top.
+    /// Scattered fair-weather cumulus: flat base, billowy top. Coverage is
+    /// kept low and the weather map gets a fine enough scale to leave broad
+    /// clearings and clustered towers instead of a uniform popcorn field.
     pub fn cumulus() -> Self {
         Self {
-            coverage: 0.34,
+            coverage: 0.25,
             density: 1.35,
             base_altitude: 1500.0,
             thickness: 2500.0,
+            scale: 9000.0,
             detail: 0.55,
             cloud_type: CloudType::Cumulus.value(),
-            weather_amount: 0.7,
+            weather_scale: 50_000.0,
+            weather_amount: 0.8,
+            curl: 0.3,
             ..Self::off()
         }
     }
@@ -607,8 +615,8 @@ impl CloudSettings {
         let mut settings = base_settings();
         settings.layers[0] = CloudLayer::cumulus();
         settings.layers[2] = CloudLayer {
-            coverage: 0.12,
-            density: 0.18,
+            coverage: 0.085,
+            density: 0.16,
             ..CloudLayer::cirrus()
         };
         settings

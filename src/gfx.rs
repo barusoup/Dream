@@ -468,6 +468,10 @@ pub struct Renderer {
     /// Set when every cascade must render this frame (first use, settings
     /// change, resize, history reset); cleared once a frame renders them all.
     shadow_all_dirty: bool,
+    /// Scene content hash for the shadow-cascade cache, set by `World` just
+    /// before `render_scene` and consumed by that frame's pre-scene pass.
+    /// `None` (direct `render_scene` callers) renders every cascade per frame.
+    shadow_scene: Option<u64>,
     /// Depth-only variants of the scene pipeline, and of the pulling pipeline
     /// when one exists.
     shadow_scene_pipeline: Option<vk::Pipeline>,

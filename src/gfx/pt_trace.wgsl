@@ -13,6 +13,10 @@
 // lobe choice at secondary hits, and Russian roulette. Secondary hits shade
 // from the registered material factors, with interpolated vertex normals
 // where the mesh registered them (otherwise the flat triangle normal).
+// Real-time-only additions (absent from the unbiased reference): the first
+// hit of a leg reuses this frame's lit colour where it is on screen, and
+// secondary vertices apply path-space roughness regularization so smooth
+// metal secondary highlights cannot become fireflies.
 // Keep the shared core in step with pt_reference.wgsl.
 struct PtParams {
     size: vec4<f32>, full: vec4<f32>, depth: vec4<f32>, proj: vec4<f32>,
@@ -39,6 +43,8 @@ struct LightRecord {
 @group(0) @binding(10) var<storage, read> vertex_normals: array<vec4<f32>>;
 @group(0) @binding(11) var<storage, read> prim_indices: array<u32>;
 @group(0) @binding(12) var<storage, read> mesh_prims: array<vec4<u32>>;
+// Full-resolution lit scene colour of this frame (first-hit screen reuse).
+@group(0) @binding(13) var colour_tex: texture_2d<f32>;
 const PI: f32 = 3.14159265359;
 const SKY_DEPTH: f32 = 65000.0;
 fn decode_normal(s: vec4<f32>) -> vec3<f32> {
@@ -311,7 +317,33 @@ fn clamp_firefly(c: vec3<f32>) -> vec3<f32> {
     if lum > limit { return c * (limit / lum); }
     return c;
 }
-fn trace_path(origin: vec3<f32>, dir_in: vec3<f32>, primary_normal: vec3<f32>, primary_depth: f32, use_primary_normal: bool, rng: ptr<function, u32>) -> vec3<f32> {
+// Path-space regularization (Kaplanyan & Dachsbacher 2013; OPSR 2021): a
+// secondary vertex adds 0.02 to alpha (= roughness^2) per path depth. This
+// bounds the GGX peak next-event estimation sees on a smooth metal hit (the
+// source of extreme secondary fireflies); rough surfaces barely change.
+fn regularized_rough(rough: f32, bounce: u32) -> f32 {
+    let alpha = rough * rough + 0.02 * f32(bounce + 1u);
+    return sqrt(min(alpha, 1.0));
+}
+// First-hit screen-space radiance reuse: when `world_pos` is visible in this
+// frame's depth and colour, return the lit colour the forward pass already
+// computed (alpha 1), else alpha 0. Mirrors `shade_hit` in rt_reflection.wgsl.
+fn screen_reuse(world_pos: vec3<f32>) -> vec4<f32> {
+    let view_pos = (P.view_from_world * vec4<f32>(world_pos, 1.0)).xyz;
+    if view_pos.z >= -P.proj.x { return vec4<f32>(0.0); }
+    let ndc = vec2<f32>(view_pos.x / (-view_pos.z * P.proj.z * P.proj.w), view_pos.y / (-view_pos.z * P.proj.z));
+    let uv = ndc * 0.5 + vec2<f32>(0.5);
+    if any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) { return vec4<f32>(0.0); }
+    let hp = clamp(vec2<i32>(uv * P.full.xy), vec2<i32>(0), vec2<i32>(P.full.xy) - vec2<i32>(1));
+    let dp = clamp(vec2<i32>(uv * P.depth.xy), vec2<i32>(0), vec2<i32>(P.depth.xy) - vec2<i32>(1));
+    let expected = -view_pos.z;
+    let hd = textureLoad(linear_depth, dp, 0).r;
+    if hd < SKY_DEPTH && abs(hd - expected) <= max(0.05, expected * 0.02) {
+        return vec4<f32>(textureLoad(colour_tex, hp, 0).rgb, 1.0);
+    }
+    return vec4<f32>(0.0);
+}
+fn trace_path(origin: vec3<f32>, dir_in: vec3<f32>, primary_normal: vec3<f32>, primary_depth: f32, use_primary_normal: bool, use_screen: bool, rng: ptr<function, u32>) -> vec3<f32> {
     var throughput = vec3<f32>(1.0);
     var radiance = vec3<f32>(0.0);
     var pos = origin;
@@ -329,15 +361,23 @@ fn trace_path(origin: vec3<f32>, dir_in: vec3<f32>, primary_normal: vec3<f32>, p
             radiance += throughput * sky(esc);
             break;
         }
+        if bounce == 0u && use_screen {
+            let reused = screen_reuse(hit.pos);
+            if reused.a > 0.5 {
+                radiance += throughput * reused.rgb;
+                break;
+            }
+        }
         // Reference primary hits may substitute the G-buffer's
         // interpolated normal (see pt_reference.wgsl).
         if bounce == 0u && use_primary_normal && abs(length(hit.pos - pos) - primary_depth) <= max(0.05, primary_depth * 0.02) { hit.n = primary_normal; }
         let wo = -dir;
+        let rough = regularized_rough(hit.rough, bounce);
         if P.opt.z > 0.5 { radiance += throughput * hit.emissive; }
         let did_sun_nee = P.opt.x > 0.5 && dot(hit.n, sun_dir) > 0.0;
-        if P.opt.x > 0.5 { radiance += throughput * nee(hit.pos, hit.n, wo, hit.base, hit.rough, hit.metal, rng); }
+        if P.opt.x > 0.5 { radiance += throughput * nee(hit.pos, hit.n, wo, hit.base, rough, hit.metal, rng); }
         if bounce + 1u >= bounces { break; }
-        let s = sample_bsdf(hit.base, hit.rough, hit.metal, hit.n, wo, rng);
+        let s = sample_bsdf(hit.base, rough, hit.metal, hit.n, wo, rng);
         exclude_disk = did_sun_nee;
         throughput *= s.weight;
         if dot(throughput, vec3<f32>(0.2126, 0.7152, 0.0722)) < 1e-5 { break; }
@@ -388,13 +428,13 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         if metal < 0.5 {
             var rng = hash_seed(vec2<u32>(pixel), frame * 131u + s * 17u + 1u, 7u);
             let dir = cosine_dir(n, rand2(&rng));
-            let sample = clamp_firefly(trace_path(origin, dir, vec3<f32>(0.0), 0.0, false, &rng));
+            let sample = clamp_firefly(trace_path(origin, dir, vec3<f32>(0.0), 0.0, false, true, &rng));
             diffuse_sum += sample;
         }
         var rng2 = hash_seed(vec2<u32>(pixel), frame * 137u + s * 19u + 3u, 13u);
         let vs = vndf_sample(wo, n, rough, rand2(&rng2));
         let weight = spec_weight(f0p, vs.half, wo, vs.dir, n, rough);
-        let arriving = clamp_firefly(trace_path(origin, vs.dir, vec3<f32>(0.0), 0.0, false, &rng2));
+        let arriving = clamp_firefly(trace_path(origin, vs.dir, vec3<f32>(0.0), 0.0, false, true, &rng2));
         spec_sum += arriving * weight / max(split, vec3<f32>(1e-3));
     }
     let inv = 1.0 / f32(spp);

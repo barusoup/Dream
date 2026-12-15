@@ -20,6 +20,9 @@ impl Renderer {
         let cmd = record.cmd;
         let frame = record.frame;
         let scene_enabled = record.scene_enabled;
+        // Content hash for this frame's shadow-cascade cache (set by World
+        // just before render_scene; `None` for direct render_scene callers).
+        let shadow_scene = self.shadow_scene.take();
         // The slot fence was waited above, so its TLAS and build inputs can be
         // safely rewritten. Mark the build separately in the GPU timings.
         let rt_shadow_settings = self.rt_shadow_settings();
@@ -88,6 +91,7 @@ impl Renderer {
                     camera,
                     &request.env,
                     settings,
+                    shadow_scene,
                     draw,
                 );
             }
