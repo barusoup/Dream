@@ -339,20 +339,99 @@
 //! Clouds add to the post pass (the cloud shadow map is recorded before the
 //! scene pass). Measured by `scene_check`'s `clouds_timing` case (mean of the
 //! last 60 frames) on the development machine with TAA, ground camera on the
-//! horizon at 1280x720: 0.11 ms with clouds off, 0.40 ms with
-//! [`CloudQuality::Low`], 0.45 ms with `Medium` and 0.48 ms with `High`.
-//! Inside the layer at 1280x720: 0.12, 0.41, 0.49 and 0.54 ms. At 2560x1440
-//! the horizon view measured 0.24 ms off and 0.83 to 1.02 ms with clouds on
-//! across the qualities; inside the layer 0.26 ms off and 1.04 to 1.17 ms with
-//! clouds on. At 1440p the fixed passes (env map, sky) vary by about 0.1 ms
-//! between runs, more than the march differs between qualities. Measure on an
+//! horizon at 1280x720, after the layered-weather overhaul (best of several
+//! runs; the shared GPU varies by a few tenths of a millisecond between runs):
+//! 0.11 ms with clouds off, 0.68 ms with [`CloudQuality::Low`], 0.85 ms with
+//! `Medium` and 0.81 ms with `High`. Inside the layer at 1280x720: 0.12, 0.75,
+//! 0.91 and 0.84 ms. At 2560x1440 the horizon view measured 0.25 ms off and
+//! 1.6 to 2.1 ms with clouds on across the qualities; inside the layer 0.26 ms
+//! off and 2.2 to 2.8 ms with clouds on. Before the overhaul the same measures
+//! were 0.11, 0.40, 0.45 and 0.48 ms on the horizon at 720p (0.24 off, 0.83 to
+//! 1.02 ms on at 1440p): the layered weather roughly doubles the fair-weather
+//! cloud cost, because patchy coverage keeps more samples weighted (and light-
+//! marched) than the single dome layer did. That is the price of the new
+//! weather; `CloudQuality::Low` is the cheaper setting. Measure on an
 //! otherwise idle GPU: other GPU work inflates the full-resolution passes by
-//! several milliseconds. Per pass at 720p the march is 0.035 to 0.10 ms by
-//! quality and view, the resolve 0.10 to 0.22 ms, the panorama refresh about
-//! 0.02 ms and the cloud shadow map about 0.002 ms; at 1440p the march is
-//! 0.17 to 0.41 ms.
+//! several milliseconds. Per pass at 720p the march is 0.23 to 0.93 ms by
+//! quality and view, the resolve 0.05 to 0.15 ms, the panorama refresh about
+//! 0.02 ms and the cloud shadow map about 0.02 ms; at 1440p the march is
+//! roughly four times the 720p figure.
 //! The view cost scales with render size and view steps; the panorama and the
 //! shadow map are fixed-size.
+//!
+//! # Clouds: layers, weather and transitions
+//!
+//! [`CloudSettings`] holds up to four independent layers
+//! ([`MAX_CLOUD_LAYERS`], each a [`CloudLayer`]), ordered low to high plus a
+//! spare. Every layer has its own altitude, thickness, type default, coverage,
+//! density, scale, detail, wind, evolution, stretch, curl, tint and weather
+//! settings, and the march composites them in ray order, so the camera can sit
+//! below, between or above them: looking down on a low deck from an aircraft
+//! works, with the high layers above the camera composited behind it. A layer
+//! at coverage `0` is skipped and costs nothing. Thin layers (cirrus,
+//! altostratus decks) take a cheap few-sample march; thick layers take the
+//! quality budget. Sun shadowing and the light march account for every layer,
+//! so high decks dim the low ones (cloud-on-cloud shadows), and the cloud
+//! shadow map multiplies all layers.
+//!
+//! The weather map decides where clouds are; the 3D noise only carves detail
+//! inside it. Per layer, a tileable 2D map in world XZ is generated on the GPU
+//! (coverage, cloud type, wetness, top variation), at the layer's
+//! `weather_scale`, drifting with `wind` and evolving with `evolution`;
+//! `weather_amount` sets how strongly it drives coverage and type against the
+//! layer defaults. Developers can instead supply their own RGBA map
+//! ([`CloudWeatherMap`]: R coverage, G type, B wetness, A top variation), or
+//! override regions with [`WeatherCell`]s — position, radius, falloff,
+//! coverage, type and density in world XZ. Move a cell each frame to roll a
+//! storm in; a coverage-`0` cell burns a clear patch.
+//!
+//! Cloud type runs `0` (stratus) to `1` (cumulonimbus) — see [`CloudType`] for
+//! named values. The height profile blends by type: flat sheet, rooted dome,
+//! or dense column with an anvil shelf; a height gradient keeps bases solid
+//! and flat while billows carve the tops and fine noise wisps the bases.
+//! Presets: [`CloudSettings::fair_weather`] (scattered cumulus plus faint
+//! cirrus, the default), [`CloudSettings::cumulus_congestus`],
+//! [`CloudSettings::stratocumulus`], [`CloudSettings::overcast`] (stratus plus
+//! altostratus), [`CloudSettings::altocumulus`], [`CloudSettings::cirrus`],
+//! [`CloudSettings::wispy`], [`CloudSettings::storm`] (cumulonimbus with
+//! anvil, dark bases) and [`CloudSettings::sea_of_clouds`] (a dense low deck
+//! with altostratus above, for flying over).
+//!
+//! Everything is live: assign new settings any frame, no rebuild. Blend two
+//! weather states with [`CloudSettings::lerp`] or drive them with
+//! [`CloudWeatherTransition`]. Colour knobs sit at the top level: `albedo`,
+//! `sun_tint`, `ambient_tint`, `powder`, the phase lobes (`phase_forward`,
+//! `phase_back`), the multiple-scattering octaves (`scatter_octave2`,
+//! `scatter_octave3`, `scatter_attenuation`), the silver lining and ambient
+//! scales, plus `precipitation` (darker bases) and `storm_darkening`.
+//!
+//! ```no_run
+//! # fn drive(renderer: &mut dream::gfx::Renderer, dt: f32) {
+//! use dream::render::{CloudSettings, CloudWeatherTransition, RenderSettings, WeatherCell};
+//! // A storm cell rolls in over twenty seconds while the sky darkens.
+//! let mut transition = CloudWeatherTransition::new(
+//!     CloudSettings::fair_weather(),
+//!     CloudSettings::storm(),
+//!     20.0,
+//! );
+//! let mut storm_cell = WeatherCell::new([-30_000.0, -40_000.0], 25_000.0);
+//! storm_cell.cloud_type = 1.0;
+//! // each frame:
+//! let mut clouds = transition.advance(dt);
+//! storm_cell.position[0] += 400.0 * dt;
+//! clouds.weather_cells = vec![storm_cell.clone()];
+//! let mut settings = RenderSettings::medium();
+//! settings.clouds = Some(clouds);
+//! renderer.set_render_settings(settings);
+//! # }
+//! ```
+//!
+//! Migration from the flat single-layer settings: `coverage`, `density`,
+//! `base_altitude`, `thickness`, `scale`, `detail`, `wind` and `evolution`
+//! moved into `layers[0]` (and the other layers); `silver_lining`, `ambient`,
+//! `quality` and `shadow_strength` stayed at the top level. For example,
+//! `settings.coverage = 0.7` becomes `settings.layers[0].coverage = 0.7`.
+//! `clouds: None` remains pixel-identical to the pre-layered renderer.
 //!
 //! # Custom scene shaders
 //!
@@ -547,7 +626,10 @@ pub use atmosphere::{
 pub(crate) use atmosphere::{
     MULTISCATTER_SIZE, PlanetKm, SKY_IRRADIANCE_SCALE, TRANSMITTANCE_SIZE,
 };
-pub use clouds::{CloudQuality, CloudSettings};
+pub use clouds::{
+    CloudLayer, CloudQuality, CloudSettings, CloudType, CloudWeatherMap, CloudWeatherTransition,
+    MAX_CLOUD_LAYERS, MAX_WEATHER_CELLS, WeatherCell,
+};
 #[cfg(not(target_os = "macos"))]
 pub(crate) use clouds::{
     MAX_MARCH_DISTANCE, PANORAMA_SIZE, PANORAMA_STEPS, PANORAMA_STRIDE, quality_params,
