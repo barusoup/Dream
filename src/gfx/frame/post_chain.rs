@@ -377,6 +377,7 @@ impl Renderer {
                     let inputs = PtInputs {
                         surface: self.targets.surface.view,
                         velocity: self.targets.velocity.view,
+                        depth: depth_views.map(|views| views.now),
                         rt: rt_binds,
                         lights,
                     };
@@ -403,7 +404,7 @@ impl Renderer {
                         },
                     };
                     let params = PtParams::new(&setup, working, depth_size);
-                    if chain.is_reference() {
+                    if chain.is_reference() && inputs.depth.is_some() {
                         let (max_samples, spp) = match pt_settings.mode {
                             crate::render::PathTracingMode::Reference { max_samples } => {
                                 (max_samples, pt_settings.samples_per_pixel)
