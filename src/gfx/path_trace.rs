@@ -767,6 +767,28 @@ pub(crate) fn vndf_pdf(wi: Vec3, v: Vec3, n: Vec3, rough: f32) -> f32 {
     ggx_d(noh, rough) * g1_exact(nov, rough) / (4.0 * nov)
 }
 
+/// CPU mirror of `sun_disk_pushout` in `pt_trace.wgsl`/`pt_reference.wgsl`:
+/// the direction at angular distance `rad` from `sun` along the azimuth of
+/// `d` (identity when `d` is already outside the disk or `rad` is 0).
+#[cfg(test)]
+pub(crate) fn sun_disk_pushout_dir(d: Vec3, sun: Vec3, rad: f32) -> Vec3 {
+    if rad <= 0.0 {
+        return d;
+    }
+    let sun = sun.normalize();
+    let cosang = d.dot(sun);
+    let cosr = rad.cos();
+    if cosang <= cosr {
+        return d;
+    }
+    let tang = d - sun * cosang;
+    let tl = tang.length();
+    if tl < 1e-6 {
+        return d;
+    }
+    sun * cosr + (tang / tl) * rad.sin()
+}
+
 /// Power-heuristic MIS weight of technique `a` against technique `b`.
 #[cfg(test)]
 pub(crate) fn mis_weight(pdf_a: f32, pdf_b: f32) -> f32 {
@@ -943,6 +965,24 @@ mod tests {
         assert_eq!(mis_weight(1.0, 0.0), 1.0);
         assert_eq!(mis_weight(0.0, 1.0), 0.0);
         assert_eq!(mis_weight(0.0, 0.0), 0.5);
+    }
+
+    #[test]
+    fn path_trace_sun_disk_pushout_excludes_the_disk() {
+        let sun = Vec3::Y;
+        let rad = 0.00465f32;
+        // Inside the disk: pushed out to exactly the disk radius, same azimuth.
+        let inside = Vec3::new(0.001, 1.0, 0.002).normalize();
+        let out = sun_disk_pushout_dir(inside, sun, rad);
+        let angle = sun.cross(out).length().atan2(sun.dot(out));
+        assert!((angle - rad).abs() < 1e-5, "pushed angle {angle}");
+        assert!(out.x * inside.z - out.z * inside.x > -1e-6);
+        // Outside the disk and with no radius: unchanged.
+        let outside = Vec3::new(0.2, 1.0, 0.0).normalize();
+        assert_eq!(sun_disk_pushout_dir(outside, sun, rad), outside);
+        assert_eq!(sun_disk_pushout_dir(inside, sun, 0.0), inside);
+        // Exactly toward the sun has no azimuth to push along: unchanged.
+        assert_eq!(sun_disk_pushout_dir(sun, sun, rad), sun);
     }
 
     #[test]
