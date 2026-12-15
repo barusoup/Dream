@@ -51,6 +51,12 @@ the full suite is the final confirmation, not the edit loop.
 - Scene shaders write three colour outputs: colour, velocity and the surface encoding (`surface_encode`, `lighting.wgsl`). Shadow passes are depth-only: check `ctx.pass()`. Alpha-blended geometry belongs to `ScenePass::Transparent` (after sky and fog; write no velocity or surface). LoD crossfades are opaque: mesh and impostor both draw in the main pass and split pixels with `lod_dither` (`lighting.wgsl`), never by alpha. Call `lighting_begin` before `lighting_eval`.
 - Checks: `cargo run --release --bin scene_check` (per-feature and preset images, CPU references) and `cargo run --release --bin world_check` (culling, LOD and instancing).
 
+## Models
+
+- `.d3m` (`dream::model::d3m`, `src/model/d3m/`, spec in `docs/d3m.md`) is the runtime model format: BC7 mip chains (`dream::texture::PreparedTexture`), quantised and cache-ordered meshes, CRC-checked sections. `Model::load_d3m` / `Model::to_d3m`; there is one version and no legacy reader.
+- Textures from `.d3m` may hold only `DecodedTexture::prepared` with empty `pixels`: read texels through `rgba8()` or `with_pixels()`, never index `pixels` directly.
+- Checks: `cargo test --lib d3m`, `cargo run --release --bin d3m_check` (GPU render vs the GLB, PSNR floors; PNGs in `target/d3m-check/`), `cargo run --release --bin d3m_convert -- in.glb --bench 9` (size, load time, memory, quantisation error).
+
 ## Media
 
 - `dream::media` (feature `media`, off by default; `cargo check --features media`): still images, video and audio through external FFmpeg processes. `VideoPlayer` and `Image::upload` hand frames to Dream as GPU textures. Source: `src/media/`.

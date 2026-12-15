@@ -452,3 +452,29 @@ fn backdrop_paths_are_public() {
     assert!(matches!(frame.cmds[0].texture, CmdTexture::Backdrop));
     let _: fn(&mut DrawList, dream::ui::Rect, dream::ui::Color, f32) = DrawList::backdrop_rounded;
 }
+
+#[test]
+fn d3m_and_prepared_texture_paths_are_public() {
+    use dream::model::d3m::{TextureEncoding, WriteOptions};
+    use dream::texture::{PrepareOptions, PreparedFormat, PreparedTexture, bc7};
+    let rgba = vec![200u8; 8 * 8 * 4];
+    let prepared = PreparedTexture::from_rgba8(&rgba, 8, 8, PrepareOptions::default());
+    assert_eq!(prepared.format(), PreparedFormat::Bc7);
+    assert_eq!(prepared.level_count(), 4);
+    assert_eq!(bc7::level_bytes(8, 8), 64);
+    let texture = DecodedTexture::from_prepared(std::sync::Arc::new(prepared));
+    assert_eq!(texture.rgba8().len(), rgba.len());
+    let options = WriteOptions {
+        textures: TextureEncoding::Png,
+        ..WriteOptions::lossless()
+    };
+    let round_trip = Model::default()
+        .to_d3m(&options)
+        .map(|bytes| Model::load_d3m(&bytes));
+    assert!(
+        matches!(round_trip, Ok(Ok(_))),
+        "an empty model round trips"
+    );
+    let _: fn(&std::path::Path) -> Result<std::sync::Arc<Model>, String> =
+        |p| Model::load_d3m_file(p);
+}

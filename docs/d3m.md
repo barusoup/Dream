@@ -1,272 +1,254 @@
-# `.d3m` - Dream 3D Model format (version 1)
+# `.d3m`: the Dream 3D Model format
 
-Status: loader in `dream::model::Model::load_d3m`, exporter in Lucid's
-`tools/lmap_export.py` (run through `tools/build_lmap_default.py`), tests in
-`src/model/d3m.rs`.
+Status: version 1. Reader and writer in `dream::model::d3m`
+(`src/model/d3m/`): `Model::load_d3m`, `Model::load_d3m_file`,
+`Model::to_d3m` and `Model::save_d3m_file`. The `d3m_convert` tool converts
+glTF/GLB files, and `d3m_check` renders `.d3m` against the source on the GPU.
 
-`.d3m` is Dream's own 3D model format. It is one self-contained file: geometry,
-materials, images, a node tree, skins and animation clips. It is open source
-with Dream, and any Dream project can use it.
+`.d3m` is Dream's runtime model format. One file holds a whole `Model`:
+meshes, materials, textures, the node tree, skins and animation clips. It is
+open source with Dream, and any Dream project can use it.
 
-## Why Dream has its own format
+## Goals
 
-glTF is good for interchange, but it is not a runtime format:
+glTF is an interchange format. A glTF file needs JSON accessor resolution,
+PNG/JPEG decoding and mip generation at load, then keeps four bytes per texel
+in memory. `.d3m` stores what the engine uploads:
 
-- JSON accessors and buffer views add a parse and indirection layer.
-- External `.bin` and image URIs break the one-file package model.
-- Extensions are open-ended. A file can require behaviour the engine does not
-  have.
-- Implementations disagree about UVs, tangents, animation sampling and image
-  color spaces.
+| | glTF/GLB | `.d3m` (default) |
+| --- | --- | --- |
+| Textures | PNG/JPEG, decoded at load, mips built on the GPU | BC7 mip chains, copied to the GPU as stored |
+| Texture memory | 4 bytes per texel, no mips | 1 byte per texel, with mips |
+| Vertex data | `f32` | quantised within a stated error, decoded to `f32` |
+| Mesh order | as authored | vertex-cache and vertex-fetch optimised |
+| Integrity | none | CRC-32 per section, full validation |
 
-`.d3m` fixes the layout. The loader reads typed arrays, checks them once, and
-hands them to `Mesh` without a scene-graph walk per vertex. There is one
-geometry layout, one image rule and one animation rule. Unsupported features
-are rejected, not half-loaded.
+Measured with `d3m_convert --bench` (release build, median of several loads):
 
-The trade-off is deliberate: tools must convert to `.d3m`. Dream does not
-decode FBX or glTF at runtime. The import step runs on a workstation, where an
-extra conversion costs nothing, and the game gets a small, predictable loader.
+| Model | Source | Load | CPU memory | `.d3m` | Load | CPU memory |
+| --- | --- | --- | --- | --- | --- | --- |
+| DamagedHelmet (5 x 2048² maps) | GLB 3.6 MiB | 334 ms | 96.6 MiB | 13.1 MiB | 28 ms | 27.3 MiB |
+| Lucid map (44 meshes, 39 maps) | old `.d3m` 32.3 MiB | 247 ms | 356 MiB | 16.1 MiB | 22 ms | 39.6 MiB |
+
+A BC7 file is larger on disk than a GLB of JPEGs, because JPEG has no GPU
+equivalent: the GLB pays for its size with decode time and four times the
+memory. `TextureEncoding::Png` gives the smallest lossless file and decodes at
+load like glTF.
+
+Quality: `d3m_check` renders the helmet from its GLB and from `.d3m`; BC7
+frames measure 44-61 dB PSNR against the GLB frames and RGBA8 48-61 dB. The
+default vertex quantisation on the helmet errs by 0.015 mm in position,
+0.007 degrees in normals and 8e-6 in UV.
 
 ## Space and units
 
-- Meters.
-- Right-handed, +Y up, +Z forward. This matches glTF.
-- A character faces +Z in bind pose. The origin is between the feet.
+- Metres. Right-handed, +Y up, +Z forward, as glTF.
 - Rotations are quaternions in `[x, y, z, w]` order.
+- Matrices are column-major `[f32; 16]`.
 
 ## Container
 
 All integers are little-endian.
 
 ```text
-offset  size  field
-0       4     magic "D3M1"
-4       2     version, 1
-6       2     flags, 0 in v1
-8       4     manifest length
-12      n     manifest, UTF-8 JSON
-       4      section count (u32)
-       16*k   section table
-       ...    section payload
+header (32 bytes)
+  0   magic            [u8; 4]  "D3MF"
+  4   version          u16      1
+  6   flags            u16      0
+  8   section count    u32
+  12  manifest offset  u32      = 32 + count * 32 (right after the table)
+  16  manifest length  u32
+  20  manifest crc     u32      CRC-32 (IEEE) of the manifest bytes
+  24  file length      u64      the whole file
+section table (count * 32 bytes)
+  0   codec            u8       0 stored, 1 DEFLATE (raw, no zlib header)
+  1   lane             u8       delta filter lane: 0 (none), 1, 2 or 4
+  2   stride           u16      element size the filter walks (0 if none)
+  4   crc              u32      CRC-32 of the stored bytes
+  8   offset           u64      absolute, 16-byte aligned
+  16  stored length    u64
+  24  raw length       u64      after inflating and unfiltering
+manifest           UTF-8 JSON
+payloads           in table order, each 16-byte aligned, zero padding between
 ```
 
-Each section table entry:
+Sections are stored in table order and never overlap. A stored section has
+equal stored and raw lengths. A raw length must be whole `stride` elements.
 
-```text
-tag       4 bytes printable ASCII, unique
-offset    u32 absolute byte offset, 4-byte aligned
-length    u32 byte length
-reserved  u32, 0 in v1
-```
-
-Sections must not overlap and must sit after the table. The loader rejects
-duplicate tags, misaligned sections, overlapping sections, unknown versions and
-non-zero flags.
-
-The JSON manifest is small (one object per mesh, material, node and clip). The
-per-vertex and per-key data stays in binary sections. JSON is easy for tools;
-the hot arrays never pass through it.
+**Filter.** Before compression, a section may be delta-filtered. The writer
+picks the lane and stride from the data type, for example `2` and `6` for
+`unorm16x3` positions. Each `lane`-byte little-endian integer of every
+`stride`-byte element is replaced by its wrapping difference from the same
+lane of the previous element. The bytes are then written as `stride` planes:
+byte 0 of every element, then byte 1, and so on. Neighbouring vertices, keys
+and indices are similar, so the planes hold long runs of small values that
+DEFLATE packs well. To decode: inflate, rebuild the elements from the planes,
+then take the prefix sum per lane. The writer keeps DEFLATE only when it
+saves at least 5%.
 
 ## Manifest
 
+The manifest is JSON. Unknown fields are rejected, so a file using a feature
+this reader lacks fails instead of half-loading. Payloads are referenced by
+section index. Omitted fields take the defaults shown in this abridged
+example.
+
 ```json
 {
-  "format": 1,
-  "name": "LMap Default",
+  "name": "helmet",
+  "generator": "dream 0.1.0",
+  "textures": [
+    { "width": 2048, "height": 2048, "levels": 12, "format": "bc7",
+      "usage": "color", "section": 0 }
+  ],
   "materials": [
-    {
-      "name": "concrete",
-      "base_color": [0.72, 0.71, 0.67, 1.0],
-      "metallic": 0.0,
-      "roughness": 0.9,
-      "emissive": [0.0, 0.0, 0.0],
-      "emissive_strength": 1.0,
-      "double_sided": false,
-      "base_color_texture": "IMG0",
-      "metallic_roughness_texture": null,
-      "normal_texture": null,
-      "normal_scale": 1.0,
-      "occlusion_texture": null,
-      "occlusion_strength": 1.0,
-      "emissive_texture": null,
-      "alpha_mode": "opaque",
-      "alpha_cutoff": 0.5
-    }
+    { "name": "Material_MR",
+      "base_color": [1, 1, 1, 1], "metallic": 1, "roughness": 1,
+      "emissive": [0, 0, 0], "emissive_strength": 1,
+      "double_sided": false, "alpha_mode": "opaque", "alpha_cutoff": 0.5,
+      "normal_scale": 1, "occlusion_strength": 1,
+      "base_color_texture": { "texture": 0, "uv": 0,
+        "transform": { "offset": [0, 0], "rotation": 0, "scale": [1, 1], "uv": 1 },
+        "wrap": ["repeat", "repeat"], "filter": ["linear", "linear"] },
+      "metallic_roughness_texture": null, "normal_texture": null,
+      "occlusion_texture": null, "emissive_texture": null,
+      "unsupported": [] }
   ],
   "meshes": [
-    {
-      "name": "concrete",
-      "material": 0,
-      "node": 0,
-      "vertices": 50820,
-      "indices": 56388,
-      "normals": true,
-      "uvs": true,
-      "uvs1": false,
-      "tangents": false,
-      "joints": false,
-      "weights": false
-    }
+    { "name": "mesh_helmet", "material": 0, "node": 0,
+      "vertices": 14556, "indices": 46356,
+      "index":    { "section": 1, "format": "u16" },
+      "position": { "section": 2, "format": "unorm16x3",
+                    "min": [-0.94, -0.9, -0.8], "max": [0.94, 0.9, 0.82] },
+      "normal":   { "section": 3, "format": "oct16" },
+      "uv0":      { "section": 4, "format": "unorm16x2", "min": [0, 0], "max": [1, 1] } }
   ],
   "nodes": [
-    {
-      "name": "World",
-      "translation": [0.0, 0.0, 0.0],
-      "rotation": [0.0, 0.0, 0.0, 1.0],
-      "scale": [1.0, 1.0, 1.0],
-      "children": []
-    }
+    { "name": "node_damagedHelmet", "translation": [0, 0, 0],
+      "rotation": [0, 0, 0, 1], "scale": [1, 1, 1], "children": [], "mesh": 0 }
   ],
-  "skins": [],
-  "clips": []
+  "skins": [ { "joints": [1, 2], "inverse_binds": 5 } ],
+  "clips": [
+    { "name": "wave", "duration": 1.0, "channels": [
+      { "node": 1, "target": "rotation", "interpolation": "linear",
+        "keys": 3, "times": 6, "values": 7 } ] }
+  ]
 }
 ```
 
-- `name` is 1-256 characters.
-- Every mesh names one material. A mesh may name a node or be in object space.
-- Nodes form a forest. A node has one parent at most. Every node must be
-  reachable from a root; a cycle is rejected.
-- `roots` are the nodes no other node names as a child.
+### Textures
 
-## Mesh sections
+| `format` | Payload |
+| --- | --- |
+| `bc7` | `levels` BC7 levels, largest first, back to back; each level is `ceil(w/4) * ceil(h/4)` 16-byte blocks |
+| `rgba8` | `levels` RGBA8 levels, back to back |
+| `png`, `jpeg` | one encoded image; `levels` is 1 and the reader builds the chain |
 
-Mesh `i` uses these tags, where `i` is three decimal digits (`000`..`999`):
+Level `l` is `max(1, width >> l)` by `max(1, height >> l)`. `levels` is at
+most the full chain. `usage` is `color` (sRGB: base colour and emissive; mips
+average in linear light), `normal` (mips renormalise) or `data`
+(metallic-roughness, occlusion). The colour space is chosen by the material
+slot, as in glTF. Metallic-roughness packs roughness in G and metallic in B.
 
-| Tag | Type | Required | Meaning |
-| --- | --- | --- | --- |
-| `P<i>` | `[f32; 3]` | yes | positions |
-| `N<i>` | `[f32; 3]` | if `normals` | normals |
-| `U<i>` | `[f32; 2]` | if `uvs` | UV0 |
-| `S<i>` | `[f32; 2]` | if `uvs1` | UV1 |
-| `T<i>` | `[f32; 4]` | if `tangents` | tangent xyz + bitangent sign |
-| `J<i>` | `[u16; 4]` | if `joints` | joint indices |
-| `W<i>` | `[f32; 4]` | if `weights` | joint weights |
-| `I<i>` | `u32` | yes | triangle indices |
+The reader shares one chain between every material that names the texture.
+Devices without BC sampling get the chain decoded to RGBA8 on the CPU at upload.
 
-Rules:
+### Materials
 
-- Every attribute has exactly `vertices` elements; the index section has
-  exactly `indices` elements.
-- `indices` is a multiple of three and every index is below `vertices`.
-- Positions and normals must be finite.
-- Skinned meshes have both joints and weights.
-- A static mesh may omit all skin data.
+These follow glTF's metallic-roughness model and its defaults. `alpha_mode` is
+`opaque`, `mask` or `blend`. A texture reference names a texture, a UV set
+(`uv`, 0 or 1), an optional `KHR_texture_transform` (`transform.uv`
+overrides the set), the wrap modes for S and T (`repeat`, `clamp`, `mirror`),
+and the magnification and minification filters (`linear`, `nearest`).
+`unsupported` lists source features the engine cannot draw, so tools still
+see them.
 
-Vertex data is split by attribute, not interleaved. The importer can upload
-each array as it is, and an optional attribute costs no space when absent.
+### Meshes
 
-## Images and materials
+Each attribute is one section of `vertices` elements. The index section has
+`indices` elements, a multiple of three, each below `vertices`.
 
-Image sections use tags `IMG0`, `IMG1`, ... and contain PNG or JPEG bytes. They
-are embedded in the file and decoded once. A material names image section tags
-directly. There are no paths, URLs or external files.
+| Attribute | Formats |
+| --- | --- |
+| `index` | `u16`, `u32` |
+| `position` (required) | `f32x3`; `unorm16x3` with `min`/`max` |
+| `normal` | `f32x3`; `oct16` |
+| `tangent` | `f32x4`; `oct16s` (octahedral xy, then a sign word: negative = -1) |
+| `uv0`, `uv1` | `f32x2`; `unorm16x2` with `min`/`max` |
+| `joints` | `u8x4`, `u16x4` |
+| `weights` | `f32x4`, `unorm16x4`, `unorm8x4` |
 
-- Base color and emissive images are sRGB.
-- Metallic-roughness, normal and occlusion images are linear data.
-- Metallic-roughness packs roughness in G and metallic in B, the glTF layout.
-- Alpha modes are `opaque`, `mask` and `blend`.
-- Texture filtering is linear with mipmaps. v1 has no per-texture sampler
-  choice; repeated wrapping is the rule.
+- `unorm16` decodes as `min + (max - min) * q / 65535` per component.
+- `oct16` is a pair of `i16` octahedral coordinates scaled by 32767.
+- Joints and weights come together. Joint indices must be below the joint
+  count of the model's skins. The writer zeroes joints whose weight is zero.
+- `mesh.node` places a static mesh in object space with that node's rest
+  transform.
 
-Textures are not GPU-compressed in v1. The loader decodes RGBA8, which is the
-current Dream path. KTX2/Basis is a later version, not a silent extension.
+### Nodes, skins, clips
 
-## Skins
+- Nodes form a forest: no node has two parents and there are no cycles. The
+  roots are the nodes no other node names as a child.
+- A skin's `inverse_binds` section holds one matrix per joint. Without it,
+  every joint uses the identity.
+- A channel targets `translation`, `rotation` or `scale` of a node, with
+  `step`, `linear` or `cubic` interpolation. `times` is a section of `keys`
+  `f32` seconds: non-negative, sorted, at most the clip duration. Channels
+  with equal times share one section. `values` holds `f32` x3 (x4 for
+  rotation) per key. Cubic keys store in-tangent, value and out-tangent.
 
-```json
-"skins": [
-  {
-    "joints": [1, 2, 3],
-    "inverse_bind_section": "IBM0"
-  }
-]
+## Writing
+
+`WriteOptions::default()` writes BC7 textures, quantises, optimises and
+compresses:
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `textures` | `Bc7` | `Bc7`, `Rgba8` (lossless, decode-free) or `Png` (smallest lossless file) |
+| `quantize` | on | the attribute formats above, within the tolerances |
+| `position_tolerance` | 0.0002 | largest position error (model units); a mesh too large for unorm16 stays `f32` |
+| `uv_tolerance` | 1/32768 | largest UV error |
+| `optimize` | on | Forsyth vertex-cache triangle order, then first-use vertex order (unused vertices dropped) |
+| `compress` | on | delta filter plus DEFLATE where it saves at least 5% |
+
+`WriteOptions::lossless()` stores `f32` attributes and RGBA8 chains in the
+original order. Textures already prepared (a loaded `.d3m`) are copied, not
+re-encoded. Identical images in the same role are stored once.
+
+```text
+cargo run --release --bin d3m_convert -- model.glb model.d3m [--textures bc7|rgba8|png]
+    [--lossless] [--no-quantize] [--no-optimize] [--no-compress]
+    [--position-tolerance M] [--name NAME] [--bench N]
 ```
 
-`joints` are node indices. `IBM0` holds one column-major `mat4` (`[f32; 16]`)
-per joint. If the section is missing, identity matrices are used. More than 256
-joints is rejected by the playermodel importer, not by the container.
+The BC7 encoder searches modes 6, 1 (64 partitions, best four by estimate), 4
+and 5 (all rotations), with least-squares endpoint refinement. It runs on all
+cores: about 2 s per 2048² texture with its mips.
 
-## Animations
+## Validation and limits
 
-```json
-"clips": [
-  {
-    "name": "run",
-    "duration": 0.8,
-    "channels": [
-      {
-        "node": 1,
-        "target": "rotation",
-        "interpolation": "linear",
-        "times_section": "K0TM",
-        "values_section": "K0VL"
-      }
-    ]
-  }
-]
-```
+A malformed or hostile file returns an error; it does not panic. Tests flip
+random bytes, truncate files and replace every manifest number with edge
+values.
 
-- Targets are `translation`, `rotation` or `scale`.
-- Values are `[f32; 4]` per key, one per time. Rotation uses all four
-  components; translation and scale use xyz.
-- Times are seconds, sorted, non-negative, inside the clip duration.
-- Interpolation is `linear` or `step`. `cubic` is rejected in v1 because the
-  file would need per-key tangents; a future version can add a tangent section.
-- Clips animate nodes of this model only. There is no runtime retargeting.
+- The header, table, alignment, ordering and lengths are checked before any
+  payload is read. A DEFLATE section may not claim more than 1040 times its
+  stored size, which bounds allocation before inflating.
+- Each section's CRC is checked when it is read. Its raw length must equal
+  what the manifest implies.
+- Indices are checked against the vertex count, and joints against the
+  skins. Positions, normals, UVs, weights, transforms, factors, matrices and
+  keys must be finite. Key times must be ordered. Every reference must be in
+  range.
+- Limits: 2^20 sections, 64 MiB manifest, 2^26 vertices per mesh, 65,536
+  meshes and textures, 2^20 nodes, 16384² textures.
 
-Retargeting and baking happen at import. A locomotion clip must not carry root
-motion; the server moves the player.
+## Not in version 1
 
-## Limits
-
-- Manifest: 8 MiB.
-- Sections: 65,536.
-- Meshes: 1,000.
-- Vertices per mesh: 16,000,000.
-- Indices per mesh: 48,000,000.
-- Node name: 256 bytes.
-- Every section length and count is checked before allocation or indexing.
-
-## Security
-
-- No code, no scripts, no external URIs.
-- Every index is bounds checked.
-- Section offsets and lengths are validated; overlaps are rejected.
-- Images go through Dream's existing image decoder.
-- A malformed model returns an error; it does not panic.
-
-Fuzzing targets: header, section table, manifest decoder and each array
-conversion.
-
-## What v1 does not have
-
-These are explicit gaps, not silent fallbacks:
+These are gaps in the engine's `Model` as well as in the format. Each needs
+a new manifest field, which version 1 readers reject.
 
 - Morph targets.
-- Vertex colors.
-- Mesh compression or GPU texture compression.
-- Multiple LOD levels in one file. Build separate `.d3m` files and add them as
-  `LodModel` levels; the map importer does not need them yet.
-- Cubic-spline animation keys.
-- Per-texture samplers.
-
-Each one can be added in a later version with a new manifest field and a
-version bump. The loader rejects fields it does not understand only when the
-version changes; within v1, unknown manifest fields are ignored for forward
-compatibility of tools.
-
-## Import
-
-`tools/lmap_export.py` in Lucid is the reference exporter. It builds
-geometry in Blender and writes the sections and manifest directly. A general
-importer will:
-
-1. Import glTF, FBX, OBJ, DAE, USD or another Blender-supported format.
-2. Apply transforms and units.
-3. Triangulate.
-4. Bake materials to the PBR fields above and embed the images.
-5. Write `.d3m`.
-
-The runtime never sees the source format. This keeps the engine's attack
-surface to one decoder and gives every source the same feature set.
+- Vertex colours.
+- Several LODs in one file. Build one `.d3m` per level and add them as
+  `LodModel` levels.

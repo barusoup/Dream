@@ -15,7 +15,7 @@ pub mod shapes;
 
 pub use anim::{AnimClip, Channel, Interpolation, Key, NodePose, PlayMode, Player, Target};
 
-mod d3m;
+pub mod d3m;
 mod gltf;
 mod instance;
 mod material;
