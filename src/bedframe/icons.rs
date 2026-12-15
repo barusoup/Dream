@@ -76,11 +76,19 @@ pub enum Icon {
     Wrench,
     /// `list`
     List,
+    /// `power`
+    Power,
+    /// `folder-open`
+    FolderOpen,
+    /// `download`
+    Download,
+    /// `external-link`
+    ExternalLink,
 }
 
 impl Icon {
     /// Every icon; apps register the whole set once at startup.
-    pub const ALL: [Icon; 22] = [
+    pub const ALL: [Icon; 26] = [
         Icon::Undo,
         Icon::Redo,
         Icon::Box,
@@ -103,6 +111,10 @@ impl Icon {
         Icon::Grid,
         Icon::Wrench,
         Icon::List,
+        Icon::Power,
+        Icon::FolderOpen,
+        Icon::Download,
+        Icon::ExternalLink,
     ];
 
     /// Stable name (atlas key / diagnostics).
@@ -130,6 +142,10 @@ impl Icon {
             Icon::Grid => "grid",
             Icon::Wrench => "wrench",
             Icon::List => "list",
+            Icon::Power => "power",
+            Icon::FolderOpen => "folder-open",
+            Icon::Download => "download",
+            Icon::ExternalLink => "external-link",
         }
     }
 
@@ -158,6 +174,10 @@ impl Icon {
             Icon::Grid => "grid-3x3",
             Icon::Wrench => "wrench",
             Icon::List => "list",
+            Icon::Power => "power",
+            Icon::FolderOpen => "folder-open",
+            Icon::Download => "download",
+            Icon::ExternalLink => "external-link",
         }
     }
 
@@ -315,6 +335,23 @@ impl Icon {
                 El::Path("M3 6h.01"),
                 El::Path("M3 12h.01"),
                 El::Path("M3 18h.01"),
+            ],
+            Icon::Power => &[
+                El::Path("M12 2v10"),
+                El::Path("M18.4 6.6a9 9 0 1 1-12.77.04"),
+            ],
+            Icon::FolderOpen => &[El::Path(
+                "m6 14 1.45-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.55 6a2 2 0 0 1-1.94 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2",
+            )],
+            Icon::Download => &[
+                El::Path("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"),
+                El::Path("m7 10 5 5 5-5"),
+                El::Path("M12 15V3"),
+            ],
+            Icon::ExternalLink => &[
+                El::Path("M15 3h6v6"),
+                El::Path("M10 14 21 3"),
+                El::Path("M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"),
             ],
         }
     }
