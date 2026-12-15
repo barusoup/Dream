@@ -88,7 +88,11 @@ impl Widget for Text<'_> {
         if let Some(a) = self.align {
             st.align = a;
         }
-        ui.label(rect, self.text, st);
+        if self.wrap {
+            ui.label_wrapped(rect, self.text, st);
+        } else {
+            ui.label(rect, self.text, st);
+        }
         Response::plain(rect, ui, u64::MAX, false)
     }
     fn interact(self, ui: &mut Ui, _rect: Rect) -> (Response, PaintOp) {
@@ -98,6 +102,16 @@ impl Widget for Text<'_> {
         }
         if let Some(a) = self.align {
             st.align = a;
+        }
+        if self.wrap {
+            // Wrapped text paints through the layout path at the solved
+            // rect's width: record it now so the height-for-width
+            // measurement and the painted lines agree.
+            let text = self.text;
+            return PaintOp::record(ui, _rect, move |ui| {
+                ui.label_wrapped(_rect, text, st);
+                Response::plain(_rect, ui, u64::MAX, false)
+            });
         }
         let lo = ui.view.arena.len() as u32;
         ui.view.arena.push_str(self.text);
