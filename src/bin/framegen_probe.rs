@@ -225,6 +225,52 @@ fn run(loop_: &ActiveEventLoop) -> bool {
         return true;
     }
 
+    // --resize-cycles N: plain swapchain recreation (same size) while
+    // frame generation stays on; must never hang or crash.
+    if let Some(cycles) = arg("--resize-cycles").and_then(|v| v.parse::<usize>().ok()) {
+        let mut s = FrameGenSettings::default();
+        s.multiplier = 2;
+        renderer.set_frame_generation(Some(s));
+        for cycle in 0..cycles {
+            for _ in 0..10 {
+                let yaw = -std::f32::consts::FRAC_PI_2 + YAW_RATE * start.elapsed().as_secs_f32();
+                let mut camera = Camera::default();
+                camera.set_aspect(width as f32 / height as f32);
+                camera.position = position;
+                camera.set_look(yaw, PITCH);
+                let env = LightingEnv {
+                    cam_pos: position.extend(0.0).to_array(),
+                    ..LightingEnv::with_sun(2.2, 0.6, 3.0)
+                };
+                let frame = SceneFrame {
+                    camera: &camera,
+                    lighting: &lighting,
+                    env,
+                    scene_rect: None,
+                    ui: None,
+                };
+                match renderer.render_scene(&frame, |draw| {
+                    for object in objects.iter_mut() {
+                        models.draw_pbr(draw, &mut object.gpu, &object.instance, &lighting);
+                    }
+                    objects.len()
+                }) {
+                    Ok(_) => {}
+                    Err(dream::gfx::SurfaceError::Timeout) => continue,
+                    Err(dream::gfx::SurfaceError::Outdated) => {
+                        renderer.recreate_swapchain();
+                        continue;
+                    }
+                    Err(err) => panic!("resize cycle frame: {err:?}"),
+                }
+            }
+            renderer.recreate_swapchain();
+            println!("resize cycle {cycle} ok");
+        }
+        println!("resize cycles {cycles} completed without crash");
+        return true;
+    }
+
     let mut rows: Vec<String> = Vec::new();
     for mode in [PresentMode::Fifo, PresentMode::Mailbox] {
         renderer.set_present_mode(mode);
