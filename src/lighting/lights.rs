@@ -4,9 +4,9 @@
 //! the cluster constants below) and scatters them in the volumetric fog. A
 //! game sets the lights it wants every frame with
 //! [`crate::gfx::Renderer::set_local_lights`]; with none set, nothing is
-//! allocated or dispatched. Local lights cast no shadows yet: shading routes
-//! every light through a visibility hook that a later ray-traced pass will
-//! replace.
+//! allocated or dispatched. Local lights cast shadows only when ray-traced
+//! shadows are on (see [`crate::render::RtShadowSettings`]): shading routes
+//! every light through a visibility hook that traces then.
 
 use glam::{Vec2, Vec3};
 
