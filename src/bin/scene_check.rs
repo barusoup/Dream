@@ -1743,8 +1743,7 @@ fn render_shot(
                 // case may have turned ray tracing off and cleared the
                 // scene, leaving handles that name the old scene (the
                 // shadow cases keep the cached-handle behaviour).
-                if object.rt_handles.is_none() || shot.path_tracing.is_some() || shot.manual_rt
-                {
+                if object.rt_handles.is_none() || shot.path_tracing.is_some() || shot.manual_rt {
                     object.rt_handles = Some(object.gpu.register_rt_meshes(rt_scene));
                 }
                 let handles = object.rt_handles.as_ref().expect("registered above");
