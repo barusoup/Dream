@@ -273,7 +273,7 @@ fn clamp_firefly(c: vec3<f32>) -> vec3<f32> {
     if lum > limit { return c * (limit / lum); }
     return c;
 }
-fn trace_path(origin: vec3<f32>, dir_in: vec3<f32>, rng: ptr<function, u32>) -> vec3<f32> {
+fn trace_path(origin: vec3<f32>, dir_in: vec3<f32>, primary_normal: vec3<f32>, primary_depth: f32, use_primary_normal: bool, rng: ptr<function, u32>) -> vec3<f32> {
     var throughput = vec3<f32>(1.0);
     var radiance = vec3<f32>(0.0);
     var pos = origin;
@@ -281,11 +281,14 @@ fn trace_path(origin: vec3<f32>, dir_in: vec3<f32>, rng: ptr<function, u32>) -> 
     let bounces = clamp(u32(P.trace.x + 0.5), 1u, 8u);
     let rr_start = u32(P.trace.z + 0.5);
     for (var bounce = 0u; bounce < bounces; bounce++) {
-        let hit = trace_ray(pos, dir, P.trace.w);
+        var hit = trace_ray(pos, dir, P.trace.w);
         if !hit.hit {
             radiance += throughput * sky(dir);
             break;
         }
+        // Reference primary hits may substitute the G-buffer's
+        // interpolated normal (see pt_reference.wgsl).
+        if bounce == 0u && use_primary_normal && abs(length(hit.pos - pos) - primary_depth) <= max(0.05, primary_depth * 0.02) { hit.n = primary_normal; }
         let wo = -dir;
         if P.opt.z > 0.5 { radiance += throughput * hit.emissive; }
         if P.opt.x > 0.5 { radiance += throughput * nee(hit.pos, hit.n, wo, hit.base, hit.rough, hit.metal, rng); }
@@ -340,13 +343,13 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         if metal < 0.5 {
             var rng = hash_seed(vec2<u32>(pixel), frame * 131u + s * 17u + 1u, 7u);
             let dir = cosine_dir(n, rand2(&rng));
-            let sample = clamp_firefly(trace_path(origin, dir, &rng));
+            let sample = clamp_firefly(trace_path(origin, dir, vec3<f32>(0.0), 0.0, false, &rng));
             diffuse_sum += sample;
         }
         var rng2 = hash_seed(vec2<u32>(pixel), frame * 137u + s * 19u + 3u, 13u);
         let vs = vndf_sample(wo, n, rough, rand2(&rng2));
         let weight = spec_weight(f0p, vs.half, wo, vs.dir, n, rough);
-        let arriving = clamp_firefly(trace_path(origin, vs.dir, &rng2));
+        let arriving = clamp_firefly(trace_path(origin, vs.dir, vec3<f32>(0.0), 0.0, false, &rng2));
         spec_sum += arriving * weight / max(split, vec3<f32>(1e-3));
     }
     let inv = 1.0 / f32(spp);

@@ -20,12 +20,14 @@ struct LightRecord {
     pos_range: vec4<f32>, color: vec4<f32>, dir_cos: vec4<f32>, params: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> P: PtParams;
-@group(0) @binding(1) var frame_out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(2) var scene: acceleration_structure<vertex_return>;
-@group(0) @binding(3) var<storage, read> materials: array<RtMaterial>;
-@group(0) @binding(4) var environment: texture_2d<f32>;
-@group(0) @binding(5) var env_sampler: sampler;
-@group(0) @binding(6) var<storage, read> lights: array<LightRecord>;
+@group(0) @binding(1) var linear_depth: texture_2d<f32>;
+@group(0) @binding(2) var surface_tex: texture_2d<f32>;
+@group(0) @binding(3) var frame_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var scene: acceleration_structure<vertex_return>;
+@group(0) @binding(5) var<storage, read> materials: array<RtMaterial>;
+@group(0) @binding(6) var environment: texture_2d<f32>;
+@group(0) @binding(7) var env_sampler: sampler;
+@group(0) @binding(8) var<storage, read> lights: array<LightRecord>;
 const PI: f32 = 3.14159265359;
 const SKY_DEPTH: f32 = 65000.0;
 fn decode_normal(s: vec4<f32>) -> vec3<f32> {
@@ -263,7 +265,7 @@ fn clamp_firefly(c: vec3<f32>) -> vec3<f32> {
     if lum > limit { return c * (limit / lum); }
     return c;
 }
-fn trace_path(origin: vec3<f32>, dir_in: vec3<f32>, rng: ptr<function, u32>) -> vec3<f32> {
+fn trace_path(origin: vec3<f32>, dir_in: vec3<f32>, primary_normal: vec3<f32>, primary_depth: f32, use_primary_normal: bool, rng: ptr<function, u32>) -> vec3<f32> {
     var throughput = vec3<f32>(1.0);
     var radiance = vec3<f32>(0.0);
     var pos = origin;
@@ -271,11 +273,14 @@ fn trace_path(origin: vec3<f32>, dir_in: vec3<f32>, rng: ptr<function, u32>) -> 
     let bounces = clamp(u32(P.trace.x + 0.5), 1u, 8u);
     let rr_start = u32(P.trace.z + 0.5);
     for (var bounce = 0u; bounce < bounces; bounce++) {
-        let hit = trace_ray(pos, dir, P.trace.w);
+        var hit = trace_ray(pos, dir, P.trace.w);
         if !hit.hit {
             radiance += throughput * sky(dir);
             break;
         }
+        // Reference primary hits may substitute the G-buffer's
+        // interpolated normal (see pt_reference.wgsl).
+        if bounce == 0u && use_primary_normal && abs(length(hit.pos - pos) - primary_depth) <= max(0.05, primary_depth * 0.02) { hit.n = primary_normal; }
         let wo = -dir;
         if P.opt.z > 0.5 { radiance += throughput * hit.emissive; }
         if P.opt.x > 0.5 { radiance += throughput * nee(hit.pos, hit.n, wo, hit.base, hit.rough, hit.metal, rng); }
@@ -308,10 +313,31 @@ fn trace_reference(@builtin(global_invocation_id) gid: vec3<u32>) {
     // misc.z is the accumulation batch index, so successive frames draw
     // fresh sequences for the same pixel.
     let batch = u32(P.misc.z + 0.5);
+    // The rasterized surface at this pixel carries the interpolated
+    // normal the ray-query position fetch cannot: substitute it at the
+    // primary hit when the traced distance agrees with the linear depth
+    // (converted from view depth to ray length here).
+    var primary_normal = vec3<f32>(0.0);
+    var primary_depth = 0.0;
+    var use_primary_normal = false;
+    {
+        let depth_size = vec2<i32>(textureDimensions(linear_depth));
+        let dp = clamp(vec2<i32>(gid.xy), vec2<i32>(0), depth_size - vec2<i32>(1));
+        let surf_size = vec2<i32>(textureDimensions(surface_tex));
+        let sp = clamp(vec2<i32>(gid.xy), vec2<i32>(0), surf_size - vec2<i32>(1));
+        let d = textureLoad(linear_depth, dp, 0).r;
+        let surf = textureLoad(surface_tex, sp, 0);
+        if d < SKY_DEPTH && surf.a > 0.1 {
+            let forward = normalize((P.world_from_view * vec4<f32>(0.0, 0.0, -1.0, 0.0)).xyz);
+            primary_depth = d / max(dot(dir, forward), 1e-4);
+            primary_normal = decode_normal(surf);
+            use_primary_normal = true;
+        }
+    }
     var sum = vec3<f32>(0.0);
     for (var s = 0u; s < spp; s++) {
         var rng = hash_seed(gid.xy, batch * 131u + s * 17u + 1u, 7u);
-        sum += clamp_firefly(trace_path(P.cam_pos.xyz, dir, &rng));
+        sum += clamp_firefly(trace_path(P.cam_pos.xyz, dir, primary_normal, primary_depth, use_primary_normal, &rng));
     }
     textureStore(frame_out, q, vec4<f32>(sum / f32(spp), 1.0));
 }

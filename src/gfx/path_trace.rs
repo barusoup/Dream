@@ -143,6 +143,8 @@ impl PtParams {
 pub(crate) struct PtInputs<'a> {
     pub surface: vk::ImageView,
     pub velocity: vk::ImageView,
+    /// Shared linear depth of this frame (reference primary normals).
+    pub depth: Option<vk::ImageView>,
     pub rt: RtFrameBinds<'a>,
     /// Local light records, or `None` for the zeroed dummy (count is then 0
     /// in the params, so the buffer is never read).
@@ -194,7 +196,7 @@ impl PathTrace {
     /// at `working`. Reference mode traces at `working == full`.
     pub(crate) fn new(
         ctx: &Arc<GpuContext>,
-        full: (u32, u32),
+        _full: (u32, u32),
         working: (u32, u32),
         reference: bool,
     ) -> Self {
@@ -516,6 +518,8 @@ impl PathTrace {
         if self.ref_trace_pass.is_none() {
             let kinds = [
                 BindKind::Uniform,
+                BindKind::Sampled,
+                BindKind::Sampled,
                 BindKind::Storage(TARGET_FORMAT),
                 BindKind::Accel,
                 BindKind::StorageBuffer,
@@ -559,12 +563,14 @@ impl PathTrace {
         // borrows `self`, which the writes mutate.
         let lights = self.lights_buffer(inputs);
         trace_pass.bind_uniform(slot, 0, tblock, size);
-        trace_pass.bind_storage(slot, 1, frame_img.view, TARGET_FORMAT);
-        trace_pass.bind_accel(slot, 2, inputs.rt.tlas);
-        trace_pass.bind_storage_buffer(slot, 3, inputs.rt.materials);
-        trace_pass.bind_sampled(slot, 4, inputs.rt.env_view);
-        trace_pass.bind_sampler(slot, 5, inputs.rt.env_sampler);
-        trace_pass.bind_storage_buffer(slot, 6, lights);
+        trace_pass.bind_sampled(slot, 1, inputs.depth.expect("reference depth"));
+        trace_pass.bind_sampled(slot, 2, inputs.surface);
+        trace_pass.bind_storage(slot, 3, frame_img.view, TARGET_FORMAT);
+        trace_pass.bind_accel(slot, 4, inputs.rt.tlas);
+        trace_pass.bind_storage_buffer(slot, 5, inputs.rt.materials);
+        trace_pass.bind_sampled(slot, 6, inputs.rt.env_view);
+        trace_pass.bind_sampler(slot, 7, inputs.rt.env_sampler);
+        trace_pass.bind_storage_buffer(slot, 8, lights);
         trace_pass.dispatch(cmd, slot, ww, wh);
 
         let w = self.ref_acc_write;

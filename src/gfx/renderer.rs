@@ -1022,8 +1022,10 @@ impl Renderer {
         let depth_half = !want_clouds
             && (!want_indirect || indirect_half)
             && (!want_reflection || reflection_half)
-            && (!pt_realtime || pt_depth_half);
-        let want_depth = want_indirect || want_reflection || want_clouds || pt_realtime;
+            && (!pt_realtime || pt_depth_half)
+            && !pt_reference;
+        let want_depth =
+            want_indirect || want_reflection || want_clouds || pt_realtime || pt_reference;
 
         let mut changed = false;
         if self
@@ -1257,7 +1259,9 @@ impl Renderer {
             return;
         }
         if settings.ray_tracing != self.render_settings.ray_tracing {
-            if settings.ray_tracing.is_none() {
+            // Path tracing traces the same scene, so it keeps the
+            // registrations even when ray tracing itself turns off.
+            if settings.ray_tracing.is_none() && settings.path_tracing.is_none() {
                 self.clear_ray_tracing_scene();
             }
             self.reset_history();

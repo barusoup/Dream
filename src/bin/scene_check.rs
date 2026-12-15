@@ -32,8 +32,9 @@ use dream::model::render::{ModelGpu, ModelRenderer};
 use dream::model::shapes;
 use dream::model::{AlphaMode, Material, Model, ModelInstance};
 use dream::render::{
-    AoSettings, GiSettings, IndirectQuality, RayTracingSettings, ReflectionSettings,
-    RenderSettings, RtShadowSettings, ShadowFilter, ShadowSettings, TaaSettings, Tonemap,
+    AoSettings, GiSettings, IndirectQuality, PathTracingMode, PathTracingSettings,
+    RayTracingSettings, ReflectionSettings, RenderSettings, RtShadowSettings, ShadowFilter,
+    ShadowSettings, TaaSettings, Tonemap,
 };
 use dream::render::{AtmosphereSettings, CloudSettings, FogSettings};
 use dream::settings::{AaMode, Settings, UpscalePreset};
@@ -270,6 +271,7 @@ fn preset_for(name: &str) -> Option<fn() -> RenderSettings> {
         "preset_medium" => Some(RenderSettings::medium),
         "preset_high" => Some(RenderSettings::high),
         "preset_ultra" => Some(RenderSettings::ultra),
+        "pt_rt" => Some(pt_rt_preset),
         _ => None,
     }
 }
@@ -1263,6 +1265,82 @@ const CASES: &[Case] = &[
         sun: None,
         time_step: 0.0,
     },
+    Case {
+        name: "pt_rt",
+        surface_png: "surface_pt_rt.png",
+        shadows: medium(),
+        aa: AaMode::None,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg: 0.0,
+        indirect: AO_GI_HIGH,
+        reflections: REFL_HIGH,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "pt_realtime",
+        surface_png: "surface_pt_realtime.png",
+        shadows: medium(),
+        aa: AaMode::Taa,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: TAA_FRAMES,
+        orbit_deg: 0.0,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "pt_realtime_night",
+        surface_png: "surface_pt_realtime_night.png",
+        shadows: None,
+        aa: AaMode::None,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg: 0.0,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: None,
+        fog: Some(medium_fog),
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "pt_reference",
+        surface_png: "surface_pt_reference.png",
+        shadows: medium(),
+        aa: AaMode::None,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 140,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
 ];
 
 /// Pixel boxes of the reflective floor patches (the small mirror, the glossy
@@ -1507,6 +1585,8 @@ fn mirror_shot() -> Shot {
         sun_intensity: None,
         time_step: 0.0,
         rt_shadows: None,
+        path_tracing: None,
+        manual_rt: false,
     }
 }
 
@@ -1559,6 +1639,12 @@ struct Shot {
     time_step: f64,
     /// Ray-traced shadow settings; `None` leaves them off.
     rt_shadows: Option<fn() -> RtShadowSettings>,
+    /// Path-tracing settings; `None` leaves path tracing off.
+    path_tracing: Option<fn() -> PathTracingSettings>,
+    /// Register the scene's meshes with the RT scene by hand (the analytic
+    /// scene does not go through `World`); set for the ray-traced cases
+    /// whose settings do not name RT shadows or path tracing.
+    manual_rt: bool,
 }
 
 /// An RGBA8 diagnostic image with its size, as `capture_*_rgba8` returns it.
@@ -1636,6 +1722,7 @@ fn render_shot(
                 rt.shadows = Some(make());
                 rt
             });
+            settings.path_tracing = shot.path_tracing.map(|make| make());
             settings
         }
     };
@@ -1643,7 +1730,9 @@ fn render_shot(
     // The analytic scene draws through ModelRenderer, not World, so register
     // its meshes with the RT scene by hand for the ray-traced shadow cases
     // (the TLAS is rebuilt per frame from these instances).
-    if shot.rt_shadows.is_some() && renderer.context().ray_tracing_supported() {
+    if (shot.rt_shadows.is_some() || shot.path_tracing.is_some() || shot.manual_rt)
+        && renderer.context().ray_tracing_supported()
+    {
         let mut instances = Vec::new();
         if let Some(rt_scene) = renderer.ray_tracing_scene_mut() {
             for object in objects.iter_mut() {
@@ -1799,7 +1888,7 @@ fn render_shot(
         captured.cloud_panorama = renderer.capture_cloud_panorama();
     }
     captured.post_ms = renderer.post_gpu_ms();
-    if shot.indirect.ao || shot.indirect.gi {
+    if shot.indirect.ao || shot.indirect.gi || shot.path_tracing.is_some() {
         captured.indirect = Some(renderer.capture_indirect_rgba8());
     }
     if shot.reflections.is_some() {
@@ -1953,7 +2042,7 @@ fn save_crop(path: &Path, rgba: &[u8]) {
 /// Local lights of the night cases, by case name (as `preset_for`).
 fn lights_for(name: &str) -> Option<fn() -> Vec<LocalLight>> {
     match name {
-        "local_lights" | "rt_shadows_local" => Some(local_lights_case),
+        "local_lights" | "rt_shadows_local" | "pt_realtime_night" => Some(local_lights_case),
         _ => None,
     }
 }
@@ -1992,7 +2081,9 @@ fn rt_shadows_for(name: &str) -> Option<fn() -> RtShadowSettings> {
 /// Sun intensity of the night cases, by case name.
 fn sun_intensity_for(name: &str) -> Option<f32> {
     match name {
-        "local_lights" | "local_lights_off" | "rt_shadows_local" => Some(0.05),
+        "local_lights" | "local_lights_off" | "rt_shadows_local" | "pt_realtime_night" => {
+            Some(0.05)
+        }
         _ => None,
     }
 }
@@ -2083,7 +2174,80 @@ fn shot_of(case: &Case) -> Shot {
         sun_intensity: sun_intensity_for(case.name),
         time_step: case.time_step,
         rt_shadows: rt_shadows_for(case.name),
+        path_tracing: path_tracing_for(case.name),
+        manual_rt: case.name == "pt_rt",
     }
+}
+
+fn pt_realtime() -> PathTracingSettings {
+    PathTracingSettings::default()
+}
+
+fn pt_realtime_night() -> PathTracingSettings {
+    PathTracingSettings::default()
+}
+
+fn pt_reference() -> PathTracingSettings {
+    let mut settings = PathTracingSettings::high();
+    settings.mode = PathTracingMode::Reference { max_samples: 256 };
+    settings
+}
+
+fn pt_cost_b1_s05() -> PathTracingSettings {
+    let mut s = PathTracingSettings::default();
+    s.max_bounces = 1;
+    s
+}
+fn pt_cost_b3_s05() -> PathTracingSettings {
+    PathTracingSettings::default()
+}
+fn pt_cost_b5_s05() -> PathTracingSettings {
+    let mut s = PathTracingSettings::default();
+    s.max_bounces = 5;
+    s
+}
+fn pt_cost_b1_s10() -> PathTracingSettings {
+    let mut s = pt_cost_b1_s05();
+    s.resolution_scale = 1.0;
+    s
+}
+fn pt_cost_b3_s10() -> PathTracingSettings {
+    let mut s = PathTracingSettings::default();
+    s.resolution_scale = 1.0;
+    s
+}
+fn pt_cost_b5_s10() -> PathTracingSettings {
+    let mut s = pt_cost_b5_s05();
+    s.resolution_scale = 1.0;
+    s
+}
+
+/// Path-tracing settings of the `pt_*` cases, by case name (as `preset_for`).
+fn path_tracing_for(name: &str) -> Option<fn() -> PathTracingSettings> {
+    match name {
+        "pt_realtime" => Some(pt_realtime),
+        "pt_realtime_night" => Some(pt_realtime_night),
+        "pt_reference" => Some(pt_reference),
+        _ => None,
+    }
+}
+
+/// The `pt_rt` comparison preset: the same view with the ray-traced
+/// one-bounce indirect passes path tracing supersedes.
+fn pt_rt_preset() -> RenderSettings {
+    let mut settings = RenderSettings::medium();
+    // Match the path-traced cases: no clouds, fog or occlusion data, so
+    // the comparison isolates the indirect-light estimator.
+    settings.clouds = None;
+    settings.fog = None;
+    settings.occlusion = None;
+    settings.ao = Some(AoSettings::default());
+    settings.gi = Some(GiSettings::default());
+    settings.indirect_quality = IndirectQuality::high();
+    settings.reflections = Some(ReflectionSettings::high());
+    settings.ray_tracing = Some(RayTracingSettings::default());
+    settings.path_tracing = None;
+    settings
 }
 
 /// Camera used by the still cases: the same look-at as `render_shot`.
@@ -2612,6 +2776,85 @@ fn blend_visibility(
     ok
 }
 
+/// White-furnace check for the reference estimator: an albedo-1 diffuse
+/// sphere under a uniform sky (no sun) must come out at the sky radiance.
+/// Compares the sphere's centre disc against the sky in the corners of
+/// the same frame (same tonemap/encode), reporting the relative error.
+fn furnace_check(renderer: &mut Renderer, dir: &Path) -> bool {
+    use dream::world::{LodModel, World};
+    let mut world = World::new(renderer);
+    let white = material("furnace", [1.0, 1.0, 1.0, 1.0], 0.0, 1.0);
+    let sphere = shapes::uv_sphere(5.0, 48, 24, white);
+    let model = world
+        .add_model(LodModel::builder(Arc::new(sphere)).build())
+        .expect("furnace model");
+    world.spawn(model, Mat4::IDENTITY);
+    let mut env = LightingEnv::with_sun(0.6, 0.7, 0.0);
+    env.sun_color = [0.0; 4];
+    env.sky_zenith = [0.5, 0.5, 0.5, 0.0];
+    env.sky_horizon = [0.5, 0.5, 0.5, 0.0];
+    env.sky_ground = [0.5, 0.5, 0.5, 0.0];
+    env.params = [1.0, 0.0, 0.0, 0.0];
+    world.set_environment(env);
+    let mut settings = RenderSettings::off();
+    let mut pt = PathTracingSettings::high();
+    pt.samples_per_pixel = 4;
+    pt.mode = PathTracingMode::Reference { max_samples: 512 };
+    settings.path_tracing = Some(pt);
+    renderer.set_render_settings(settings);
+    let mut camera = Camera::default();
+    camera.set_aspect(W as f32 / H as f32);
+    camera.position = Vec3::new(0.0, 0.0, 9.0);
+    camera.set_look(0.0, 0.0);
+    renderer.reset_history();
+    for _ in 0..140 {
+        world
+            .render(renderer, &camera, 1.0 / 60.0, None, None)
+            .expect("furnace frame");
+    }
+    let (rgba, width, height) = renderer.capture_rgba8();
+    if width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize {
+        eprintln!("pt_furnace: missing frame");
+        return false;
+    }
+    save(&dir.join("pt_furnace.png"), &rgba);
+    let mean = |pred: &dyn Fn(u32, u32) -> bool| -> [f64; 3] {
+        let mut sum = [0.0; 3];
+        let mut count = 0.0f64;
+        for y in 0..height {
+            for x in 0..width {
+                if !pred(x, y) {
+                    continue;
+                }
+                let i = ((y * width + x) * 4) as usize;
+                for c in 0..3 {
+                    sum[c] += f64::from(rgba[i + c]);
+                }
+                count += 1.0;
+            }
+        }
+        sum.map(|value| value / count.max(1.0f64))
+    };
+    let (cx, cy) = (f64::from(width) * 0.5, f64::from(height) * 0.5);
+    let sphere_mean = mean(&|x, y| {
+        let (dx, dy) = (f64::from(x) - cx, f64::from(y) - cy);
+        dx * dx + dy * dy < 110.0 * 110.0
+    });
+    let sky_mean = mean(&|x, y| {
+        (x < 80 || x + 80 >= width) && (y < 80 || y + 80 >= height)
+    });
+    let mut error = 0.0;
+    for c in 0..3 {
+        error += (sphere_mean[c] - sky_mean[c]).abs() / sky_mean[c].max(1.0);
+    }
+    error /= 3.0;
+    println!(
+        "pt_furnace: sphere={sphere_mean:?} sky={sky_mean:?} relative error={:.2}%",
+        error * 100.0
+    );
+    error < 0.10
+}
+
 fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
     std::fs::create_dir_all(OUT_DIR).expect("create scene-check output dir");
     env_map::print_ambient();
@@ -2662,10 +2905,14 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
     let mut taa_composed: Option<Vec<u8>> = None;
     let mut ao_composed: Option<Vec<u8>> = None;
     let mut kept: HashMap<&'static str, Captured> = HashMap::new();
-    for case in CASES
-        .iter()
-        .filter(|case| only.is_none_or(|name| name == case.name || case.name == BASE))
-    {
+    let mut pt_frames: HashMap<&'static str, Vec<u8>> = HashMap::new();
+    for case in CASES.iter().filter(|case| {
+        only.is_none_or(|name| {
+            name == case.name
+                || case.name == BASE
+                || (name == "pt" && case.name.starts_with("pt_"))
+        })
+    }) {
         let shot = shot_of(case);
         let captured = render_shot(&mut renderer, &mut models, &lighting, &mut objects, &shot);
         if let Some(probe) = shot.blend {
@@ -2698,6 +2945,14 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
             passed &= env_map::check_sky_env(case.name, &captured, sun_dir, sun_colour);
         }
         println!("{}: post_gpu_ms={:.3}", case.name, captured.post_ms);
+        if case.name.starts_with("pt_") {
+            println!(
+                "{}: pass_gpu_ms={:?}",
+                case.name,
+                renderer.pass_gpu_ms()
+            );
+            pt_frames.insert(case.name, captured.last.clone());
+        }
         if sky_fog::KEPT.contains(&case.name) || clouds::KEPT.contains(&case.name) {
             kept.insert(case.name, captured.clone());
         }
@@ -2928,6 +3183,8 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 sun_intensity: shot.sun_intensity,
                 time_step: shot.time_step,
                 rt_shadows: shot.rt_shadows,
+                path_tracing: shot.path_tracing,
+                manual_rt: shot.manual_rt,
             };
             let ref_captured = render_shot(
                 &mut renderer,
@@ -2974,6 +3231,8 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 sun_intensity: shot.sun_intensity,
                 time_step: shot.time_step,
                 rt_shadows: shot.rt_shadows,
+                path_tracing: shot.path_tracing,
+                manual_rt: shot.manual_rt,
             };
             let ref_captured = render_shot(
                 &mut renderer,
@@ -3025,6 +3284,8 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 sun_intensity: shot.sun_intensity,
                 time_step: shot.time_step,
                 rt_shadows: shot.rt_shadows,
+                path_tracing: shot.path_tracing,
+                manual_rt: shot.manual_rt,
             };
             let ref_captured = render_shot(
                 &mut renderer,
@@ -3067,6 +3328,8 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 sun_intensity: None,
                 time_step: 0.0,
                 rt_shadows: shot.rt_shadows,
+                path_tracing: shot.path_tracing,
+                manual_rt: shot.manual_rt,
             };
             let ref_captured = render_shot(
                 &mut renderer,
@@ -3135,6 +3398,91 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
             }
         }
     }
+    // Path-tracing comparison: RT indirect vs real-time PT vs the
+    // progressive reference, same view. Real-time PT should land closer
+    // to the reference than the one-bounce RT path does.
+    if let (Some(rt), Some(realtime), Some(reference)) = (
+        pt_frames.get("pt_rt"),
+        pt_frames.get("pt_realtime"),
+        pt_frames.get("pt_reference"),
+    ) {
+        let margin = 48u32;
+        let inside = |x: u32, y: u32| {
+            x >= margin && x + margin < W && y >= margin && y + margin < H
+        };
+        let d_realtime = mean_abs_diff_where(realtime, reference, inside);
+        let d_rt = mean_abs_diff_where(rt, reference, inside);
+        println!(
+            "pt_vs_rt: mean abs diff vs pt_reference inside frame: realtime={d_realtime:.3}/255 rt={d_rt:.3}/255"
+        );
+        if d_realtime >= d_rt {
+            eprintln!(
+                "pt_vs_rt: real-time path tracing ({d_realtime:.3}) is not closer to the reference than the RT path ({d_rt:.3})"
+            );
+            passed = false;
+        }
+        let mut combined = vec![0u8; (W * 3 * H * 4) as usize];
+        for (i, img) in [rt, realtime, reference].iter().enumerate() {
+            for y in 0..H {
+                let src = (y * W * 4) as usize;
+                let dst = (y * W * 3 * 4) as usize + (i as u32 * W * 4) as usize;
+                combined[dst..dst + (W * 4) as usize]
+                    .copy_from_slice(&img[src..src + (W * 4) as usize]);
+            }
+        }
+        if let Err(error) =
+            dream::png::write(&dir.join("pt_vs_rt.png"), W * 3, H, &combined)
+        {
+            eprintln!("failed to write pt_vs_rt.png: {error}");
+            passed = false;
+        } else {
+            println!("saved {}", dir.join("pt_vs_rt.png").display());
+        }
+    }
+    if only == Some("pt_costs") {
+        // Cost probe: the `pt_realtime` shot at each (bounces, scale) grid
+        // point, reporting the path-tracing pass's GPU time (last frame)
+        // at the window size this run was built with (W x H).
+        let case = CASES
+            .iter()
+            .find(|case| case.name == "pt_realtime")
+            .expect("pt_realtime case");
+        let grid: [(&str, fn() -> PathTracingSettings); 6] = [
+            ("bounces=1 scale=0.5", pt_cost_b1_s05),
+            ("bounces=3 scale=0.5", pt_cost_b3_s05),
+            ("bounces=5 scale=0.5", pt_cost_b5_s05),
+            ("bounces=1 scale=1.0", pt_cost_b1_s10),
+            ("bounces=3 scale=1.0", pt_cost_b3_s10),
+            ("bounces=5 scale=1.0", pt_cost_b5_s10),
+        ];
+        for (label, make) in grid {
+            let mut shot = shot_of(case);
+            shot.path_tracing = Some(make);
+            shot.frames = 12;
+            let captured = render_shot(
+                &mut renderer,
+                &mut models,
+                &lighting,
+                &mut objects,
+                &shot,
+            );
+            let timings = renderer.pass_gpu_ms();
+            let pt_ms = timings
+                .iter()
+                .find(|(name, _)| *name == "path tracing")
+                .map(|(_, ms)| *ms)
+                .unwrap_or(0.0);
+            println!(
+                "pt_costs {W}x{H} {label}: path_tracing={pt_ms:.3}ms post={:.3}ms",
+                captured.post_ms
+            );
+        }
+        return passed;
+    }
+    if pt_frames.contains_key("pt_reference") && !furnace_check(&mut renderer, &dir) {
+        eprintln!("pt_furnace: white-furnace error above 10%");
+        passed = false;
+    }
     if only.is_some() {
         return passed;
     }
@@ -3182,7 +3530,9 @@ fn main() {
     let names: Vec<&str> = CASES
         .iter()
         .map(|case| case.name)
-        .chain(["rt", "view_clouds", "clouds_timing", "frame_warp"])
+        .chain([
+            "rt", "view_clouds", "clouds_timing", "frame_warp", "pt", "pt_costs",
+        ])
         .collect();
     let only = match args.iter().position(|arg| arg == "--only") {
         Some(index) => match args.get(index + 1) {
