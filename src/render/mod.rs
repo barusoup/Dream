@@ -121,26 +121,41 @@
 //!
 //! [`PathTracingMode::Reference`] instead traces full primary rays from
 //! the unjittered camera and accumulates the running mean (rgba32f) while
-//! the camera, environment, lights and instance counts are unchanged; the
-//! mean replaces the forward-shaded frame at the blit, so the normal
-//! tonemap applies and UI is unaffected. It resets on camera or scene
-//! signature change, a history reset, or a settings change. Moving objects
-//! within the same instance counts are not detected; reference mode is for
-//! still look-dev frames.
+//! the camera, environment, lights and traced instance contents are
+//! unchanged; the mean replaces the forward-shaded frame at the blit, so
+//! the normal tonemap applies and UI is unaffected. It resets on camera
+//! or scene signature change (including a moved traced instance at the
+//! same instance count), a history reset, or a settings change.
 //!
 //! Limitations: secondary hits shade from the material factors stored at
-//! registration (base colour, roughness, metallic, emissive) with flat
-//! triangle normals (the ray-query position fetch exposes positions
-//! only); textures and normal maps are not sampled at secondary hits in
-//! either mode. In reference mode the primary hit substitutes the
-//! rasterized G-buffer normal when the traced distance agrees with the
-//! linear depth, so primary shading keeps interpolated normals; the
-//! sun is a delta direction, so its MIS weight against BSDF sampling
-//! degenerates to 1 (local lights sampled for NEE are reweighted by the
-//! uniform choice), and an atmosphere environment map's sun disk can be
-//! double-counted by BSDF-sampled rays that miss into it. Registration
-//! uses [`RayTracingSettings::distance`] when ray tracing is also on, or
-//! its default when it is not; see [`PathTracingSettings`].
+//! registration (base colour, roughness, metallic, emissive), with
+//! interpolated vertex normals where the mesh registered them
+//! ([`crate::gfx::RayTracingScene::add_mesh_with_normals`]; `World` and
+//! model meshes supply them) and the flat triangle normal otherwise;
+//! textures and normal maps are not sampled at secondary hits in either
+//! mode. In reference mode the primary hit substitutes the rasterized
+//! G-buffer normal when the traced distance agrees with the linear
+//! depth, so primary shading keeps interpolated normals, and a primary
+//! miss samples the same sky the forward sky pass draws (the sky-view
+//! LUT with horizon haze and the sun disk, when the atmosphere is on),
+//! so the whole reference frame is comparable to the real-time frame.
+//! The sun is a delta direction for NEE, so its MIS weight against BSDF
+//! sampling degenerates to 1 (local lights sampled for NEE are
+//! reweighted by the uniform choice); escaped BSDF rays after a vertex
+//! that estimated the sun sample the sky just outside the sun disk, so
+//! the disk is never counted twice (the atmosphere environment map
+//! itself carries no disk term — it is sky-view LUT radiance plus the
+//! night floor — which the glossy-floor check confirms: toggling the
+//! exclusion changes no pixel). Registration uses
+//! [`RayTracingSettings::distance`] when ray tracing is also on, or its
+//! default when it is not; see [`PathTracingSettings`].
+//!
+//! Measured against the reference (`scene_check`, mean abs diff inside
+//! the frame, /255): real-time path tracing 1.179 and the one-bounce RT
+//! path 2.432, down from 3.571 and 4.904 before the
+//! primary sky matched the sky pass (the grey horizon band in the
+//! reference accounted for most of the gap). The white furnace stays at
+//! 0.00% relative error.
 //!
 //! Measured path-tracing pass GPU time on the primary dev machine
 //! (RTX 5080, `scene_check --only pt_costs`, 1 sample per pixel, minimum
@@ -488,7 +503,9 @@
 //! - RT geometry is static and opaque: skinned and alpha-blended meshes are
 //!   skipped, and alpha masks are treated as solid triangles. Instance transforms
 //!   can move each frame, but mesh deformation is not traced. Secondary hits use
-//!   flat triangle normals and material factors without textures or normal maps.
+//!   material factors without textures or normal maps (flat triangle normals in
+//!   the one-bounce RT passes; interpolated vertex normals in path tracing where
+//!   the mesh registered them).
 //!   GI gathers one diffuse bounce; there are no recursive specular reflections.
 //!   The registration radius bounds which objects can cast secondary shadows or
 //!   contribute to rays, and meshes outside it are absent. RT still has temporal

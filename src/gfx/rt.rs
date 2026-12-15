@@ -881,9 +881,7 @@ fn valid_normal_data(
 ) -> bool {
     normals.len() as u64 == u64::from(vertex_count)
         && prim_indices.len() as u64 == u64::from(index_count)
-        && normals
-            .iter()
-            .all(|n| n.iter().all(|v| v.is_finite()))
+        && normals.iter().all(|n| n.iter().all(|v| v.is_finite()))
         && prim_indices.iter().all(|i| *i < vertex_count)
 }
 
@@ -1032,8 +1030,8 @@ fn build_blas(
 #[cfg(test)]
 mod tests {
     use super::{
-        MATERIAL_BYTES, RtInstance, RtMaterial, RtMeshHandle, hash_rt_instances,
-        valid_normal_data, valid_transform,
+        MATERIAL_BYTES, RtInstance, RtMaterial, RtMeshHandle, hash_rt_instances, valid_normal_data,
+        valid_transform,
     };
     use glam::{Mat4, Vec3};
 
@@ -1075,10 +1073,7 @@ mod tests {
     fn rt_instances_content_hash_detects_a_moved_instance() {
         // The reference-accumulation signature must restart when an object
         // moves within the same instance count (and mesh list).
-        let handle = |index: u32| RtMeshHandle {
-            scene: 7,
-            index,
-        };
+        let handle = |index: u32| RtMeshHandle { scene: 7, index };
         let placed = |mesh: RtMeshHandle, transform: Mat4| RtInstance { mesh, transform };
         let still = [
             placed(handle(0), Mat4::IDENTITY),
@@ -1103,10 +1098,7 @@ mod tests {
         let foreign = [
             still[0],
             placed(
-                RtMeshHandle {
-                    scene: 8,
-                    index: 0,
-                },
+                RtMeshHandle { scene: 8, index: 0 },
                 Mat4::from_translation(Vec3::new(9.0, 9.0, 9.0)),
             ),
             placed(handle(0), Mat4::from_scale(Vec3::ZERO)),
