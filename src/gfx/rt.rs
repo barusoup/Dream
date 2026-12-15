@@ -251,6 +251,15 @@ impl RayTracingScene {
         self.last_instances
     }
 
+    /// Content hash of the staged instances (mesh and transform of each
+    /// instance the TLAS build would place, in order). Path tracing's
+    /// reference accumulation mixes this into its scene signature, so a
+    /// moved object restarts the accumulation even when the instance
+    /// count is unchanged.
+    pub(crate) fn instances_content_hash(&self) -> u64 {
+        hash_rt_instances(&self.staged, self.id, self.meshes.len())
+    }
+
     /// CPU time of the last recorded TLAS build, in microseconds (recording
     /// and host writes; the GPU time is the `TLAS build` pass timer).
     pub fn last_build_us(&self) -> f32 {
@@ -684,6 +693,35 @@ fn align_up(value: u64, alignment: u64) -> u64 {
     }
 }
 
+/// FNV-1a hash of the instances a TLAS build would place from `staged`
+/// (the same validity filter as [`RayTracingScene::record_build`]), in
+/// order: mesh index and every transform matrix element, so moving,
+/// swapping or re-meshing an instance changes the hash.
+fn hash_rt_instances(staged: &[RtInstance], scene_id: u64, mesh_count: usize) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: u64| {
+        hash ^= value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mut placed: u64 = 0;
+    for instance in staged {
+        let mesh = instance.mesh.index as usize;
+        if instance.mesh.scene != scene_id || mesh >= mesh_count {
+            continue;
+        }
+        if !valid_transform(instance.transform) {
+            continue;
+        }
+        placed += 1;
+        mix(mesh as u64);
+        for value in instance.transform.to_cols_array() {
+            mix(u64::from(value.to_bits()));
+        }
+    }
+    mix(placed);
+    hash
+}
+
 // A zero scale can hide raster geometry, but Vulkan instances must be invertible.
 fn valid_transform(transform: Mat4) -> bool {
     let determinant = transform.determinant();
@@ -799,7 +837,10 @@ fn build_blas(
 
 #[cfg(test)]
 mod tests {
-    use super::{MATERIAL_BYTES, RtMaterial, valid_transform};
+    use super::{
+        MATERIAL_BYTES, RtInstance, RtMaterial, RtMeshHandle, hash_rt_instances,
+        valid_transform,
+    };
     use glam::{Mat4, Vec3};
 
     #[test]
@@ -834,5 +875,51 @@ mod tests {
         assert_eq!(word(32), 0.3);
         assert_eq!(word(36), 0.9);
         assert_eq!([word(40), word(44)], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn rt_instances_content_hash_detects_a_moved_instance() {
+        // The reference-accumulation signature must restart when an object
+        // moves within the same instance count (and mesh list).
+        let handle = |index: u32| RtMeshHandle {
+            scene: 7,
+            index,
+        };
+        let placed = |mesh: RtMeshHandle, transform: Mat4| RtInstance { mesh, transform };
+        let still = [
+            placed(handle(0), Mat4::IDENTITY),
+            placed(handle(1), Mat4::from_translation(Vec3::X)),
+        ];
+        let moved = [
+            placed(handle(0), Mat4::IDENTITY),
+            placed(handle(1), Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0))),
+        ];
+        let remeshed = [
+            placed(handle(0), Mat4::IDENTITY),
+            placed(handle(0), Mat4::from_translation(Vec3::X)),
+        ];
+        let swapped = [still[1], still[0]];
+        let base = hash_rt_instances(&still, 7, 2);
+        assert_eq!(base, hash_rt_instances(&still, 7, 2));
+        assert_ne!(base, hash_rt_instances(&moved, 7, 2));
+        assert_ne!(base, hash_rt_instances(&remeshed, 7, 2));
+        assert_ne!(base, hash_rt_instances(&swapped, 7, 2));
+        assert_ne!(base, hash_rt_instances(&still[..1], 7, 2));
+        // Instances the TLAS build would skip do not move the hash.
+        let foreign = [
+            still[0],
+            placed(
+                RtMeshHandle {
+                    scene: 8,
+                    index: 0,
+                },
+                Mat4::from_translation(Vec3::new(9.0, 9.0, 9.0)),
+            ),
+            placed(handle(0), Mat4::from_scale(Vec3::ZERO)),
+        ];
+        assert_eq!(
+            hash_rt_instances(&foreign, 7, 2),
+            hash_rt_instances(&still[..1], 7, 2)
+        );
     }
 }

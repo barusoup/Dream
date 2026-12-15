@@ -489,9 +489,9 @@ impl Renderer {
 }
 
 /// Scene signature for the reference accumulation: camera pose, sun and
-/// sky, local lights, traced instance counts and the estimator settings.
-/// A change restarts accumulation; objects moving within the same
-/// instance counts are not detected (reference mode is for still scenes).
+/// sky, local lights, traced instance contents (mesh and transform of
+/// every placed instance, so a moved object restarts accumulation) and
+/// the estimator settings. A change restarts accumulation.
 fn pt_signature(
     renderer: &Renderer,
     camera: &Camera,
@@ -543,6 +543,7 @@ fn pt_signature(
     }
     if let Some(rt) = renderer.rt_scene.as_ref() {
         mix(rt.last_instances() as u64 * 1_000_003 + rt.instance_count() as u64);
+        mix(rt.instances_content_hash());
     }
     hash
 }
