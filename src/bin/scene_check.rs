@@ -35,7 +35,7 @@ use dream::render::{
     AoSettings, GiSettings, IndirectQuality, RayTracingSettings, ReflectionSettings,
     RenderSettings, RtShadowSettings, ShadowFilter, ShadowSettings, TaaSettings, Tonemap,
 };
-use dream::render::{AtmosphereSettings, CloudSettings, FogSettings};
+use dream::render::{AtmosphereSettings, CloudSettings, FogSettings, FogVolume};
 use dream::settings::{AaMode, Settings, UpscalePreset};
 use glam::{Mat4, Vec3};
 use reference::{
@@ -1263,6 +1263,44 @@ const CASES: &[Case] = &[
         sun: None,
         time_step: 0.0,
     },
+    Case {
+        name: "fog_volumes",
+        surface_png: "surface_fog_volumes.png",
+        shadows: medium(),
+        aa: AaMode::Taa,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: TAA_FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: Some(earth_sky),
+        fog: Some(fog_volumes_fog),
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        sun: None,
+        time_step: 1.0 / 60.0,
+    },
+    Case {
+        name: "fog_volumes_night",
+        surface_png: "surface_fog_volumes_night.png",
+        shadows: None,
+        aa: AaMode::None,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: Some(medium_fog),
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
 ];
 
 /// Pixel boxes of the reflective floor patches (the small mirror, the glossy
@@ -1504,6 +1542,7 @@ fn mirror_shot() -> Shot {
         look_up_deg: 0.0,
         sun: None,
         local_lights: None,
+        fog_volumes: None,
         sun_intensity: None,
         time_step: 0.0,
         rt_shadows: None,
@@ -1554,6 +1593,8 @@ struct Shot {
     sun: Option<(f32, f32)>,
     /// Local lights the shot sets on the renderer; `None` sets none.
     local_lights: Option<fn() -> Vec<LocalLight>>,
+    /// Local fog volumes the shot sets on the renderer; `None` sets none.
+    fog_volumes: Option<fn() -> Vec<FogVolume>>,
     /// Sun intensity; `None` uses `SUN.2`.
     sun_intensity: Option<f32>,
     time_step: f64,
@@ -1677,6 +1718,8 @@ fn render_shot(
     );
     let lights = shot.local_lights.map(|make| make());
     renderer.set_local_lights(lights.as_deref().unwrap_or(&[]));
+    let volumes = shot.fog_volumes.map(|make| make());
+    renderer.set_fog_volumes(volumes.as_deref().unwrap_or(&[]));
     let mut captured = Captured {
         last: Vec::new(),
         mean_last: Vec::new(),
@@ -1953,7 +1996,7 @@ fn save_crop(path: &Path, rgba: &[u8]) {
 /// Local lights of the night cases, by case name (as `preset_for`).
 fn lights_for(name: &str) -> Option<fn() -> Vec<LocalLight>> {
     match name {
-        "local_lights" | "rt_shadows_local" => Some(local_lights_case),
+        "local_lights" | "rt_shadows_local" | "fog_volumes_night" => Some(local_lights_case),
         _ => None,
     }
 }
@@ -1992,9 +2035,77 @@ fn rt_shadows_for(name: &str) -> Option<fn() -> RtShadowSettings> {
 /// Sun intensity of the night cases, by case name.
 fn sun_intensity_for(name: &str) -> Option<f32> {
     match name {
-        "local_lights" | "local_lights_off" | "rt_shadows_local" => Some(0.05),
+        "local_lights" | "local_lights_off" | "rt_shadows_local" | "fog_volumes_night" => {
+            Some(0.05)
+        }
         _ => None,
     }
+}
+
+/// Local fog volumes of the volume cases, by case name.
+fn volumes_for(name: &str) -> Option<fn() -> Vec<FogVolume>> {
+    match name {
+        "fog_volumes" => Some(fog_volumes_case),
+        "fog_volumes_night" => Some(fog_volumes_night_case),
+        _ => None,
+    }
+}
+
+/// The `fog_volumes` case volumes: a box of dense smoke over the mirror
+/// floor, a sphere of glowing emissive haze, and an ellipsoid mist pool
+/// with animated noise in the foreground.
+fn fog_volumes_case() -> Vec<FogVolume> {
+    let mut smoke = FogVolume::boxed(Vec3::new(4.0, 1.1, 1.2), Vec3::new(3.0, 1.1, 2.4));
+    smoke.density = 0.35;
+    smoke.edge_falloff = 0.25;
+    smoke.noise_strength = 0.35;
+    smoke.noise_scale = 2.5;
+    smoke.noise_speed = [0.7, 0.0, 0.2];
+    let mut glow = FogVolume::sphere(Vec3::new(-3.2, 1.6, -1.5), 1.7);
+    glow.density = 0.16;
+    glow.albedo = [0.9, 0.6, 0.4];
+    glow.emission = [0.9, 0.3, 0.08];
+    glow.edge_falloff = 0.45;
+    let mut pool = FogVolume::ellipsoid(Vec3::new(0.5, 0.55, 2.2), Vec3::new(3.0, 0.55, 1.4));
+    pool.density = 0.4;
+    pool.edge_falloff = 0.4;
+    pool.noise_strength = 0.75;
+    pool.noise_scale = 1.6;
+    pool.noise_speed = [3.0, 0.0, 1.0];
+    pool.height_falloff = 0.8;
+    vec![smoke, glow, pool]
+}
+
+/// Global fog of the `fog_volumes` case: thin, so the local volumes carry
+/// the image, with strong sun scatter for shafts through them.
+fn fog_volumes_fog() -> FogSettings {
+    let mut settings = FogSettings::medium();
+    settings.density = 0.007;
+    settings.sun_scatter = 2.0;
+    settings
+}
+
+/// The `fog_volumes_night` case volumes: the local-lights rig inside a
+/// large smoky box, a cyan emissive sphere and a low noisy pool.
+fn fog_volumes_night_case() -> Vec<FogVolume> {
+    let mut room = FogVolume::boxed(Vec3::new(0.0, 1.4, 0.0), Vec3::new(4.5, 1.4, 3.0));
+    room.density = 0.1;
+    room.edge_falloff = 0.3;
+    room.noise_strength = 0.4;
+    room.noise_scale = 3.0;
+    room.noise_speed = [0.5, 0.0, 0.3];
+    let mut glow = FogVolume::sphere(Vec3::new(-4.0, 1.8, -2.0), 1.5);
+    glow.density = 0.08;
+    glow.albedo = [0.4, 0.7, 0.9];
+    glow.emission = [0.05, 0.3, 0.45];
+    glow.edge_falloff = 0.4;
+    let mut pool = FogVolume::ellipsoid(Vec3::new(2.0, 0.6, 1.5), Vec3::new(2.5, 0.7, 1.6));
+    pool.density = 0.25;
+    pool.edge_falloff = 0.4;
+    pool.noise_strength = 0.6;
+    pool.noise_scale = 1.8;
+    pool.noise_speed = [0.8, 0.0, 0.3];
+    vec![room, glow, pool]
 }
 
 /// The `local_lights` case lights: 64 coloured points in a grid over the
@@ -2080,6 +2191,7 @@ fn shot_of(case: &Case) -> Shot {
         look_up_deg: case.look_up_deg,
         sun: case.sun,
         local_lights: lights_for(case.name),
+        fog_volumes: volumes_for(case.name),
         sun_intensity: sun_intensity_for(case.name),
         time_step: case.time_step,
         rt_shadows: rt_shadows_for(case.name),
@@ -2736,6 +2848,14 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
             None => passed = false,
         }
         save_crop(&dir.join(format!("{}_crop.png", case.name)), composed);
+        if case.name == "fog_volumes" {
+            // The frame before the saved one (1/60 s of noise drift earlier),
+            // so the volume-noise animation can be judged frame to frame.
+            save_dump(
+                &dir.join("fog_volumes_prev.png"),
+                &(captured.previous.clone(), W, H),
+            );
+        }
         println!("{}: edge_energy={:.3}", case.name, edge_energy(composed));
         println!(
             "{}: gpu shadow {:.3} ms, scene {:.3} ms, post {:.3} ms",
@@ -2925,6 +3045,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 look_up_deg: 0.0,
                 sun: shot.sun,
                 local_lights: shot.local_lights,
+                fog_volumes: shot.fog_volumes,
                 sun_intensity: shot.sun_intensity,
                 time_step: shot.time_step,
                 rt_shadows: shot.rt_shadows,
@@ -2971,6 +3092,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 look_up_deg: 0.0,
                 sun: shot.sun,
                 local_lights: shot.local_lights,
+                fog_volumes: shot.fog_volumes,
                 sun_intensity: shot.sun_intensity,
                 time_step: shot.time_step,
                 rt_shadows: shot.rt_shadows,
@@ -3022,6 +3144,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 look_up_deg: 0.0,
                 sun: shot.sun,
                 local_lights: shot.local_lights,
+                fog_volumes: shot.fog_volumes,
                 sun_intensity: shot.sun_intensity,
                 time_step: shot.time_step,
                 rt_shadows: shot.rt_shadows,
@@ -3064,6 +3187,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 look_up_deg: 0.0,
                 sun: None,
                 local_lights: None,
+                fog_volumes: None,
                 sun_intensity: None,
                 time_step: 0.0,
                 rt_shadows: shot.rt_shadows,

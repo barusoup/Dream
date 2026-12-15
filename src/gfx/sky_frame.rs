@@ -353,6 +353,7 @@ impl Renderer {
             time: self.scene_time as f32,
             frame: self.frame_id,
             reset,
+            volume_count: self.fog_volumes.len() as u32,
         };
         let block = fog_params(&fog_settings, &fog_frame);
         let shadow = if self.render_settings.shadows.is_some() {
@@ -365,6 +366,20 @@ impl Renderer {
             .as_ref()
             .map(|gpu| gpu.slot_buffers(frame))
             .map_or((None, None), |(l, c)| (Some(l), Some(c)));
+        // Upload this frame's volume records into the fog slot (no-op and no
+        // allocation while the list is empty).
+        let volumes = if self.fog_volumes.is_empty() {
+            None
+        } else {
+            let records: Vec<_> = self.fog_volumes.iter().map(|v| v.record()).collect();
+            match self.fog.as_mut() {
+                Some(fog) => {
+                    fog.upload_volumes(frame, &records);
+                    fog.volume_buffer(frame)
+                }
+                None => None,
+            }
+        };
         let targets = FogTargets {
             colour: self.targets.color.view,
             depth: self.targets.depth.view,
@@ -372,6 +387,7 @@ impl Renderer {
             cloud_shadow,
             lights,
             clusters,
+            volumes,
         };
         if let Some(fog) = self.fog.as_mut() {
             fog.record(device, cmd, frame, &block, &targets, region, &mut |label| {

@@ -450,4 +450,8 @@ pub struct Renderer {
     /// GPU side of `local_lights` (cluster pass and buffers), created lazily
     /// on the first lit frame.
     local_light_gpu: Option<lights::LocalLightGpu>,
+    /// Local fog volumes the fog inject pass shades, set with
+    /// [`Renderer::set_fog_volumes`]. Empty allocates and dispatches nothing
+    /// for volumes; they render only while the fog setting is on.
+    fog_volumes: Vec<crate::render::FogVolume>,
 }

@@ -454,6 +454,7 @@ impl Renderer {
             shadow_pulling_pipeline: shadow_pulling,
             local_lights: Vec::new(),
             local_light_gpu: None,
+            fog_volumes: Vec::new(),
         };
         renderer.write_sets();
         crate::startup_trace::mark("renderer new");

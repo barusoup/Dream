@@ -372,6 +372,25 @@ fn rt_shadow_paths_are_public() {
 }
 
 #[test]
+fn fog_volume_paths_are_public() {
+    use dream::gfx::Renderer;
+    use dream::render::{FogVolume, FogVolumeShape, MAX_FOG_VOLUMES};
+    assert_eq!(MAX_FOG_VOLUMES, 256);
+    let boxed = FogVolume::boxed(glam::Vec3::ONE, glam::Vec3::new(2.0, 1.0, 3.0));
+    assert_eq!(boxed.shape, FogVolumeShape::Box);
+    assert_eq!(boxed.position, glam::Vec3::ONE);
+    assert_eq!(boxed.half_extents, glam::Vec3::new(2.0, 1.0, 3.0));
+    let sphere = FogVolume::sphere(glam::Vec3::ZERO, 2.5);
+    assert_eq!(sphere.shape, FogVolumeShape::Ellipsoid);
+    assert_eq!(sphere.half_extents, glam::Vec3::splat(2.5));
+    let ellipsoid = FogVolume::ellipsoid(glam::Vec3::ZERO, glam::Vec3::new(1.0, 2.0, 3.0));
+    assert_eq!(ellipsoid.shape, FogVolumeShape::Ellipsoid);
+    assert_eq!(ellipsoid.half_extents, glam::Vec3::new(1.0, 2.0, 3.0));
+    let _: fn(&mut Renderer, &[FogVolume]) = Renderer::set_fog_volumes;
+    let _: fn(&Renderer) -> &[FogVolume] = Renderer::fog_volumes;
+}
+
+#[test]
 fn backdrop_paths_are_public() {
     use dream::ui::draw::{CmdTexture, DrawList};
 
