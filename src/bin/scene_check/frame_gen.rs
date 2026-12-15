@@ -64,11 +64,13 @@ fn moving_cube(ctx: &Arc<GpuContext>) -> Object {
 }
 
 fn set_cube_x(object: &mut Object, x: f32) {
-    object.instance.set_transform(Mat4::from_translation(Vec3::new(
-        CUBE_BASE[0] + x,
-        CUBE_BASE[1],
-        CUBE_BASE[2],
-    )));
+    object
+        .instance
+        .set_transform(Mat4::from_translation(Vec3::new(
+            CUBE_BASE[0] + x,
+            CUBE_BASE[1],
+            CUBE_BASE[2],
+        )));
 }
 
 /// Render the cube moving one step per frame under `camera` and capture
@@ -211,7 +213,10 @@ fn mean_diff_masked(a: &[u8], b: &[u8], mask: &[bool]) -> (f64, usize) {
             n += 1;
         }
     }
-    (sum as f64 / n.max(1) as f64, mask.iter().filter(|m| **m).count())
+    (
+        sum as f64 / n.max(1) as f64,
+        mask.iter().filter(|m| **m).count(),
+    )
 }
 
 /// Run the extrapolation check. Returns false when extrapolation is not
