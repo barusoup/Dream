@@ -147,14 +147,21 @@ fn run_frames(
         for object in objects.iter_mut() {
             object.instance.update(0.0);
         }
-        renderer
-            .render_scene(&frame, |draw| {
+        // An acquire can time out while other GPU work runs; retry like
+        // world_check and bedframe_check instead of failing the run.
+        let mut timeouts = 0;
+        loop {
+            match renderer.render_scene(&frame, |draw| {
                 for object in objects.iter_mut() {
                     models.draw_pbr(draw, &mut object.gpu, &object.instance, lighting);
                 }
                 objects.len()
-            })
-            .expect("render scene frame");
+            }) {
+                Ok(_) => break,
+                Err(dream::gfx::SurfaceError::Timeout) if timeouts < 10 => timeouts += 1,
+                Err(err) => panic!("render scene frame: {err:?}"),
+            }
+        }
         out.post_ms.push(renderer.post_gpu_ms());
         // Per-pass breakdown, sampled like the post total: every frame after
         // warm-up contributes its last completed timings (labels repeat across

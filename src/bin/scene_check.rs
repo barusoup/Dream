@@ -1781,8 +1781,11 @@ fn render_shot(
             object.instance.update(0.0);
         }
         renderer.set_scene_time(shot.time_origin + frame_index as f64 * shot.time_step);
-        renderer
-            .render_scene(&frame, |draw| {
+        // An acquire can time out while other GPU work runs; retry like
+        // world_check and bedframe_check instead of failing the run.
+        let mut timeouts = 0;
+        loop {
+            match renderer.render_scene(&frame, |draw| {
                 for object in objects.iter_mut() {
                     match (object.probe, shot.blend) {
                         (None, _) => {
@@ -1804,8 +1807,12 @@ fn render_shot(
                     }
                 }
                 objects.len()
-            })
-            .expect("render scene frame");
+            }) {
+                Ok(_) => break,
+                Err(dream::gfx::SurfaceError::Timeout) if timeouts < 10 => timeouts += 1,
+                Err(err) => panic!("render scene frame: {err:?}"),
+            }
+        }
         captured.eye = eye;
         // Read back only the last MEAN_FRAMES frames: the readback is the
         // expensive part. All of them are summed; the last two are kept.
