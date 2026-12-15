@@ -237,7 +237,7 @@
 //! Costs, measured with `framegen_probe --preset medium` at 2560x1440
 //! on the development machine (RTX 5080, hidden window): presented rate
 //! rises from ~560 fps (generation off, MAILBOX, submit-bound test
-//! scene) to ~790 fps at 2x and ~870 fps at 3x (medians of three runs;
+//! scene) to ~790 fps at 2x and ~890 fps at 3x (medians of three runs;
 //! the presenter, not the display, is the limit at those rates). The
 //! gather is the frame-warp pass (0.07 ms GPU at that size camera-only;
 //! extrapolation adds its seed search); presenter CPU time to record and submit one generated frame measured
