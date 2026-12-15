@@ -1230,7 +1230,7 @@ mod tests {
                     glam::Vec2::X,
                     glam::Vec2::Y,
                     glam::Vec2::new(-0.6, 0.3),
-                    glam::Vec2::new(0.7071, 0.7071),
+                    glam::Vec2::splat(std::f32::consts::FRAC_1_SQRT_2),
                 ] {
                     let dir = rt_shadow_cone_dir(axis, radius, disk);
                     assert!((dir.length() - 1.0).abs() < 1e-5, "not unit: {dir}");
