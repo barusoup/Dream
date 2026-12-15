@@ -9,7 +9,7 @@
 //! edge history). The output's alpha is the warp confidence: 1 where the
 //! fixed-point search converged, 0 in disocclusions and off-screen fills.
 
-use super::post::{BindKind, PostPass, create_general_image, host_uniform_slots};
+use super::post::{BindKind, PostPass, create_general_image, host_uniform_slots_sized};
 use super::vulkan::{GpuBuffer, GpuContext, GpuImage};
 use crate::render::FrameWarpSettings;
 use ash::vk;
@@ -95,6 +95,12 @@ pub(crate) struct FrameWarp {
 
 impl FrameWarp {
     pub(crate) fn new(ctx: &Arc<GpuContext>, size: (u32, u32)) -> Self {
+        Self::new_sized(ctx, size, ctx.max_frames_in_flight())
+    }
+
+    /// [`Self::new`] with an explicit pipeline slot count (the
+    /// frame-generation presenter rings deeper than frames in flight).
+    pub(crate) fn new_sized(ctx: &Arc<GpuContext>, size: (u32, u32), slots: usize) -> Self {
         let size = (size.0.max(1), size.1.max(1));
         let kinds = [
             BindKind::Uniform,
@@ -105,7 +111,7 @@ impl FrameWarp {
             BindKind::Sampler,
             BindKind::Storage(OUTPUT_FORMAT),
         ];
-        let pass = PostPass::new(ctx, "frame warp", WARP_WGSL, c"main", &kinds);
+        let pass = PostPass::new_sized(ctx, "frame warp", WARP_WGSL, c"main", &kinds, slots);
         let outputs = [
             create_general_image(ctx, "frame warp output 0", size, OUTPUT_FORMAT),
             create_general_image(ctx, "frame warp output 1", size, OUTPUT_FORMAT),
@@ -117,7 +123,7 @@ impl FrameWarp {
             write: 0,
             history_camera: None,
             sampler: ctx.create_sampler("frame warp sampler"),
-            params: host_uniform_slots(ctx, "frame warp params", PARAMS_SIZE),
+            params: host_uniform_slots_sized(ctx, "frame warp params", PARAMS_SIZE, slots),
             size,
             pending: None,
         }

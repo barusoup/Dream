@@ -35,6 +35,9 @@ use std::time::{Duration, Instant};
 const UI_BLEND_WGSL: &str = include_str!("ui_blend.wgsl");
 /// Timestamp query pairs kept for the generated-warp GPU mean.
 const QUERY_PAIRS: u32 = 16;
+/// Presenter command-ring depth (snapshot ring stays double-buffered):
+/// lets generated submits queue ahead instead of blocking on fences.
+const PRESENT_RING: usize = 4;
 /// Present instants kept for interval statistics.
 const PRESENT_WINDOW: usize = 512;
 
@@ -119,9 +122,9 @@ pub(super) struct GenShared {
     /// thread never touches this warp), it exists for `&mut` access.
     presenter_warp: Mutex<FrameWarp>,
     cmd_pool: vk::CommandPool,
-    cmds: [vk::CommandBuffer; 2],
-    fences: [vk::Fence; 2],
-    acquire_sems: [vk::Semaphore; 2],
+    cmds: [vk::CommandBuffer; PRESENT_RING],
+    fences: [vk::Fence; PRESENT_RING],
+    acquire_sems: [vk::Semaphore; PRESENT_RING],
     display: GpuImage,
     blit_layout: vk::PipelineLayout,
     present_layout: vk::PipelineLayout,
@@ -129,9 +132,9 @@ pub(super) struct GenShared {
     blend_layout: vk::PipelineLayout,
     blend_dsl: vk::DescriptorSetLayout,
     /// Per-ring-slot sets: each is updated only after its own slot fence.
-    blit_sets: [vk::DescriptorSet; 2],
+    blit_sets: [vk::DescriptorSet; PRESENT_RING],
     present_set: vk::DescriptorSet,
-    blend_sets: [vk::DescriptorSet; 2],
+    blend_sets: [vk::DescriptorSet; PRESENT_RING],
     pools: Vec<vk::DescriptorPool>,
     query_pool: vk::QueryPool,
 }
@@ -367,7 +370,7 @@ fn create_blend_pipeline(
 struct GenLocal {
     ring: usize,
     /// Serials of this thread's main-queue submits (fallback queue only).
-    serials: [Option<u64>; 2],
+    serials: [Option<u64>; PRESENT_RING],
     query: u32,
 }
 
@@ -566,7 +569,7 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
     let extrapolate = meta.settings.extrapolation_factor(elapsed, meta.real_dt_s);
 
     let ring = local.ring;
-    local.ring = 1 - ring;
+    local.ring = (ring + 1) % PRESENT_RING;
     if !wait_fence(shared, shared.fences[ring]) {
         shared.record_skip();
         return false;
@@ -652,7 +655,7 @@ fn generate_one(shared: &GenShared, meta: &SnapshotMeta, local: &mut GenLocal) -
             unsafe {
                 device.cmd_write_timestamp(
                     cmd,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
                     shared.query_pool,
                     query,
                 );
@@ -976,7 +979,7 @@ fn wait_until(shared: &GenShared, target: Instant, seq: u64) -> bool {
 fn presenter_loop(shared: Arc<GenShared>) {
     let mut local = GenLocal {
         ring: 0,
-        serials: [None, None],
+        serials: [None; PRESENT_RING],
         query: 0,
     };
     let mut last_done: Option<u64> = None;
@@ -1156,17 +1159,23 @@ impl Renderer {
         // Presenter display image (its own, so real-frame capture and
         // direct composition are never touched by generated frames).
         let display = super::pipeline::build_display(&ctx, display_size, self.display_fmt);
-        let (blit_pool0, blit_set0) = presenter_set(&ctx, self.blit_dsl, "fg blit 0");
-        let (blit_pool1, blit_set1) = presenter_set(&ctx, self.blit_dsl, "fg blit 1");
+        let mut pools: Vec<vk::DescriptorPool> = Vec::new();
+        let mut blit_sets = [vk::DescriptorSet::null(); PRESENT_RING];
+        let mut blend_sets = [vk::DescriptorSet::null(); PRESENT_RING];
+        for i in 0..PRESENT_RING {
+            let (pool, set) = presenter_set(&ctx, self.blit_dsl, &format!("fg blit {i}"));
+            write_sampler(device, set, 1, self.sampler);
+            pools.push(pool);
+            blit_sets[i] = set;
+            let (pool, set) = presenter_set(&ctx, blend_dsl, &format!("fg blend {i}"));
+            write_sampler(device, set, 1, self.sampler);
+            pools.push(pool);
+            blend_sets[i] = set;
+        }
         let (present_pool, present_set) = presenter_set(&ctx, self.blit_dsl, "fg present");
-        let (blend_pool0, blend_set0) = presenter_set(&ctx, blend_dsl, "fg blend 0");
-        let (blend_pool1, blend_set1) = presenter_set(&ctx, blend_dsl, "fg blend 1");
-        write_sampler(device, blit_set0, 1, self.sampler);
-        write_sampler(device, blit_set1, 1, self.sampler);
         write_sampler(device, present_set, 1, self.sampler);
         write_sampled(device, present_set, 0, display.view);
-        write_sampler(device, blend_set0, 1, self.sampler);
-        write_sampler(device, blend_set1, 1, self.sampler);
+        pools.push(present_pool);
         let cmd_pool = unsafe {
             device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
@@ -1181,15 +1190,13 @@ impl Renderer {
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(cmd_pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(2),
+                    .command_buffer_count(PRESENT_RING as u32),
             )
         }
         .expect("fg presenter command buffers");
-        let fences = [new_fence(&ctx), new_fence(&ctx)];
-        let acquire_sems = [
-            super::pipeline::new_semaphore(&ctx),
-            super::pipeline::new_semaphore(&ctx),
-        ];
+        let fences: [vk::Fence; PRESENT_RING] = std::array::from_fn(|_| new_fence(&ctx));
+        let acquire_sems: [vk::Semaphore; PRESENT_RING] =
+            std::array::from_fn(|_| super::pipeline::new_semaphore(&ctx));
         let query_pool = unsafe {
             device.create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
@@ -1220,9 +1227,9 @@ impl Renderer {
             cvar: Condvar::new(),
             shutdown: AtomicBool::new(false),
             stats: Mutex::new(GenStatsInner::default()),
-            presenter_warp: Mutex::new(FrameWarp::new(&ctx, color_size)),
+            presenter_warp: Mutex::new(FrameWarp::new_sized(&ctx, color_size, PRESENT_RING)),
             cmd_pool,
-            cmds: [cmds[0], cmds[1]],
+            cmds: std::array::from_fn(|i| cmds[i]),
             fences,
             acquire_sems,
             display,
@@ -1231,10 +1238,10 @@ impl Renderer {
             blend_pipeline,
             blend_layout,
             blend_dsl,
-            blit_sets: [blit_set0, blit_set1],
+            blit_sets,
             present_set,
-            blend_sets: [blend_set0, blend_set1],
-            pools: vec![blit_pool0, blit_pool1, present_pool, blend_pool0, blend_pool1],
+            blend_sets,
+            pools,
             query_pool,
         });
         // Real-frame blend sets, one per frame slot.
