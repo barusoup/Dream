@@ -26,8 +26,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let xy = vec2<i32>(gid.xy);
     for (var k = 0u; k < slices; k++) {
         let v = textureLoad(injected, vec3<i32>(xy, i32(k)), 0);
-        let dz = z * ratio_m1;
-        z *= ratio;
+        // Slice thickness: the exponential ratio step at exponent 1 (the
+        // original form), the general slice-depth difference otherwise.
+        var dz: f32;
+        if fog.vol_meta.z == 1.0 {
+            dz = z * ratio_m1;
+            z *= ratio;
+        } else {
+            let z1 = fog_slice_depth(f32(k + 1u), near, dist, n, fog.vol_meta.z);
+            dz = z1 - z;
+            z = z1;
+        }
         let sigma = v.a;
         let step = exp(-sigma * dz);
         let s_int = select(v.rgb * dz, v.rgb * (1.0 - step) / max(sigma, 1e-6), sigma > 1e-6);

@@ -8,14 +8,14 @@
 //! [`depth_to_slice`]. Texel `k` of the integrated volume holds the total up
 //! to the end of slice `k`, and the apply pass reads it at `(s - 0.5) / slices`.
 
-use super::SCENE_FORMAT;
 use super::post::{
     BindKind, FullscreenTarget, PostPass, create_general_image, create_general_volume,
     host_uniform_slots,
 };
 use super::vulkan::{self, GpuBuffer, GpuContext, GpuImage};
+use super::{Renderer, SCENE_FORMAT};
 use crate::lighting::LightingFrame;
-use crate::render::FogSettings;
+use crate::render::{FogSettings, FogVolume, FogVolumeRecord, MAX_FOG_VOLUMES};
 use ash::vk;
 use glam::{Mat4, Vec3};
 use std::sync::Arc;
@@ -30,10 +30,8 @@ const VOLUME_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const PARAMS_SIZE: u64 = std::mem::size_of::<FogParams>() as u64;
 /// Size of the per-slot copy of the shadow lighting block.
 const LIGHTING_SIZE: u64 = std::mem::size_of::<LightingFrame>() as u64;
-/// Sky pixels integrate the height fog this many distances past the volume.
-const SKY_PATH_FACTOR: f32 = 2.0;
-/// Fraction of the history kept each frame when temporal reprojection is on.
-const HISTORY_WEIGHT: f32 = 0.9;
+/// Bytes of one fog volume GPU record (see [`FogVolumeRecord`]).
+const VOLUME_RECORD_BYTES: u64 = std::mem::size_of::<FogVolumeRecord>() as u64;
 
 /// CPU mirror of `FogParams` in `fog_common.wgsl`.
 #[repr(C)]
@@ -52,6 +50,9 @@ pub(crate) struct FogParams {
     tan_fov: [f32; 4],
     cam_to_world: [[f32; 4]; 4],
     prev_view_proj: [[f32; 4]; 4],
+    /// x: fog volume count, y: local-light scatter multiplier,
+    /// z: slice-distribution exponent, w: scene time (seconds).
+    vol_meta: [f32; 4],
 }
 
 /// The per-frame inputs of [`params`].
@@ -76,6 +77,9 @@ pub(crate) struct FogFrame {
     pub frame: u64,
     /// The history is invalid: the inject pass ignores it.
     pub reset: bool,
+    /// Number of local fog volumes set for this frame (0 to
+    /// [`MAX_FOG_VOLUMES`]); a change resets the temporal history.
+    pub volume_count: u32,
 }
 
 /// Build the parameter block of one frame.
@@ -95,7 +99,7 @@ pub(crate) fn params(settings: &FogSettings, frame: &FogFrame) -> FogParams {
         grid: [w as f32, h as f32, n as f32, frame.near],
         range: [
             settings.distance,
-            SKY_PATH_FACTOR * settings.distance,
+            settings.sky_path_factor * settings.distance,
             0.0,
             if frame.reset { 1.0 } else { 0.0 },
         ],
@@ -122,7 +126,7 @@ pub(crate) fn params(settings: &FogSettings, frame: &FogFrame) -> FogParams {
             drift.y,
             drift.z,
             if settings.temporal {
-                HISTORY_WEIGHT
+                settings.history_weight
             } else {
                 0.0
             },
@@ -139,20 +143,36 @@ pub(crate) fn params(settings: &FogSettings, frame: &FogFrame) -> FogParams {
         ],
         cam_to_world: c,
         prev_view_proj: p,
+        vol_meta: [
+            frame.volume_count as f32,
+            settings.local_light_scatter,
+            settings.slice_exponent,
+            frame.time,
+        ],
     }
 }
 
 /// CPU mirror of the slice mapping in `fog_common.wgsl` (checked by the tests).
 #[cfg_attr(not(test), allow(dead_code))]
-/// Depth-slice coordinate `s` to view depth: `near * (dist / near)^(s / slices)`.
-pub(crate) fn slice_depth(s: f32, near: f32, dist: f32, slices: f32) -> f32 {
-    near * (dist / near).powf(s / slices)
+/// Depth-slice coordinate `s` to view depth:
+/// `near * (dist / near)^((s / slices)^exponent)`. Exponent `1` is the
+/// exponential mapping.
+pub(crate) fn slice_depth(s: f32, near: f32, dist: f32, slices: f32, exponent: f32) -> f32 {
+    let t = s / slices;
+    let p = if exponent == 1.0 { t } else { t.powf(exponent) };
+    near * (dist / near).powf(p)
 }
 
 /// Inverse of [`slice_depth`].
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn depth_to_slice(z: f32, near: f32, dist: f32, slices: f32) -> f32 {
-    slices * (z.max(near) / near).ln() / (dist / near).ln()
+pub(crate) fn depth_to_slice(z: f32, near: f32, dist: f32, slices: f32, exponent: f32) -> f32 {
+    let r = (z.max(near) / near).ln() / (dist / near).ln();
+    let p = if exponent == 1.0 {
+        r
+    } else {
+        r.max(0.0).powf(1.0 / exponent)
+    };
+    slices * p
 }
 
 /// Closed-form optical depth of exponential height fog (checked against numeric integration). along the ray segment
@@ -227,6 +247,15 @@ pub(crate) struct Fog {
     /// lights are set (never read past the light-count gate then).
     dummy_lights: GpuBuffer,
     dummy_clusters: GpuBuffer,
+    /// Zeroed stand-in for the fog volume buffer while no volumes are set
+    /// (never read past the volume-count gate then).
+    dummy_volumes: GpuBuffer,
+    /// Per-slot host-visible fog volume records, created on the first frame
+    /// with volumes (so zero volumes allocate nothing beyond the dummy).
+    volumes_gpu: Option<Vec<GpuBuffer>>,
+    /// Volume count of the previous recorded frame; a change resets the
+    /// temporal history for one frame.
+    last_volume_count: Option<u32>,
     params: Vec<GpuBuffer>,
     lighting: Vec<GpuBuffer>,
 }
@@ -245,6 +274,9 @@ pub(crate) struct FogTargets {
     /// local lights are set; the fog's zeroed dummies otherwise.
     pub lights: Option<vk::Buffer>,
     pub clusters: Option<vk::Buffer>,
+    /// Fog volume records of this frame slot, when volumes are set; the
+    /// fog's zeroed dummy otherwise.
+    pub volumes: Option<vk::Buffer>,
 }
 
 /// Target of the apply pass: scene colour, blended.
@@ -274,6 +306,7 @@ impl Fog {
             BindKind::ComparisonSampler,
             BindKind::Uniform,
             BindKind::Sampled,
+            BindKind::StorageBuffer,
             BindKind::StorageBuffer,
             BindKind::StorageBuffer,
         ];
@@ -349,6 +382,10 @@ impl Fog {
             0,
             &vec![0u8; crate::lighting::CLUSTER_COUNT as usize * 2 * 4],
         );
+        // One zeroed fog volume record (never read past the count gate).
+        let mut dummy_volumes =
+            ctx.create_host_storage_buffer("fog dummy volumes", VOLUME_RECORD_BYTES);
+        dummy_volumes.write(0, &vec![0u8; VOLUME_RECORD_BYTES as usize]);
         Self {
             ctx: Arc::clone(ctx),
             built_for: settings,
@@ -366,6 +403,9 @@ impl Fog {
             dummy_cloud,
             dummy_lights,
             dummy_clusters,
+            dummy_volumes,
+            volumes_gpu: None,
+            last_volume_count: None,
             params: host_uniform_slots(ctx, "fog params", PARAMS_SIZE),
             lighting: host_uniform_slots(ctx, "fog lighting", LIGHTING_SIZE),
         }
@@ -398,6 +438,36 @@ impl Fog {
         self.lighting[slot % slots].write(0, bytemuck::bytes_of(block));
     }
 
+    /// Store this frame's fog volume records for `slot`, creating the
+    /// per-slot buffers on first use. Nothing is allocated while the list
+    /// stays empty.
+    pub(crate) fn upload_volumes(&mut self, slot: usize, records: &[FogVolumeRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let ctx = Arc::clone(&self.ctx);
+        let buffers = self.volumes_gpu.get_or_insert_with(|| {
+            let slots = ctx.max_frames_in_flight();
+            (0..slots)
+                .map(|s| {
+                    ctx.create_host_storage_buffer(
+                        &format!("fog volumes {s}"),
+                        MAX_FOG_VOLUMES as u64 * VOLUME_RECORD_BYTES,
+                    )
+                })
+                .collect()
+        });
+        let slot = slot % buffers.len();
+        buffers[slot].write(0, bytemuck::cast_slice(records));
+    }
+
+    /// The fog volume buffer of `slot`, when any volumes were uploaded.
+    pub(crate) fn volume_buffer(&self, slot: usize) -> Option<vk::Buffer> {
+        self.volumes_gpu
+            .as_ref()
+            .map(|buffers| buffers[slot % buffers.len()].buffer)
+    }
+
     /// Record the inject, integrate and apply passes for `slot`. `block` is the
     /// frame's parameter block (see [`params`]). The apply pass runs in a
     /// rendering scope of its own over `region` (viewport and scissor).
@@ -412,10 +482,14 @@ impl Fog {
         mark: &mut dyn FnMut(&'static str),
     ) {
         let mut block = *block;
-        if !self.primed {
-            // An unused history volume may contain stale VRAM until first inject.
+        let volume_count = block.vol_meta[0] as u32;
+        if !self.primed || self.last_volume_count != Some(volume_count) {
+            // An unused history volume may contain stale VRAM until first
+            // inject, and a changed volume count invalidates the history
+            // (volumes added, removed or replaced would ghost).
             block.range[3] = 1.0;
         }
+        self.last_volume_count = Some(volume_count);
         let slots = self.params.len();
         self.params[slot % slots].write(0, bytemuck::bytes_of(&block));
         self.primed = true;
@@ -452,6 +526,11 @@ impl Fog {
             slot,
             9,
             targets.clusters.unwrap_or(self.dummy_clusters.buffer),
+        );
+        inject.bind_storage_buffer_handle(
+            slot,
+            10,
+            targets.volumes.unwrap_or(self.dummy_volumes.buffer),
         );
         inject.dispatch_layers(cmd, slot, w, h, n);
 
@@ -492,6 +571,31 @@ impl Fog {
     }
 }
 
+impl Renderer {
+    /// Replace the local fog volumes shaded by the next frames (see
+    /// [`FogVolume`]). The list is sanitised and truncated to
+    /// [`MAX_FOG_VOLUMES`]; it stays in effect until
+    /// replaced. Volumes only render while the volumetric fog setting is on,
+    /// and with no volumes set nothing is allocated or dispatched for them
+    /// beyond the fog's dummy buffer. Changing the count resets the fog's
+    /// temporal history for one frame, so added or removed volumes do not
+    /// ghost; moving volumes keep the history, discounted where the fresh
+    /// density disagrees with it.
+    pub fn set_fog_volumes(&mut self, volumes: &[FogVolume]) {
+        self.fog_volumes = volumes
+            .iter()
+            .take(MAX_FOG_VOLUMES)
+            .map(FogVolume::sanitised)
+            .collect();
+    }
+
+    /// The fog volumes currently set (sanitised), as last passed to
+    /// [`Self::set_fog_volumes`].
+    pub fn fog_volumes(&self) -> &[FogVolume] {
+        &self.fog_volumes
+    }
+}
+
 /// Comparison sampler for the shadow map: hardware PCF-style compare, clamped.
 fn create_shadow_compare(ctx: &Arc<GpuContext>) -> vk::Sampler {
     let info = vk::SamplerCreateInfo::default()
@@ -523,27 +627,42 @@ mod tests {
 
     #[test]
     fn fog_params_block_matches_wgsl_layout() {
-        // Eleven vec4s, then two mat4s: 176 + 128 bytes.
-        assert_eq!(std::mem::size_of::<FogParams>(), 304);
+        // Eleven vec4s, then two mat4s, then the appended vol_meta vec4:
+        // 176 + 128 + 16 = 320 bytes.
+        assert_eq!(std::mem::size_of::<FogParams>(), 320);
         assert_eq!(std::mem::offset_of!(FogParams, tan_fov), 160);
         assert_eq!(std::mem::offset_of!(FogParams, cam_to_world), 176);
         assert_eq!(std::mem::offset_of!(FogParams, prev_view_proj), 240);
+        assert_eq!(std::mem::offset_of!(FogParams, vol_meta), 304);
         // The shadow lighting block is the scene's LightingFrame: 560 bytes.
         assert_eq!(LIGHTING_SIZE, 560);
+        // One fog volume record: eight vec4s.
+        assert_eq!(VOLUME_RECORD_BYTES, 128);
     }
 
     #[test]
     fn fog_slice_mapping_round_trips() {
         let (near, dist, n) = (0.1f32, 160.0f32, 64.0f32);
-        let mut s = 0.0f32;
-        while s <= n {
-            let z = slice_depth(s, near, dist, n);
-            let back = depth_to_slice(z, near, dist, n);
-            assert!((back - s).abs() < 1e-3, "s {s} -> z {z} -> {back}");
-            s += 0.37;
+        for exponent in [1.0f32, 0.5, 2.0] {
+            let mut s = 0.0f32;
+            while s <= n {
+                let z = slice_depth(s, near, dist, n, exponent);
+                let back = depth_to_slice(z, near, dist, n, exponent);
+                assert!(
+                    (back - s).abs() < 1e-3,
+                    "exponent {exponent}: s {s} -> z {z} -> {back}"
+                );
+                s += 0.37;
+            }
+            assert!((slice_depth(0.0, near, dist, n, exponent) - near).abs() < 1e-6);
+            assert!((slice_depth(n, near, dist, n, exponent) - dist).abs() < 1e-2);
         }
-        assert!((slice_depth(0.0, near, dist, n) - near).abs() < 1e-6);
-        assert!((slice_depth(n, near, dist, n) - dist).abs() < 1e-2);
+        // Exponent above 1 packs slices near the camera: the midpoint slice
+        // sits nearer than the exponential midpoint.
+        let mid_exp = slice_depth(32.0, near, dist, n, 1.0);
+        let mid_sq = slice_depth(32.0, near, dist, n, 2.0);
+        let mid_sqrt = slice_depth(32.0, near, dist, n, 0.5);
+        assert!(mid_sq < mid_exp && mid_exp < mid_sqrt);
     }
 
     #[test]
@@ -592,12 +711,28 @@ mod tests {
             time: 2.0,
             frame: 7,
             reset: true,
+            volume_count: 3,
         };
         let block = params(&settings, &frame);
         assert_eq!(block.grid, [160.0, 90.0, 64.0, 0.1]);
         assert_eq!(block.range[3], 1.0);
+        assert_eq!(block.range[1], 2.0 * settings.distance);
         assert_eq!(block.tan_fov[0], 1.0);
         assert!((block.wind[0] + 3.0).abs() < 1e-5);
+        assert_eq!(block.wind[3], settings.history_weight);
+        assert_eq!(block.vol_meta, [3.0, 1.0, 1.0, 2.0]);
         assert!(block.light[3] >= 0.0 && block.light[3] < 1.0);
+
+        // The new knobs reach the block (and temporal off zeroes the weight).
+        let mut custom = FogSettings::medium();
+        custom.history_weight = 0.5;
+        custom.sky_path_factor = 3.0;
+        custom.local_light_scatter = 2.5;
+        custom.slice_exponent = 1.5;
+        custom.temporal = false;
+        let block = params(&custom, &frame);
+        assert_eq!(block.wind[3], 0.0);
+        assert_eq!(block.range[1], 3.0 * custom.distance);
+        assert_eq!(block.vol_meta, [3.0, 2.5, 1.5, 2.0]);
     }
 }

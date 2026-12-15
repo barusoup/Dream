@@ -282,6 +282,67 @@
 //! records and cluster indices reach shaders at set 3 bindings 11 and 12
 //! (see the binding table on [`crate::lighting::Lighting`]).
 //!
+//! # Volumetric fog and fog volumes
+//!
+//! The fog ([`FogSettings`]) is a view-aligned froxel volume: an inject pass
+//! shades each froxel (sun with shadows, sky ambient, local lights, animated
+//! noise), an integrate pass accumulates it front-to-back, and the apply pass
+//! blends it over the scene, continuing past the volume with the closed-form
+//! height-fog integral. Beyond the presets, [`FogSettings`] exposes the
+//! froxel [`FogSettings::resolution`], the slice-distribution exponent
+//! ([`FogSettings::slice_exponent`], `1` is the exponential mapping), the
+//! temporal reprojection weight ([`FogSettings::history_weight`]), the sky
+//! path continuation ([`FogSettings::sky_path_factor`]), the global
+//! local-light scattering multiplier
+//! ([`FogSettings::local_light_scatter`]), phase anisotropy and the global
+//! fog noise. All four new knobs default to the values that used to be
+//! hard-coded, so existing settings render unchanged.
+//!
+//! On top of the global (height) fog, a scene can carry local fog volumes
+//! ([`FogVolume`]): a smoky room, a mist pool, steam from a vent, a glowing
+//! haze. Set them with
+//! [`crate::gfx::Renderer::set_fog_volumes`](crate::gfx::Renderer::set_fog_volumes)
+//! (at most [`MAX_FOG_VOLUMES`] of them); they render only while the fog
+//! setting is on, and with none set nothing is allocated or dispatched for
+//! them. Volumes ADD density where they overlap (there is no priority or
+//! blend order). Each volume is a box or an ellipsoid with a rotation, a
+//! peak extinction, an albedo for the sun/ambient/local-light scattering
+//! (lit exactly like the global fog, sun shadow included), an unlit
+//! emission per metre of density for glowing haze, an edge falloff as a
+//! fraction of its extent, animated 3D noise (strength, scale and wind
+//! speed, driven by scene time), and a height falloff from its bottom.
+//!
+//! On the GPU the inject pass culls volumes per workgroup: each 8x8
+//! workgroup tests its froxel footprint's world AABB against every volume's
+//! AABB (all threads compute the same box, so no reduction is needed) and
+//! only overlapping volumes get the full shape evaluation per froxel.
+//! Temporal reprojection discounts the history where a volume moved: the
+//! fresh extinction is compared with the reprojected history and the
+//! history weight decays where they disagree, so a moving volume does not
+//! smear along its motion while a static one keeps the full smoothing.
+//! Changing the volume count resets the fog history for one frame.
+//!
+//! Measured on the development machine (RTX 5080, with other GPU work
+//! resident: about 15.1 of 16.3 GB VRAM in use by other jobs) with the
+//! `fog_volumes` case of `scene_check` (medium fog grid 160x90x64) over a
+//! grid of small volumes, `fog inject` pass GPU time, minimum and median
+//! of three runs each: at 1280x720, 0.029 ms with no volumes, 0.052 ms
+//! with 8, 0.151 ms with 64 and 0.512 to 0.523 ms with 256; at 2560x1440,
+//! 0.031 ms, 0.055 ms, 0.156 to 0.158 ms and 0.530 to 0.531 ms. The inject
+//! cost barely moves with render resolution because the froxel grid is
+//! fixed-size (the apply pass is the resolution-scaling part). A scene
+//! that keeps its volumes small pays only for the workgroups they overlap.
+//!
+//! Limitations: volumes are sampled at froxel centres only, so a volume
+//! thinner than a froxel slice can alias or miss between slices (keep
+//! volumes at least a slice thick at their distance, or raise the fog
+//! resolution); there is no self-shadowing of one volume by another (the
+//! sun term uses the shadow map only, as for the global fog); alpha-blended
+//! geometry drawn after the fog is not fogged by volumes either (see the
+//! limitations below); and the analytic continuation past the fog volume
+//! knows only the global height fog, never the volumes, so a volume that
+//! extends past [`FogSettings::distance`] is cut off there.
+//!
 //! # Known limitations
 //!
 //! - The default screen-space AO, GI and reflections only see what is on screen. Off-screen
@@ -359,7 +420,9 @@ pub(crate) use clouds::{
     MAX_MARCH_DISTANCE, PANORAMA_SIZE, PANORAMA_STEPS, PANORAMA_STRIDE, quality_params,
     refresh_offset,
 };
-pub use fog::{FogResolution, FogSettings};
+#[cfg(not(target_os = "macos"))]
+pub(crate) use fog::FogVolumeRecord;
+pub use fog::{FogResolution, FogSettings, FogVolume, FogVolumeShape, MAX_FOG_VOLUMES};
 pub use settings::{
     AoSettings, GiSettings, IndirectQuality, OcclusionSettings, RayTracingSettings,
     ReflectionSettings, RenderSettings, ShadowFilter, ShadowSettings, TaaSettings, Tonemap,

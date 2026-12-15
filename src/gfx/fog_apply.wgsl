@@ -46,7 +46,7 @@ fn fs_main(in: ApplyVsOut) -> @location(0) vec4<f32> {
 
     if !sky && z <= dist {
         // Integrated froxels: texel k holds the total up to the end of slice k.
-        let s = fog_depth_to_slice(z, near, dist, n);
+        let s = fog_depth_to_slice(z, near, dist, n, fog.vol_meta.z);
         let w = clamp((s - 0.5) / n, 0.0, 1.0);
         let v = textureSampleLevel(integrated, lin, vec3<f32>(uv, w), 0.0);
         return vec4<f32>(v.rgb, v.a);
