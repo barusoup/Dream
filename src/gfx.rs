@@ -294,6 +294,9 @@ pub struct Renderer {
     /// frame-warped frame (warp dispatch, blit, UI, present pass), recorded
     /// before the latch and submitted after it. Idle on the non-warp path.
     cmd_late: Vec<vk::CommandBuffer>,
+    /// Per-slot copy submission for frame-generation snapshots (its own
+    /// tiny submission so the scene half never waits the snapshot free).
+    cmd_copy: Vec<vk::CommandBuffer>,
     /// Per-slot fence the scene half of a frame-warped frame signals when
     /// its GPU work is done; the CPU waits it before latching.
     scene_done: Vec<vk::Fence>,

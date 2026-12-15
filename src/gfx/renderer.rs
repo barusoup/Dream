@@ -291,19 +291,21 @@ impl Renderer {
             )
         }
         .expect("create frame command pool");
-        // Two primary buffers per slot: the scene half and, for frame warp,
-        // the late half recorded before the latch.
+        // Three primary buffers per slot: the scene half, the late half
+        // recorded before the latch, and the frame-generation snapshot
+        // copy submission.
         let all_cmd = unsafe {
             ctx.device().allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(frame_pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(2 * max_frames as u32),
+                    .command_buffer_count(3 * max_frames as u32),
             )
         }
         .expect("allocate frame command buffers");
-        let (cmd, cmd_late) = all_cmd.split_at(max_frames);
-        let (cmd, cmd_late) = (cmd.to_vec(), cmd_late.to_vec());
+        let (cmd, rest) = all_cmd.split_at(max_frames);
+        let (cmd_late, cmd_copy) = rest.split_at(max_frames);
+        let (cmd, cmd_late, cmd_copy) = (cmd.to_vec(), cmd_late.to_vec(), cmd_copy.to_vec());
         let scene_done = (0..max_frames).map(|_| new_fence(&ctx)).collect();
         let image_available = (0..max_frames).map(|_| new_semaphore(&ctx)).collect();
         // `render_finished` is created after the swapchain thread joins:
@@ -382,6 +384,7 @@ impl Renderer {
             frame_pool,
             cmd,
             cmd_late,
+            cmd_copy,
             scene_done,
             frame_warp_settings: None,
             frame_warp: None,

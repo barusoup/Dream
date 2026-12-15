@@ -142,19 +142,6 @@ impl Renderer {
         // would be billed to the last post pass.
         self.pass_timer.mark(&device, cmd, frame, "latch gap");
 
-        // Frame generation: copy this frame's inputs into the snapshot
-        // ring at the scene half's tail. The submit below waits the
-        // slot's previous `free` on the GPU and signals `ready`.
-        if do_fg {
-            self.record_snapshot_copy(
-                cmd,
-                fg_slot,
-                record.blit_source.0,
-                color_size,
-                record.render_size,
-            );
-        }
-
         // Submit the scene half alone: no swapchain image, no wait on
         // `image_available`, its own fence.
         let serial_a = unsafe {
@@ -164,39 +151,62 @@ impl Renderer {
             device
                 .reset_fences(&[self.scene_done[frame]])
                 .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
-            if do_fg {
-                let handle = self.frame_gen.as_ref().expect("presenter ensured");
-                let waits = [vk::SemaphoreSubmitInfo::default()
-                    .semaphore(handle.shared.ring.free[fg_slot])
-                    .value(fg_cycle.saturating_sub(1))
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .device_index(0)];
-                let signals = [vk::SemaphoreSubmitInfo::default()
-                    .semaphore(handle.shared.ring.ready[fg_slot])
-                    .value(fg_cycle)
-                    .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
-                    .device_index(0)];
-                let infos = [vk::CommandBufferSubmitInfo::default()
-                    .command_buffer(cmd)
-                    .device_mask(0)];
-                let submit = vk::SubmitInfo2::default()
-                    .command_buffer_infos(&infos)
-                    .wait_semaphore_infos(&waits)
-                    .signal_semaphore_infos(&signals);
-                let serial = self
-                    .ctx
-                    .try_submit_tracked2(&submit, self.scene_done[frame])
-                    .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
-                self.fg_pending_ui = Some((fg_slot, fg_cycle));
-                serial
-            } else {
-                let cmds = [cmd];
-                let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-                self.ctx
-                    .try_submit_tracked(&submit, self.scene_done[frame])
-                    .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?
-            }
+            let cmds = [cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            self.ctx
+                .try_submit_tracked(&submit, self.scene_done[frame])
+                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?
         };
+
+        // Frame generation: the snapshot copies ride their own tiny
+        // submission queued behind the scene half (same queue, so the
+        // targets are complete when it runs). Only this submission
+        // waits the slot's previous `free`; the scene half never does,
+        // so a slow presenter cannot stall scene GPU work.
+        if do_fg {
+            let cmd_copy = self.cmd_copy[frame];
+            unsafe {
+                device
+                    .begin_command_buffer(
+                        cmd_copy,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                    .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+                self.record_snapshot_copy(
+                    cmd_copy,
+                    fg_slot,
+                    record.blit_source.0,
+                    color_size,
+                    record.render_size,
+                );
+                device
+                    .end_command_buffer(cmd_copy)
+                    .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+            }
+            let handle = self.frame_gen.as_ref().expect("presenter ensured");
+            let waits = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(handle.shared.ring.free[fg_slot])
+                .value(fg_cycle.saturating_sub(1))
+                .stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .device_index(0)];
+            let signals = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(handle.shared.ring.ready[fg_slot])
+                .value(fg_cycle)
+                .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                .device_index(0)];
+            let infos = [vk::CommandBufferSubmitInfo::default()
+                .command_buffer(cmd_copy)
+                .device_mask(0)];
+            let copy_submit = vk::SubmitInfo2::default()
+                .command_buffer_infos(&infos)
+                .wait_semaphore_infos(&waits)
+                .signal_semaphore_infos(&signals);
+            self.ctx
+                .try_submit_tracked2(&copy_submit, vk::Fence::null())
+                .map_err(|_| self.frame_abort(frame, SurfaceError::Other))?;
+            self.fg_pending_ui = Some((fg_slot, fg_cycle));
+        }
 
         // Record the late half completely before waiting, so only the
         // uniform write remains after the latch.
