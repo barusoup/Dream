@@ -663,13 +663,18 @@ impl Renderer {
             // acquire: `OUT_OF_DATE` means the surface moved on while
             // this frame was recorded, so callers must be able to resize
             // and retry rather than see an undiagnosable `Other`.
-            unsafe {
+            let presented = unsafe {
                 self.ctx
                     .swapchain_loader
                     .queue_present(self.ctx.queue(), &present)
             }
-            .map_err(map_surface_error)?;
+            .map_err(map_surface_error);
             self.phases.present_us = mark.elapsed().as_secs_f32() * 1e6;
+            // The present was attempted (went out, or the engine dropped
+            // it as outdated): the image is no longer this slot's to
+            // return on abort, whatever the outcome.
+            self.frame_images[frame] = None;
+            presented?;
         }
         self.frame_gen_record_real_present();
         // Request the next acquire only AFTER presenting. The image this

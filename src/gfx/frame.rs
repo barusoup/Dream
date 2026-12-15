@@ -262,7 +262,7 @@ impl Renderer {
     /// signalled but unwaited, and a binary semaphore must be waited before
     /// it can be signalled again. [`Self::reclaim_slot`] waits it out.
     fn frame_abort(&mut self, frame: usize, err: SurfaceError) -> SurfaceError {
-        self.reclaim_slot(frame);
+        self.reclaim_slot(frame, false);
         err
     }
 
@@ -272,21 +272,143 @@ impl Renderer {
     /// submitting -- so the acquire-ahead worker's fence gate covers this
     /// wait before it can signal the semaphore again. Safe to call for any
     /// slot not currently in flight; a failed submit means none is.
-    pub(super) fn reclaim_slot(&mut self, frame: usize) {
+    /// `sem_waited` marks callers that already waited the semaphore out
+    /// (presenting a parked token): waiting it again would stall the
+    /// queue on a signal that can never come twice.
+    pub(super) fn reclaim_slot(&mut self, frame: usize, sem_waited: bool) {
         let device = self.ctx.device().clone();
         if unsafe { device.reset_fences(&[self.in_flight[frame]]) }.is_err() {
             return; // device lost; nothing here can be salvaged
+        }
+        // An aborted frame that already acquired its image must also
+        // PRESENT it (transition only): waiting the acquire semaphore
+        // out without presenting strands the image in the acquired
+        // state forever, pinning the swapchain — the next recreation
+        // (`vkCreateSwapchainKHR(oldSwapchain)`) then blocks waiting
+        // for an image the presentation engine will never retire.
+        // The present submit replaces the wait-out batch below: it
+        // waits `image_available[frame]` once and signals the image's
+        // render-finished (plus any owed frame-generation UI signal).
+        if let Some(image_index) = self.frame_images[frame].take() {
+            let ui_signal = match (&self.frame_gen, self.fg_pending_ui.take()) {
+                (Some(handle), Some((slot, cycle))) => {
+                    Some((slot, cycle, handle.shared.ring.ui_ready[slot]))
+                }
+                _ => None,
+            };
+            let cmd = self.cmd[frame];
+            let recorded = unsafe {
+                device
+                    .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                    .is_ok()
+                    && device
+                        .begin_command_buffer(
+                            cmd,
+                            &vk::CommandBufferBeginInfo::default()
+                                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                        )
+                        .is_ok()
+            };
+            let ended = recorded
+                && unsafe {
+                    super::vulkan::image_barrier(
+                        &device,
+                        cmd,
+                        self.swapchain.images[image_index as usize],
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::PRESENT_SRC_KHR,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::empty(),
+                        vk::ImageAspectFlags::COLOR,
+                    );
+                    device.end_command_buffer(cmd).is_ok()
+                };
+            let mut waits = Vec::new();
+            if !sem_waited {
+                waits.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(self.image_available[frame])
+                        .value(0)
+                        .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .device_index(0),
+                );
+            }
+            let mut signals = vec![
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.render_finished[image_index as usize])
+                    .value(0)
+                    .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                    .device_index(0),
+            ];
+            if let Some((_, cycle, semaphore)) = ui_signal {
+                signals.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(semaphore)
+                        .value(cycle)
+                        .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                        .device_index(0),
+                );
+            }
+            let infos = [vk::CommandBufferSubmitInfo::default()
+                .command_buffer(cmd)
+                .device_mask(0)];
+            let submit = if ended {
+                vk::SubmitInfo2::default()
+                    .command_buffer_infos(&infos)
+                    .wait_semaphore_infos(&waits)
+                    .signal_semaphore_infos(&signals)
+            } else {
+                vk::SubmitInfo2::default()
+                    .wait_semaphore_infos(&waits)
+                    .signal_semaphore_infos(&signals)
+            };
+            match self.ctx.try_submit_tracked2(&submit, self.in_flight[frame]) {
+                Ok(serial) => {
+                    self.frame_serials[frame] = serial;
+                    self.scene_recorded[frame] = false;
+                    self.occlusion_pending[frame] = None;
+                    let wait_sems = [self.render_finished[image_index as usize]];
+                    let swapchains = [self.swapchain.swapchain];
+                    let indices = [image_index];
+                    let present = vk::PresentInfoKHR::default()
+                        .wait_semaphores(&wait_sems)
+                        .swapchains(&swapchains)
+                        .image_indices(&indices);
+                    let _lock = self.ctx.queue_lock.lock().unwrap();
+                    let _ = unsafe {
+                        self.ctx
+                            .swapchain_loader
+                            .queue_present(self.ctx.queue(), &present)
+                    };
+                    return;
+                }
+                Err(_) => {
+                    // Nothing was queued: restore the owed UI signal and
+                    // fall through to the wait-out batches below, which
+                    // still balance the acquire semaphore.
+                    if let Some((slot, cycle, _)) = ui_signal {
+                        self.fg_pending_ui = Some((slot, cycle));
+                    }
+                }
+            }
         }
         // Frame generation aborted after its copies were submitted owes
         // the UI timeline signal, or the presenter would wait it forever.
         if let Some((slot, cycle)) = self.fg_pending_ui.take()
             && let Some(handle) = &self.frame_gen
         {
-            let waits = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.image_available[frame])
-                .value(0)
-                .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                .device_index(0)];
+            let mut waits = Vec::new();
+            if !sem_waited {
+                waits.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(self.image_available[frame])
+                        .value(0)
+                        .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .device_index(0),
+                );
+            }
             let signals = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(handle.shared.ring.ui_ready[slot])
                 .value(cycle)
@@ -304,9 +426,15 @@ impl Renderer {
         }
         let wait = [self.image_available[frame]];
         let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-        let submit = vk::SubmitInfo::default()
-            .wait_semaphores(&wait)
-            .wait_dst_stage_mask(&stages);
+        let submit = if sem_waited {
+            // Already waited out by the caller's parked-image present:
+            // an empty fence-carrying batch only.
+            vk::SubmitInfo::default()
+        } else {
+            vk::SubmitInfo::default()
+                .wait_semaphores(&wait)
+                .wait_dst_stage_mask(&stages)
+        };
         if let Ok(serial) = self.ctx.try_submit_tracked(&submit, self.in_flight[frame]) {
             self.frame_serials[frame] = serial;
             self.scene_recorded[frame] = false;

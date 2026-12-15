@@ -61,6 +61,9 @@ impl Renderer {
         let device = self.ctx.device().clone();
         let frame = token.slot;
         let image_index = token.image_index;
+        // Track the acquired image until it presents: an abort before
+        // present must return it to the pool (see `reclaim_slot`).
+        self.frame_images[frame] = Some(image_index);
         let suboptimal = token.suboptimal;
         // This slot's fence signalled its serial; the in-order queue makes
         // every earlier submission complete as well.

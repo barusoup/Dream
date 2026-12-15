@@ -574,6 +574,100 @@ enum GenOutcome {
     Skipped,
 }
 
+/// Present an acquired image whose generation failed after acquire
+/// (record, end or submit failure), return it to the pool instead of
+/// stranding it: a never-presented image pins the old swapchain and
+/// can block the next `vkCreateSwapchainKHR(oldSwapchain)` resize
+/// indefinitely. Transition-only submit waiting the ring's acquire
+/// semaphore and signalling the image's render-finished, then a
+/// best-effort present; if even recording fails, an empty submit
+/// still balances the acquire semaphore. The caller records the skip
+/// and frees the snapshot slot itself.
+fn present_abandoned(shared: &GenShared, local: &mut GenLocal, ring: usize, image_index: u32) {
+    let device = shared.ctx.device();
+    let image = shared.images[image_index as usize];
+    let cmd = shared.cmds[ring];
+    let recorded = unsafe {
+        device
+            .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+            .is_ok()
+            && device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .is_ok()
+    };
+    let ended = recorded
+        && unsafe {
+            vulkan::image_barrier(
+                device,
+                cmd,
+                image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::empty(),
+                vk::ImageAspectFlags::COLOR,
+            );
+            device.end_command_buffer(cmd).is_ok()
+        };
+    let waits = [vk::SemaphoreSubmitInfo::default()
+        .semaphore(shared.acquire_sems[ring])
+        .value(0)
+        .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+        .device_index(0)];
+    let signals = [vk::SemaphoreSubmitInfo::default()
+        .semaphore(shared.render_finished[image_index as usize])
+        .value(0)
+        .stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+        .device_index(0)];
+    let infos = [vk::CommandBufferSubmitInfo::default()
+        .command_buffer(cmd)
+        .device_mask(0)];
+    let submit = if ended {
+        vk::SubmitInfo2::default()
+            .command_buffer_infos(&infos)
+            .wait_semaphore_infos(&waits)
+            .signal_semaphore_infos(&signals)
+    } else {
+        vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&waits)
+            .signal_semaphore_infos(&signals)
+    };
+    if !submit_presenter(shared, local, ring, &submit, shared.fences[ring]) {
+        return;
+    }
+    let wait_sems = [shared.render_finished[image_index as usize]];
+    let swapchains = [shared.swapchain];
+    let indices = [image_index];
+    let present_info = vk::PresentInfoKHR::default()
+        .wait_semaphores(&wait_sems)
+        .swapchains(&swapchains)
+        .image_indices(&indices);
+    let _ = unsafe {
+        match shared.present_queue {
+            Some(queue) => {
+                let _lock = shared.ctx.presenter_queue_lock.lock().unwrap();
+                shared
+                    .ctx
+                    .swapchain_loader
+                    .queue_present(queue, &present_info)
+            }
+            None => {
+                let _lock = shared.ctx.queue_lock.lock().unwrap();
+                shared
+                    .ctx
+                    .swapchain_loader
+                    .queue_present(shared.ctx.queue(), &present_info)
+            }
+        }
+    };
+}
+
 /// Generate and present one frame from `meta`. When `free_after`, the
 /// submission itself signals the slot's `free` timeline (GPU-side, at
 /// submission end) so the render thread's next copy waits GPU reads,
@@ -666,6 +760,7 @@ fn generate_one(
                 )
                 .is_err()
         {
+            present_abandoned(shared, local, ring, image_index);
             shared.record_skip();
             return GenOutcome::Skipped;
         }
@@ -931,6 +1026,7 @@ fn generate_one(
             vk::ImageAspectFlags::COLOR,
         );
         if device.end_command_buffer(cmd).is_err() {
+            present_abandoned(shared, local, ring, image_index);
             shared.record_skip();
             return GenOutcome::Skipped;
         }
@@ -976,6 +1072,7 @@ fn generate_one(
         .wait_semaphore_infos(&waits)
         .signal_semaphore_infos(&signals);
     if !submit_presenter(shared, local, ring, &submit, shared.fences[ring]) {
+        present_abandoned(shared, local, ring, image_index);
         shared.record_skip();
         return GenOutcome::Skipped;
     }
@@ -987,7 +1084,7 @@ fn generate_one(
         .wait_semaphores(&wait_sems)
         .swapchains(&swapchains)
         .image_indices(&indices);
-    let presented = unsafe {
+    let present_once = || unsafe {
         match shared.present_queue {
             Some(queue) => {
                 let _lock = shared.ctx.presenter_queue_lock.lock().unwrap();
@@ -1005,6 +1102,13 @@ fn generate_one(
             }
         }
     };
+    let mut presented = present_once();
+    if presented.is_err() {
+        // One retry: a transient present failure would otherwise strand
+        // the acquired image (submitted, render-finished signalled,
+        // never presented) and pin the swapchain.
+        presented = present_once();
+    }
     if presented.is_err() {
         shared.record_skip();
         return GenOutcome::Submitted;

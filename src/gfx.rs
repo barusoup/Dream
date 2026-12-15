@@ -298,6 +298,12 @@ pub struct Renderer {
     /// Per-slot copy submission for frame-generation snapshots (its own
     /// tiny submission so the scene half never waits the snapshot free).
     cmd_copy: Vec<vk::CommandBuffer>,
+    /// Per-slot swapchain image acquired by the in-flight frame and not
+    /// yet presented. `reclaim_slot` presents it (transition only) when
+    /// a frame aborts, so an acquired image is never stranded in the
+    /// pool — a stranded image pins the old swapchain and can block
+    /// the next recreation indefinitely.
+    frame_images: Vec<Option<u32>>,
     /// Per-slot fence the scene half of a frame-warped frame signals when
     /// its GPU work is done; the CPU waits it before latching.
     scene_done: Vec<vk::Fence>,

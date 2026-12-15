@@ -117,6 +117,21 @@ impl Swapchain {
         Self::new_with(ctx, width, height, old, SwapchainOptions::default())
     }
 
+    /// An empty placeholder (null handle, no images) so a caller can
+    /// retire the real swapchain in place — destroying it — before
+    /// creating its replacement with a null `oldSwapchain`.
+    pub(crate) fn empty(ctx: &Arc<GpuContext>) -> Self {
+        Self {
+            ctx: Arc::clone(ctx),
+            swapchain: vk::SwapchainKHR::null(),
+            images: Vec::new(),
+            views: Vec::new(),
+            format: vk::Format::UNDEFINED,
+            extent: vk::Extent2D::default(),
+            transfer_src: false,
+        }
+    }
+
     /// [`Self::new`] with explicit present mode and format preferences.
     pub fn new_with(
         ctx: &Arc<GpuContext>,
