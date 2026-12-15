@@ -409,6 +409,35 @@ fn path_tracing_paths_are_public() {
 }
 
 #[test]
+fn cloud_weather_paths_are_public() {
+    use dream::render::{
+        CloudLayer, CloudSettings, CloudType, CloudWeatherMap, CloudWeatherTransition,
+        MAX_CLOUD_LAYERS, MAX_WEATHER_CELLS, WeatherCell,
+    };
+    assert_eq!(MAX_CLOUD_LAYERS, 4);
+    assert_eq!(MAX_WEATHER_CELLS, 8);
+    assert_eq!(CloudType::Cumulonimbus.value(), 1.0);
+    assert_eq!(CloudType::Stratus.value(), 0.0);
+    let mut settings = CloudSettings::fair_weather();
+    assert_eq!(settings.layers.len(), MAX_CLOUD_LAYERS);
+    settings.layers[0].coverage = 0.7;
+    let storm_cell = WeatherCell::new([1000.0, -2000.0], 20_000.0);
+    settings.weather_cells = vec![storm_cell];
+    let map = CloudWeatherMap::new(2, 2, vec![128u8; 16]).expect("valid weather map");
+    settings.weather_map = Some(std::sync::Arc::new(map));
+    let blended = CloudSettings::lerp(&settings, &CloudSettings::storm(), 0.5);
+    assert_eq!(blended.weather_cells.len(), 1);
+    let mut transition =
+        CloudWeatherTransition::new(settings.clone(), CloudSettings::overcast(), 10.0);
+    let _ = transition.advance(1.0);
+    assert!(!transition.is_done());
+    let _ = CloudLayer::cumulus();
+    let _ = CloudLayer::cirrus();
+    let _ = settings.low_layer();
+    let _: fn(&CloudSettings) -> &CloudLayer = CloudSettings::low_layer;
+}
+
+#[test]
 fn backdrop_paths_are_public() {
     use dream::ui::draw::{CmdTexture, DrawList};
 
