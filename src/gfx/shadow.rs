@@ -562,6 +562,24 @@ impl Renderer {
             0.0,
             0.0,
         ];
+        // Real-time path tracing publishes through the same feedback
+        // bindings: its diffuse estimate replaces the sky ambient term
+        // (rt_bias.z tells the forward shader so, see `lighting_eval`)
+        // and its specular estimate replaces the sky reflection. Ambient
+        // occlusion comes from the paths, so the AO strength stays zero.
+        let pt_ready = self.history_valid
+            && self
+                .path_trace
+                .as_ref()
+                .is_some_and(|pt| !pt.is_reference() && pt.output_diffuse().is_some());
+        if pt_ready {
+            frame.features[0] = 0.0;
+            frame.features[1] = 1.0;
+            frame.features[2] = 1.0;
+            frame.indirect[0] = 0.0;
+            frame.indirect[1] = 0.0;
+            frame.rt_bias[2] = 1.0;
+        }
         let prev = if self.history_valid {
             self.prev_view_projection
         } else {

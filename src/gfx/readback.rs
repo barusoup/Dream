@@ -154,6 +154,12 @@ impl Renderer {
             .indirect
             .as_ref()
             .and_then(|chain| Some((chain.output_image()?, chain.working_size())));
+        let source = source.or_else(|| {
+            self.path_trace
+                .as_ref()
+                .filter(|pt| !pt.is_reference())
+                .and_then(|pt| Some((pt.output_image()?, pt.working_size())))
+        });
         self.capture_chain_rgba8(source, "indirect readback")
     }
 
@@ -170,6 +176,12 @@ impl Renderer {
             .reflection
             .as_ref()
             .and_then(|chain| Some((chain.output_image()?, chain.working_size())));
+        let source = source.or_else(|| {
+            self.path_trace
+                .as_ref()
+                .filter(|pt| !pt.is_reference())
+                .and_then(|pt| Some((pt.output_specular_image()?, pt.working_size())))
+        });
         self.capture_chain_rgba8(source, "reflection readback")
     }
 

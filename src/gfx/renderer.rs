@@ -411,6 +411,7 @@ impl Renderer {
             linear_depth: None,
             indirect: None,
             reflection: None,
+            path_trace: None,
             atmosphere: None,
             fog: None,
             clouds: None,
@@ -956,8 +957,25 @@ impl Renderer {
     fn drop_screen_space(&mut self) {
         self.indirect = None;
         self.reflection = None;
+        self.path_trace = None;
         self.linear_depth = None;
         self.screen_generation += 1;
+    }
+
+    /// Whether path tracing should allocate resources: enabled in settings
+    /// on a device with the ray-tracing feature set. On unsupported devices
+    /// the configured screen-space chains run unchanged instead.
+    pub(super) fn pt_active(&self) -> bool {
+        self.render_settings.path_tracing.is_some() && self.ctx.ray_tracing_supported()
+    }
+
+    /// Whether the reference (progressive) estimator is the active mode.
+    pub(super) fn pt_reference_active(&self) -> bool {
+        self.pt_active()
+            && self
+                .render_settings
+                .path_tracing
+                .is_some_and(|pt| pt.is_reference())
     }
 
     /// Build or free the screen-space chains so each exists exactly when it is
@@ -971,17 +989,45 @@ impl Renderer {
     /// A chain whose half-resolution choice no longer matches is rebuilt.
     fn sync_screen_space(&mut self) {
         let settings = &self.render_settings;
-        let want_indirect = self.targets_ready && (settings.ao.is_some() || settings.gi.is_some());
+        // Path tracing supersedes the AO/GI and reflection chains (both
+        // screen-space and ray-traced): while it is active they are neither
+        // allocated nor dispatched.
+        let pt_active = self.pt_active();
+        let pt_reference = pt_active && settings.path_tracing.is_some_and(|pt| pt.is_reference());
+        let pt_realtime = pt_active && !pt_reference;
+        let pt_working = settings.path_tracing.map(|pt| {
+            if pt.is_reference() {
+                self.render_size
+            } else {
+                let scale = pt.resolution_scale.clamp(0.25, 1.0);
+                (
+                    (self.render_size.0 as f32 * scale).ceil() as u32,
+                    (self.render_size.1 as f32 * scale).ceil() as u32,
+                )
+            }
+        });
+        let want_pt = self.targets_ready && pt_active;
+        let want_indirect =
+            self.targets_ready && !pt_active && (settings.ao.is_some() || settings.gi.is_some());
         let indirect_half = settings.indirect_quality.half_res;
-        let want_reflection = self.targets_ready && settings.reflections.is_some();
+        let want_reflection = self.targets_ready && !pt_active && settings.reflections.is_some();
         let reflection_half = settings.reflections.is_some_and(|r| r.half_res);
         // The view clouds read the depth per pixel, so they need it at full resolution.
         let want_clouds = self.targets_ready && settings.clouds.is_some();
-        // The depth is built at the finer resolution of the chains that run.
+        // Real-time path tracing reads the depth at its working resolution,
+        // so a half-size trace only needs the half-size depth.
+        let pt_depth_half = pt_working.is_some_and(|working| {
+            working.0 * 2 <= self.render_size.0.max(1) + 1
+                && working.1 * 2 <= self.render_size.1.max(1) + 1
+        });
+        // The depth is built at the finer resolution of the passes that run.
         let depth_half = !want_clouds
             && (!want_indirect || indirect_half)
-            && (!want_reflection || reflection_half);
-        let want_depth = want_indirect || want_reflection || want_clouds;
+            && (!want_reflection || reflection_half)
+            && (!pt_realtime || pt_depth_half)
+            && !pt_reference;
+        let want_depth =
+            want_indirect || want_reflection || want_clouds || pt_realtime || pt_reference;
 
         let mut changed = false;
         if self
@@ -1019,12 +1065,24 @@ impl Renderer {
             changed = true;
             depth_rebuilt = true;
         }
+        let pt_mismatch = self.path_trace.as_ref().is_some_and(|pt| {
+            !want_pt
+                || pt.working_size() != pt_working.unwrap_or((0, 0))
+                || pt.is_reference() != pt_reference
+        });
+        if pt_mismatch {
+            self.path_trace = None;
+            changed = true;
+        }
         if depth_rebuilt {
             if let Some(chain) = &mut self.indirect {
                 chain.invalidate_history();
             }
             if let Some(chain) = &mut self.reflection {
                 chain.invalidate_history();
+            }
+            if let Some(pt) = &mut self.path_trace {
+                pt.invalidate_history();
             }
         }
         if want_indirect && self.indirect.is_none() {
@@ -1040,6 +1098,15 @@ impl Renderer {
                 &self.ctx,
                 self.render_size,
                 reflection_half,
+            ));
+            changed = true;
+        }
+        if want_pt && self.path_trace.is_none() {
+            self.path_trace = Some(super::path_trace::PathTrace::new(
+                &self.ctx,
+                self.render_size,
+                pt_working.expect("path tracing working size"),
+                pt_reference,
             ));
             changed = true;
         }
@@ -1136,6 +1203,9 @@ impl Renderer {
         self.jitter.reset();
         self.shadow_all_dirty = true;
         self.drop_occlusion_history();
+        if let Some(pt) = self.path_trace.as_mut() {
+            pt.invalidate_history();
+        }
     }
 
     /// The most recent occlusion grid read back from the GPU, or `None` when
@@ -1191,12 +1261,21 @@ impl Renderer {
             return;
         }
         if settings.ray_tracing != self.render_settings.ray_tracing {
-            if settings.ray_tracing.is_none() {
+            // Path tracing traces the same scene, so it keeps the
+            // registrations even when ray tracing itself turns off.
+            if settings.ray_tracing.is_none() && settings.path_tracing.is_none() {
                 self.clear_ray_tracing_scene();
             }
             self.reset_history();
         }
+        let pt_changed = settings.path_tracing != self.render_settings.path_tracing;
+        if pt_changed {
+            self.reset_history();
+        }
         self.render_settings = settings;
+        if pt_changed && let Some(pt) = self.path_trace.as_mut() {
+            pt.invalidate_history();
+        }
         self.shadow_all_dirty = true;
         self.drop_stale_shadow_map();
         self.sync_screen_space();

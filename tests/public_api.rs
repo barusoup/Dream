@@ -391,6 +391,24 @@ fn fog_volume_paths_are_public() {
 }
 
 #[test]
+fn path_tracing_paths_are_public() {
+    use dream::render::{PathTracingMode, PathTracingSettings, RenderSettings};
+    assert!(RenderSettings::default().path_tracing.is_none());
+    let defaults = PathTracingSettings::default();
+    assert_eq!(defaults, PathTracingSettings::medium());
+    assert_eq!(defaults.mode, PathTracingMode::RealTime);
+    let _ = PathTracingSettings::high();
+    let _ = PathTracingSettings::ultra();
+    let reference = PathTracingMode::Reference { max_samples: 256 };
+    assert_eq!(reference, PathTracingMode::Reference { max_samples: 256 });
+    let mut settings = RenderSettings::default();
+    let mut pt = PathTracingSettings::default();
+    pt.mode = reference;
+    settings.path_tracing = Some(pt);
+    assert!(settings.path_tracing.is_some());
+}
+
+#[test]
 fn backdrop_paths_are_public() {
     use dream::ui::draw::{CmdTexture, DrawList};
 

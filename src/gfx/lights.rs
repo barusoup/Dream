@@ -104,6 +104,11 @@ impl LocalLightGpu {
         self.lights_capacity[slot] = capacity;
     }
 
+    /// The light records buffer of `slot`, for the path-tracing passes.
+    pub(super) fn lights_buffer(&self, slot: usize) -> &GpuBuffer {
+        &self.lights[slot % self.lights.len()]
+    }
+
     /// The `(lights, clusters)` buffers of `slot`, for the fog passes.
     pub(super) fn slot_buffers(&self, slot: usize) -> (vk::Buffer, vk::Buffer) {
         (

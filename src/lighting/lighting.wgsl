@@ -33,7 +33,7 @@ struct LightingFrame {
     view_forward: vec4<f32>, // xyz: world-space camera forward
     rt_shadow: vec4<f32>, // x: RT sun shadows on, y: RT local shadows on, z: max local shadow rays, w: soft samples
     rt_sun: vec4<f32>,    // x: sun angular radius (rad), y: sun RT max camera distance (m), z: local min contribution, w: unused
-    rt_bias: vec4<f32>,   // x: RT origin normal bias (m), y: RT distance bias (per metre), z, w: unused
+    rt_bias: vec4<f32>,   // x: RT origin normal bias (m), y: RT distance bias (per metre), z: PT realtime feedback (1), w: unused
 };
 @group(3) @binding(1) var<uniform> lighting_frame: LightingFrame;
 // Cascaded sun shadow map: one depth layer per cascade. Uv follows the scene
@@ -783,8 +783,14 @@ fn lighting_eval(
     if env_valid && driven {
         diffuse_sky = sky_irradiance(n);
     }
-    let ambient_diffuse = (diffuse_sky * occlusion_rgb
+    var ambient_diffuse = (diffuse_sky * occlusion_rgb
         + feedback.rgb * lighting_frame.features.y) * albedo * (1.0 - metal);
+    // Real-time path tracing's diffuse deposit already is the full
+    // incident irradiance over pi (sky included, occlusion from the
+    // paths), so the sky term must not be added on top of it.
+    if lighting_frame.rt_bias.z > 0.5 {
+        ambient_diffuse = feedback.rgb * lighting_frame.features.y * albedo * (1.0 - metal);
+    }
     let ab = env_brdf(rough, nov);
     // Traced reflections (previous frame) replace the sky fallback, and its
     // specular occlusion, where their confidence is high. Zero strength leaves

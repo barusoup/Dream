@@ -5,6 +5,7 @@
 
 use super::super::indirect::{IndirectFrameSetup, IndirectInputs, IndirectParams};
 use super::super::linear_depth::{DepthParams, DepthViews};
+use super::super::path_trace::{PtFrameSetup, PtInputs, PtParams};
 use super::super::pipeline::{attachment, general_barrier};
 use super::super::reflection::{ReflectionFrameSetup, ReflectionInputs, ReflectionParams};
 use super::super::taa::TaaInputs;
@@ -340,11 +341,106 @@ impl Renderer {
                 chain.record(cmd, frame, &inputs, views, &params, settings.denoise);
             }
 
+            self.pass_timer.mark(&device, cmd, frame, "path tracing");
+
+            // --- Path tracing (supersedes the AO/GI and reflection chains
+            // above while on; they were not allocated or recorded). The
+            // real-time mode publishes into the feedback bindings for the
+            // next frame; the reference mode accumulates its own image,
+            // which the blit samples instead (see `blit_source`). ---
+            if let Some(pt_settings) = self.render_settings.path_tracing {
+                // Computed before the mutable chain borrow below.
+                let signature = pt_signature(
+                    self,
+                    camera,
+                    &scene.map_or_else(crate::lighting::LightingEnv::default, |s| s.env),
+                    pt_settings,
+                );
+                if let Some(chain) = self.path_trace.as_mut() {
+                    let rt_binds = {
+                        let slots = self.ctx.max_frames_in_flight();
+                        let env = self
+                            .atmosphere
+                            .as_ref()
+                            .and_then(|atmosphere| atmosphere.env_map((frame + slots - 1) % slots));
+                        self.rt_scene.as_ref().and_then(|rt| rt.binds(frame, env))
+                    };
+                    if let Some(rt_binds) = rt_binds {
+                        let working = chain.working_size();
+                        let lights = if self.local_lights.is_empty() {
+                            None
+                        } else {
+                            self.local_light_gpu
+                                .as_ref()
+                                .map(|gpu| gpu.lights_buffer(frame))
+                        };
+                        let inputs = PtInputs {
+                            surface: self.targets.surface.view,
+                            velocity: self.targets.velocity.view,
+                            depth: depth_views.map(|views| views.now),
+                            rt: rt_binds,
+                            lights,
+                        };
+                        let setup = PtFrameSetup {
+                            view: camera.view(),
+                            near,
+                            far,
+                            fov_y: camera.fov_y(),
+                            aspect: camera.aspect(),
+                            full: render_size,
+                            settings: pt_settings,
+                            frame: self.frame_id as u32,
+                            reset,
+                            env: scene
+                                .map_or_else(crate::lighting::LightingEnv::default, |s| s.env),
+                            env_valid: self.atmosphere.as_ref().is_some_and(|a| a.has_env_map()),
+                            cam_pos: camera.position,
+                            light_count: if lights.is_some() {
+                                self.local_lights.len() as u32
+                            } else {
+                                0
+                            },
+                        };
+                        let params = PtParams::new(&setup, working, depth_size);
+                        if chain.is_reference() && inputs.depth.is_some() {
+                            let (max_samples, spp) = match pt_settings.mode {
+                                crate::render::PathTracingMode::Reference { max_samples } => {
+                                    (max_samples, pt_settings.samples_per_pixel)
+                                }
+                                crate::render::PathTracingMode::RealTime => {
+                                    (1, pt_settings.samples_per_pixel)
+                                }
+                            };
+                            chain.record_reference(
+                                cmd,
+                                frame,
+                                &inputs,
+                                &params,
+                                signature,
+                                reset,
+                                max_samples,
+                                spp,
+                            );
+                        } else if let Some(views) = depth_views {
+                            chain.record_realtime(
+                                cmd,
+                                frame,
+                                &inputs,
+                                views,
+                                &params,
+                                pt_settings.spatial_passes.min(5),
+                            );
+                        }
+                    }
+                }
+            }
+
             self.pass_timer
                 .mark(&device, cmd, frame, "temporal upscale");
 
             // --- FSR 3.1 temporal upscale ---
             if self.temporal
+                && !self.pt_reference_active()
                 && let Some(fsr) = self.fsr.as_mut()
             {
                 fsr.record(cmd, !reset, frame);
@@ -354,6 +450,7 @@ impl Renderer {
 
             // --- Native temporal anti-aliasing (resolve, then sharpen) ---
             if self.taa_active()
+                && !self.pt_reference_active()
                 && let Some(taa) = self.taa.as_mut()
             {
                 let inputs = TaaInputs {
@@ -389,4 +486,63 @@ impl Renderer {
             }
         }
     }
+}
+
+/// Scene signature for the reference accumulation: camera pose, sun and
+/// sky, local lights, traced instance counts and the estimator settings.
+/// A change restarts accumulation; objects moving within the same
+/// instance counts are not detected (reference mode is for still scenes).
+fn pt_signature(
+    renderer: &Renderer,
+    camera: &Camera,
+    env: &crate::lighting::LightingEnv,
+    settings: crate::render::PathTracingSettings,
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: u64| {
+        hash ^= value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for value in camera.view().to_cols_array() {
+        mix(f64::from(value).to_bits());
+    }
+    for value in camera.position.to_array() {
+        mix(f64::from(value).to_bits());
+    }
+    for field in [
+        &env.sun_direction,
+        &env.sun_color,
+        &env.sky_zenith,
+        &env.sky_horizon,
+        &env.sky_ground,
+    ] {
+        for value in field {
+            mix(f64::from(*value).to_bits());
+        }
+    }
+    let s = settings.sanitised();
+    mix(u64::from(s.max_bounces) * 1_000_003 + u64::from(s.samples_per_pixel));
+    mix(s.max_ray_distance.to_bits() as u64 * 31 + s.firefly_clamp.to_bits() as u64);
+    mix(if s.next_event_estimation { 1 } else { 0 } * 131
+        + u64::from(s.light_samples) * 17
+        + if s.emissive_surfaces { 1 } else { 0 });
+    mix(match s.mode {
+        crate::render::PathTracingMode::Reference { max_samples } => u64::from(max_samples),
+        crate::render::PathTracingMode::RealTime => 0,
+    });
+    mix(renderer.local_lights.len() as u64);
+    for light in &renderer.local_lights {
+        mix(light.position.x.to_bits() as u64);
+        mix(light.position.y.to_bits() as u64);
+        mix(light.position.z.to_bits() as u64);
+        mix(light.intensity.to_bits() as u64);
+        mix(light.range.to_bits() as u64);
+        for channel in light.color {
+            mix(channel.to_bits() as u64);
+        }
+    }
+    if let Some(rt) = renderer.rt_scene.as_ref() {
+        mix(rt.last_instances() as u64 * 1_000_003 + rt.instance_count() as u64);
+    }
+    hash
 }

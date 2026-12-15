@@ -103,6 +103,56 @@
 //! 0.752 unshadowed. The TLAS rebuild is the fixed cost; the rays scale with
 //! pixels and traced lights.
 //!
+//! # Path tracing
+//!
+//! [`PathTracingSettings`] enables multi-bounce path-traced indirect
+//! lighting: recursive paths with next-event estimation at every bounce
+//! (sun plus sampled local lights, shadow-tested), emissive hits, Russian
+//! roulette, and both a diffuse (cosine) and a specular (GGX VNDF)
+//! estimator per sample. The real-time estimator traces at
+//! [`PathTracingSettings::resolution_scale`], accumulates temporally with
+//! depth-checked reprojection, then a-trous filters spatially guided by
+//! depth, normal and roughness, and publishes through the same feedback
+//! bindings as the AO/GI and reflection chains, one frame late like them.
+//! While it is on it supersedes the screen-space and ray-traced AO, GI and
+//! reflection passes: those chains are neither allocated nor dispatched,
+//! and ambient occlusion comes from the paths. Ray-traced direct shadows,
+//! when configured, still shade direct light.
+//!
+//! [`PathTracingMode::Reference`] instead traces full primary rays from
+//! the unjittered camera and accumulates the running mean (rgba32f) while
+//! the camera, environment, lights and instance counts are unchanged; the
+//! mean replaces the forward-shaded frame at the blit, so the normal
+//! tonemap applies and UI is unaffected. It resets on camera or scene
+//! signature change, a history reset, or a settings change. Moving objects
+//! within the same instance counts are not detected; reference mode is for
+//! still look-dev frames.
+//!
+//! Limitations: secondary hits shade from the material factors stored at
+//! registration (base colour, roughness, metallic, emissive) with flat
+//! triangle normals (the ray-query position fetch exposes positions
+//! only); textures and normal maps are not sampled at secondary hits in
+//! either mode. In reference mode the primary hit substitutes the
+//! rasterized G-buffer normal when the traced distance agrees with the
+//! linear depth, so primary shading keeps interpolated normals; the
+//! sun is a delta direction, so its MIS weight against BSDF sampling
+//! degenerates to 1 (local lights sampled for NEE are reweighted by the
+//! uniform choice), and an atmosphere environment map's sun disk can be
+//! double-counted by BSDF-sampled rays that miss into it. Registration
+//! uses [`RayTracingSettings::distance`] when ray tracing is also on, or
+//! its default when it is not; see [`PathTracingSettings`].
+//!
+//! Measured path-tracing pass GPU time on the primary dev machine
+//! (RTX 5080, `scene_check --only pt_costs`, 1 sample per pixel, minimum
+//! of three runs at 1440p; 1440p scale-1.0 repeats varied widely with GPU
+//! clocks in the hidden window): at 1280x720, resolution scale 0.5 gives
+//! 0.053 / 0.228 / 0.223 ms at 1 / 3 / 5 bounces and scale 1.0 gives
+//! 1.296 / 1.341 / 1.341 ms. At 2560x1440, scale 0.5 gives 0.187 / 1.400 /
+//! 0.586 ms and scale 1.0 gives 0.721 / 0.851 / 0.877 ms (maxima up to
+//! about 12 ms). Bounce count matters little in this open test scene
+//! because most paths terminate against the sky after one or two hits;
+//! resolution scale and samples per pixel dominate.
+//!
 //! # The frame
 //!
 //! [`crate::gfx::Renderer::render_scene`] runs these stages in order. Each
@@ -146,6 +196,9 @@
 //! 9. **Reflections** ([`RenderSettings::reflections`]): a screen-space trace of
 //!    the current scene's lit colour, denoised over time and space.
 //!    RT reflections replace the screen trace with a scene ray query.
+//!    Steps 8-9 are skipped while path tracing is on ([`RenderSettings::path_tracing`]),
+//!    which replaces both; in reference mode it also replaces step 11's
+//!    source image (see the path-tracing section).
 //! 10. **Anti-aliasing**: native TAA ([`RenderSettings::taa`]) or FSR 3.1
 //!     upscaling, chosen by [`crate::settings::AaMode`].
 //! 11. **Tone curve and blit** ([`RenderSettings::tonemap`],
@@ -487,9 +540,9 @@ pub(crate) use clouds::{
 pub(crate) use fog::FogVolumeRecord;
 pub use fog::{FogResolution, FogSettings, FogVolume, FogVolumeShape, MAX_FOG_VOLUMES};
 pub use settings::{
-    AoSettings, GiSettings, IndirectQuality, OcclusionSettings, RayTracingSettings,
-    ReflectionSettings, RenderSettings, RtShadowSettings, ShadowFilter, ShadowSettings,
-    TaaSettings, Tonemap,
+    AoSettings, GiSettings, IndirectQuality, OcclusionSettings, PathTracingMode,
+    PathTracingSettings, RayTracingSettings, ReflectionSettings, RenderSettings, RtShadowSettings,
+    ShadowFilter, ShadowSettings, TaaSettings, Tonemap,
 };
 #[cfg(not(target_os = "macos"))]
 pub(crate) use shadows::{CascadeFit, fit_cascades};
