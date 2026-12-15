@@ -383,10 +383,9 @@ fn path_tracing_paths_are_public() {
     let reference = PathTracingMode::Reference { max_samples: 256 };
     assert_eq!(reference, PathTracingMode::Reference { max_samples: 256 });
     let mut settings = RenderSettings::default();
-    settings.path_tracing = Some(PathTracingSettings {
-        mode: reference,
-        ..PathTracingSettings::default()
-    });
+    let mut pt = PathTracingSettings::default();
+    pt.mode = reference;
+    settings.path_tracing = Some(pt);
     assert!(settings.path_tracing.is_some());
 }
 

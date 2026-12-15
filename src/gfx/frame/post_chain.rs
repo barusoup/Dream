@@ -4,8 +4,8 @@
 //! producing the blit source on the record.
 
 use super::super::indirect::{IndirectFrameSetup, IndirectInputs, IndirectParams};
-use super::super::path_trace::{PtFrameSetup, PtInputs, PtParams};
 use super::super::linear_depth::{DepthParams, DepthViews};
+use super::super::path_trace::{PtFrameSetup, PtInputs, PtParams};
 use super::super::pipeline::{attachment, general_barrier};
 use super::super::reflection::{ReflectionFrameSetup, ReflectionInputs, ReflectionParams};
 use super::super::taa::TaaInputs;
@@ -357,82 +357,80 @@ impl Renderer {
                     pt_settings,
                 );
                 if let Some(chain) = self.path_trace.as_mut() {
-                let rt_binds = {
-                    let slots = self.ctx.max_frames_in_flight();
-                    let env = self
-                        .atmosphere
-                        .as_ref()
-                        .and_then(|atmosphere| atmosphere.env_map((frame + slots - 1) % slots));
-                    self.rt_scene.as_ref().and_then(|rt| rt.binds(frame, env))
-                };
-                if let Some(rt_binds) = rt_binds {
-                    let working = chain.working_size();
-                    let lights = if self.local_lights.is_empty() {
-                        None
-                    } else {
-                        self.local_light_gpu
-                            .as_ref()
-                            .map(|gpu| gpu.lights_buffer(frame))
-                    };
-                    let inputs = PtInputs {
-                        surface: self.targets.surface.view,
-                        velocity: self.targets.velocity.view,
-                        depth: depth_views.map(|views| views.now),
-                        rt: rt_binds,
-                        lights,
-                    };
-                    let setup = PtFrameSetup {
-                        view: camera.view(),
-                        near,
-                        far,
-                        fov_y: camera.fov_y(),
-                        aspect: camera.aspect(),
-                        full: render_size,
-                        settings: pt_settings,
-                        frame: self.frame_id as u32,
-                        reset,
-                        env: scene.map_or_else(crate::lighting::LightingEnv::default, |s| s.env),
-                        env_valid: self
+                    let rt_binds = {
+                        let slots = self.ctx.max_frames_in_flight();
+                        let env = self
                             .atmosphere
                             .as_ref()
-                            .is_some_and(|a| a.has_env_map()),
-                        cam_pos: camera.position,
-                        light_count: if lights.is_some() {
-                            self.local_lights.len() as u32
-                        } else {
-                            0
-                        },
+                            .and_then(|atmosphere| atmosphere.env_map((frame + slots - 1) % slots));
+                        self.rt_scene.as_ref().and_then(|rt| rt.binds(frame, env))
                     };
-                    let params = PtParams::new(&setup, working, depth_size);
-                    if chain.is_reference() && inputs.depth.is_some() {
-                        let (max_samples, spp) = match pt_settings.mode {
-                            crate::render::PathTracingMode::Reference { max_samples } => {
-                                (max_samples, pt_settings.samples_per_pixel)
-                            }
-                            crate::render::PathTracingMode::RealTime => {
-                                (1, pt_settings.samples_per_pixel)
-                            }
+                    if let Some(rt_binds) = rt_binds {
+                        let working = chain.working_size();
+                        let lights = if self.local_lights.is_empty() {
+                            None
+                        } else {
+                            self.local_light_gpu
+                                .as_ref()
+                                .map(|gpu| gpu.lights_buffer(frame))
                         };
-                        chain.record_reference(
-                            cmd,
-                            frame,
-                            &inputs,
-                            &params,
-                            signature,
+                        let inputs = PtInputs {
+                            surface: self.targets.surface.view,
+                            velocity: self.targets.velocity.view,
+                            depth: depth_views.map(|views| views.now),
+                            rt: rt_binds,
+                            lights,
+                        };
+                        let setup = PtFrameSetup {
+                            view: camera.view(),
+                            near,
+                            far,
+                            fov_y: camera.fov_y(),
+                            aspect: camera.aspect(),
+                            full: render_size,
+                            settings: pt_settings,
+                            frame: self.frame_id as u32,
                             reset,
-                            max_samples,
-                            spp,
-                        );
-                    } else if let Some(views) = depth_views {
-                        chain.record_realtime(
-                            cmd,
-                            frame,
-                            &inputs,
-                            views,
-                            &params,
-                            pt_settings.spatial_passes.min(5),
-                        );
-                    }
+                            env: scene
+                                .map_or_else(crate::lighting::LightingEnv::default, |s| s.env),
+                            env_valid: self.atmosphere.as_ref().is_some_and(|a| a.has_env_map()),
+                            cam_pos: camera.position,
+                            light_count: if lights.is_some() {
+                                self.local_lights.len() as u32
+                            } else {
+                                0
+                            },
+                        };
+                        let params = PtParams::new(&setup, working, depth_size);
+                        if chain.is_reference() && inputs.depth.is_some() {
+                            let (max_samples, spp) = match pt_settings.mode {
+                                crate::render::PathTracingMode::Reference { max_samples } => {
+                                    (max_samples, pt_settings.samples_per_pixel)
+                                }
+                                crate::render::PathTracingMode::RealTime => {
+                                    (1, pt_settings.samples_per_pixel)
+                                }
+                            };
+                            chain.record_reference(
+                                cmd,
+                                frame,
+                                &inputs,
+                                &params,
+                                signature,
+                                reset,
+                                max_samples,
+                                spp,
+                            );
+                        } else if let Some(views) = depth_views {
+                            chain.record_realtime(
+                                cmd,
+                                frame,
+                                &inputs,
+                                views,
+                                &params,
+                                pt_settings.spatial_passes.min(5),
+                            );
+                        }
                     }
                 }
             }
@@ -451,7 +449,8 @@ impl Renderer {
             self.pass_timer.mark(&device, cmd, frame, "TAA");
 
             // --- Native temporal anti-aliasing (resolve, then sharpen) ---
-            if self.taa_active() && !self.pt_reference_active()
+            if self.taa_active()
+                && !self.pt_reference_active()
                 && let Some(taa) = self.taa.as_mut()
             {
                 let inputs = TaaInputs {

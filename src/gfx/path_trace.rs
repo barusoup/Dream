@@ -272,24 +272,55 @@ impl PathTrace {
                 image(ctx, "path trace raw specular")
             },
             hist_diffuse: [
-                if reference { None } else { image(ctx, "path trace hist diffuse 0") },
-                if reference { None } else { image(ctx, "path trace hist diffuse 1") },
+                if reference {
+                    None
+                } else {
+                    image(ctx, "path trace hist diffuse 0")
+                },
+                if reference {
+                    None
+                } else {
+                    image(ctx, "path trace hist diffuse 1")
+                },
             ],
             hist_specular: [
-                if reference { None } else { image(ctx, "path trace hist specular 0") },
-                if reference { None } else { image(ctx, "path trace hist specular 1") },
+                if reference {
+                    None
+                } else {
+                    image(ctx, "path trace hist specular 0")
+                },
+                if reference {
+                    None
+                } else {
+                    image(ctx, "path trace hist specular 1")
+                },
             ],
             filt_diffuse: [
-                if reference { None } else { image(ctx, "path trace filt diffuse 0") },
-                if reference { None } else { image(ctx, "path trace filt diffuse 1") },
+                if reference {
+                    None
+                } else {
+                    image(ctx, "path trace filt diffuse 0")
+                },
+                if reference {
+                    None
+                } else {
+                    image(ctx, "path trace filt diffuse 1")
+                },
             ],
             filt_specular: [
-                if reference { None } else { image(ctx, "path trace filt specular 0") },
-                if reference { None } else { image(ctx, "path trace filt specular 1") },
+                if reference {
+                    None
+                } else {
+                    image(ctx, "path trace filt specular 0")
+                },
+                if reference {
+                    None
+                } else {
+                    image(ctx, "path trace filt specular 1")
+                },
             ],
-            ref_frame: reference.then(|| {
-                create_general_image(ctx, "path trace ref frame", working, TARGET_FORMAT)
-            }),
+            ref_frame: reference
+                .then(|| create_general_image(ctx, "path trace ref frame", working, TARGET_FORMAT)),
             ref_acc: [
                 reference.then(|| {
                     create_general_image(ctx, "path trace ref acc 0", working, ACC_FORMAT)
@@ -409,7 +440,8 @@ impl PathTrace {
         self.trace_pass
             .bind_storage(slot, 4, raw_s.view, TARGET_FORMAT);
         self.trace_pass.bind_accel(slot, 5, inputs.rt.tlas);
-        self.trace_pass.bind_storage_buffer(slot, 6, inputs.rt.materials);
+        self.trace_pass
+            .bind_storage_buffer(slot, 6, inputs.rt.materials);
         self.trace_pass.bind_sampled(slot, 7, inputs.rt.env_view);
         self.trace_pass.bind_sampler(slot, 8, inputs.rt.env_sampler);
         self.trace_pass.bind_storage_buffer(slot, 9, lights);
@@ -618,10 +650,8 @@ pub(crate) fn cosine_dir(n: Vec3, r: (f32, f32)) -> Vec3 {
     let b = n.cross(t);
     let radius = r.0.sqrt();
     let phi = TAU * r.1;
-    (t * (radius * phi.cos())
-        + b * (radius * phi.sin())
-        + n * (1.0 - r.0).max(0.0).sqrt())
-    .normalize()
+    (t * (radius * phi.cos()) + b * (radius * phi.sin()) + n * (1.0 - r.0).max(0.0).sqrt())
+        .normalize()
 }
 
 /// Cosine density `max(dot(dir, n), 0) / pi` over the hemisphere.

@@ -1035,7 +1035,10 @@ impl RenderSettings {
             clouds: self.clouds.as_ref().map(CloudSettings::sanitised),
             occlusion: self.occlusion.as_ref().map(OcclusionSettings::sanitised),
             ray_tracing: self.ray_tracing.as_ref().map(RayTracingSettings::sanitised),
-            path_tracing: self.path_tracing.as_ref().map(PathTracingSettings::sanitised),
+            path_tracing: self
+                .path_tracing
+                .as_ref()
+                .map(PathTracingSettings::sanitised),
         }
     }
 }
@@ -1350,10 +1353,7 @@ mod tests {
         assert!(RenderSettings::ultra().path_tracing.is_none());
         let defaults = PathTracingSettings::default();
         assert_eq!(defaults, PathTracingSettings::medium());
-        assert_eq!(
-            (defaults.max_bounces, defaults.samples_per_pixel),
-            (3, 1)
-        );
+        assert_eq!((defaults.max_bounces, defaults.samples_per_pixel), (3, 1));
         assert_eq!(defaults.russian_roulette_start, 2);
         assert_eq!(defaults.resolution_scale, 0.5);
         assert!(defaults.next_event_estimation && defaults.emissive_surfaces);
@@ -1382,10 +1382,7 @@ mod tests {
         assert_eq!(wild.light_samples, 1);
         assert_eq!(wild.temporal_blend, 0.98);
         assert_eq!(wild.spatial_passes, 5);
-        assert_eq!(
-            wild.mode,
-            PathTracingMode::Reference { max_samples: 1 }
-        );
+        assert_eq!(wild.mode, PathTracingMode::Reference { max_samples: 1 });
         assert!(wild.is_reference());
         // Presets step up in cost and survive the sanitiser unchanged.
         let (medium, high, ultra) = (
@@ -1399,11 +1396,13 @@ mod tests {
         for preset in [medium, high, ultra] {
             assert_eq!(preset.sanitised(), preset);
         }
-        let mut settings = RenderSettings::default();
-        settings.path_tracing = Some(PathTracingSettings {
-            resolution_scale: 0.0,
-            ..PathTracingSettings::default()
-        });
+        let settings = RenderSettings {
+            path_tracing: Some(PathTracingSettings {
+                resolution_scale: 0.0,
+                ..PathTracingSettings::default()
+            }),
+            ..RenderSettings::default()
+        };
         assert_eq!(
             settings.sanitised().path_tracing.unwrap().resolution_scale,
             0.25

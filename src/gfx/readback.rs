@@ -150,9 +150,10 @@ impl Renderer {
     /// Intended for diagnostics: call it after the frames whose result you want.
     pub fn capture_indirect_rgba8(&mut self) -> (Vec<u8>, u32, u32) {
         self.ensure_scene_targets();
-        let source = self.indirect.as_ref().and_then(|chain| {
-            Some((chain.output_image()?, chain.working_size()))
-        });
+        let source = self
+            .indirect
+            .as_ref()
+            .and_then(|chain| Some((chain.output_image()?, chain.working_size())));
         let source = source.or_else(|| {
             self.path_trace
                 .as_ref()
@@ -171,9 +172,10 @@ impl Renderer {
     /// Intended for diagnostics: call it after the frames whose result you want.
     pub fn capture_reflection_rgba8(&mut self) -> (Vec<u8>, u32, u32) {
         self.ensure_scene_targets();
-        let source = self.reflection.as_ref().and_then(|chain| {
-            Some((chain.output_image()?, chain.working_size()))
-        });
+        let source = self
+            .reflection
+            .as_ref()
+            .and_then(|chain| Some((chain.output_image()?, chain.working_size())));
         let source = source.or_else(|| {
             self.path_trace
                 .as_ref()

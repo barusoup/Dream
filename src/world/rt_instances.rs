@@ -27,11 +27,7 @@ pub(super) fn build(frame: &mut Frame<'_>, renderer: &mut Renderer) {
     });
     let rt_active = match (rt_active, render_settings.path_tracing) {
         (Some(rt), _) => Some(rt),
-        (None, Some(_)) => Some(
-            render_settings
-                .ray_tracing
-                .unwrap_or_default(),
-        ),
+        (None, Some(_)) => Some(render_settings.ray_tracing.unwrap_or_default()),
         (None, None) => None,
     };
     if let Some(rt_settings) = rt_active

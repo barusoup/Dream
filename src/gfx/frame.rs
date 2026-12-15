@@ -119,11 +119,12 @@ impl Renderer {
         // bindings (the superseded chains hold no output).
         let pt = self.path_trace.as_ref().filter(|pt| !pt.is_reference());
         let views = ScreenSpaceViews {
-            gi: pt.and_then(|pt| pt.output_diffuse())
+            gi: pt
+                .and_then(|pt| pt.output_diffuse())
                 .or_else(|| self.indirect.as_ref().and_then(|chain| chain.output())),
-            reflection: pt.and_then(|pt| pt.output_specular()).or_else(|| {
-                self.reflection.as_ref().and_then(|chain| chain.output())
-            }),
+            reflection: pt
+                .and_then(|pt| pt.output_specular())
+                .or_else(|| self.reflection.as_ref().and_then(|chain| chain.output())),
             depth,
         };
         (Some(views), self.screen_generation)

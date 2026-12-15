@@ -971,7 +971,10 @@ impl Renderer {
     /// Whether the reference (progressive) estimator is the active mode.
     pub(super) fn pt_reference_active(&self) -> bool {
         self.pt_active()
-            && self.render_settings.path_tracing.is_some_and(|pt| pt.is_reference())
+            && self
+                .render_settings
+                .path_tracing
+                .is_some_and(|pt| pt.is_reference())
     }
 
     /// Build or free the screen-space chains so each exists exactly when it is
@@ -1003,12 +1006,10 @@ impl Renderer {
             }
         });
         let want_pt = self.targets_ready && pt_active;
-        let want_indirect = self.targets_ready
-            && !pt_active
-            && (settings.ao.is_some() || settings.gi.is_some());
+        let want_indirect =
+            self.targets_ready && !pt_active && (settings.ao.is_some() || settings.gi.is_some());
         let indirect_half = settings.indirect_quality.half_res;
-        let want_reflection =
-            self.targets_ready && !pt_active && settings.reflections.is_some();
+        let want_reflection = self.targets_ready && !pt_active && settings.reflections.is_some();
         let reflection_half = settings.reflections.is_some_and(|r| r.half_res);
         // The view clouds read the depth per pixel, so they need it at full resolution.
         let want_clouds = self.targets_ready && settings.clouds.is_some();

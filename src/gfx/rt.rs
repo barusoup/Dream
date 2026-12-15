@@ -825,9 +825,8 @@ mod tests {
             metallic: 0.9,
         };
         let bytes = mat.bytes();
-        let word = |offset: usize| {
-            f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-        };
+        let word =
+            |offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
         assert_eq!([word(0), word(4), word(8)], [0.25, 0.5, 0.75]);
         assert_eq!(word(12), 0.0);
         assert_eq!([word(16), word(20), word(24)], [1.0, 2.0, 3.0]);

@@ -2840,9 +2840,7 @@ fn furnace_check(renderer: &mut Renderer, dir: &Path) -> bool {
         let (dx, dy) = (f64::from(x) - cx, f64::from(y) - cy);
         dx * dx + dy * dy < 110.0 * 110.0
     });
-    let sky_mean = mean(&|x, y| {
-        (x < 80 || x + 80 >= width) && (y < 80 || y + 80 >= height)
-    });
+    let sky_mean = mean(&|x, y| (x < 80 || x + 80 >= width) && (y < 80 || y + 80 >= height));
     let mut error = 0.0;
     for c in 0..3 {
         error += (sphere_mean[c] - sky_mean[c]).abs() / sky_mean[c].max(1.0);
@@ -2908,9 +2906,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
     let mut pt_frames: HashMap<&'static str, Vec<u8>> = HashMap::new();
     for case in CASES.iter().filter(|case| {
         only.is_none_or(|name| {
-            name == case.name
-                || case.name == BASE
-                || (name == "pt" && case.name.starts_with("pt_"))
+            name == case.name || case.name == BASE || (name == "pt" && case.name.starts_with("pt_"))
         })
     }) {
         let shot = shot_of(case);
@@ -2946,11 +2942,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
         }
         println!("{}: post_gpu_ms={:.3}", case.name, captured.post_ms);
         if case.name.starts_with("pt_") {
-            println!(
-                "{}: pass_gpu_ms={:?}",
-                case.name,
-                renderer.pass_gpu_ms()
-            );
+            println!("{}: pass_gpu_ms={:?}", case.name, renderer.pass_gpu_ms());
             pt_frames.insert(case.name, captured.last.clone());
         }
         if sky_fog::KEPT.contains(&case.name) || clouds::KEPT.contains(&case.name) {
@@ -3407,9 +3399,8 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
         pt_frames.get("pt_reference"),
     ) {
         let margin = 48u32;
-        let inside = |x: u32, y: u32| {
-            x >= margin && x + margin < W && y >= margin && y + margin < H
-        };
+        let inside =
+            |x: u32, y: u32| x >= margin && x + margin < W && y >= margin && y + margin < H;
         let d_realtime = mean_abs_diff_where(realtime, reference, inside);
         let d_rt = mean_abs_diff_where(rt, reference, inside);
         println!(
@@ -3430,9 +3421,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                     .copy_from_slice(&img[src..src + (W * 4) as usize]);
             }
         }
-        if let Err(error) =
-            dream::png::write(&dir.join("pt_vs_rt.png"), W * 3, H, &combined)
-        {
+        if let Err(error) = dream::png::write(&dir.join("pt_vs_rt.png"), W * 3, H, &combined) {
             eprintln!("failed to write pt_vs_rt.png: {error}");
             passed = false;
         } else {
@@ -3459,13 +3448,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
             let mut shot = shot_of(case);
             shot.path_tracing = Some(make);
             shot.frames = 12;
-            let captured = render_shot(
-                &mut renderer,
-                &mut models,
-                &lighting,
-                &mut objects,
-                &shot,
-            );
+            let captured = render_shot(&mut renderer, &mut models, &lighting, &mut objects, &shot);
             let timings = renderer.pass_gpu_ms();
             let pt_ms = timings
                 .iter()
@@ -3531,7 +3514,12 @@ fn main() {
         .iter()
         .map(|case| case.name)
         .chain([
-            "rt", "view_clouds", "clouds_timing", "frame_warp", "pt", "pt_costs",
+            "rt",
+            "view_clouds",
+            "clouds_timing",
+            "frame_warp",
+            "pt",
+            "pt_costs",
         ])
         .collect();
     let only = match args.iter().position(|arg| arg == "--only") {
