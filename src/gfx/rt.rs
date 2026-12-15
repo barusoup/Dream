@@ -26,6 +26,13 @@ const MAX_INSTANCES: usize = 1 << 20;
 const INSTANCE_BYTES: usize = 64;
 /// Bytes of one [`RtMaterial`] as the shaders read it (three `vec4`s).
 const MATERIAL_BYTES: usize = 48;
+/// Bytes of one vertex normal as the shaders read it (`vec4`: xyz, unused w).
+const NORMAL_BYTES: usize = 16;
+/// Bytes of one per-mesh primitive record (`vec4<u32>`: normal and index
+/// offsets into the scene-wide buffers, `u32::MAX` when a mesh has none).
+const MESH_PRIM_BYTES: usize = 16;
+/// Offset sentinel for a mesh registered without vertex normals.
+const NO_NORMALS: u32 = u32::MAX;
 
 /// Shading values of a mesh, used when a ray hits it: the rays do not sample
 /// textures. Built from the glTF material factors.
@@ -90,6 +97,13 @@ pub(crate) struct RtFrameBinds<'a> {
     pub materials: &'a GpuBuffer,
     pub env_view: vk::ImageView,
     pub env_sampler: vk::Sampler,
+    /// Per-vertex normals of the registered meshes that supplied them
+    /// (`vec4` records, scene-wide concatenation).
+    pub normals: &'a GpuBuffer,
+    /// Per-mesh triangle indices (scene-wide concatenation).
+    pub prim_indices: &'a GpuBuffer,
+    /// Per-mesh [`MESH_PRIM_BYTES`] records indexing the two buffers above.
+    pub mesh_prims: &'a GpuBuffer,
 }
 
 /// A bottom-level structure: one static mesh.
@@ -115,6 +129,12 @@ impl Drop for Blas {
 /// A registered mesh; its shading record lives in the scene's material bytes.
 struct MeshEntry {
     blas: Blas,
+    /// First vertex of this mesh in the scene-wide normal buffer, or
+    /// [`NO_NORMALS`] when it was registered without vertex normals.
+    normal_offset: u32,
+    /// First index of this mesh in the scene-wide index buffer (valid
+    /// exactly when `normal_offset` is).
+    index_offset: u32,
 }
 
 /// Per-slot TLAS, instance, scratch and material storage. Grown on demand and
@@ -130,6 +150,14 @@ struct TlasSlot {
     materials: Option<GpuBuffer>,
     material_capacity: usize,
     material_count: usize,
+    normals: Option<GpuBuffer>,
+    prim_indices: Option<GpuBuffer>,
+    mesh_prims: Option<GpuBuffer>,
+    normals_capacity: usize,
+    indices_capacity: usize,
+    mesh_prims_capacity: usize,
+    /// Mesh count whose normal/index/table bytes this slot already holds.
+    normals_written: usize,
 }
 
 /// The ray-traced scene: registered meshes, the instances placed this frame,
@@ -146,6 +174,11 @@ pub struct RayTracingScene {
     dummy_env: GpuImage,
     instance_bytes: Vec<u8>,
     material_bytes: Vec<u8>,
+    /// Scene-wide vertex normals (`vec4` records) of meshes registered
+    /// with them, in registration order.
+    normals_cpu: Vec<[f32; 4]>,
+    /// Scene-wide triangle indices of the same meshes, same order.
+    indices_cpu: Vec<u32>,
     /// Instances traced in the last recorded build, and that build's CPU time.
     last_instances: usize,
     last_build_us: f32,
@@ -187,6 +220,8 @@ impl RayTracingScene {
             dummy_env,
             instance_bytes: Vec::new(),
             material_bytes: Vec::new(),
+            normals_cpu: Vec::new(),
+            indices_cpu: Vec::new(),
             last_instances: 0,
             last_build_us: 0.0,
         }
@@ -206,6 +241,59 @@ impl RayTracingScene {
         indices: &GpuBuffer,
         index_count: u32,
         material: RtMaterial,
+    ) -> Option<RtMeshHandle> {
+        self.add_mesh_impl(
+            vertices,
+            vertex_stride,
+            vertex_count,
+            indices,
+            index_count,
+            material,
+            None,
+        )
+    }
+
+    /// [`Self::add_mesh`] plus the mesh's CPU vertex normals and triangle
+    /// indices, so ray-query passes can shade secondary hits with
+    /// interpolated vertex normals instead of the flat triangle normal.
+    /// `normals` holds one `[f32; 3]` per vertex and `prim_indices` is the
+    /// same `index_count` u32s the index buffer holds; when either does
+    /// not match the mesh (wrong length, an index out of range, a
+    /// non-finite normal) the mesh registers without normals and hits
+    /// keep the flat normal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_mesh_with_normals(
+        &mut self,
+        vertices: &GpuBuffer,
+        vertex_stride: u32,
+        vertex_count: u32,
+        indices: &GpuBuffer,
+        index_count: u32,
+        material: RtMaterial,
+        normals: &[[f32; 3]],
+        prim_indices: &[u32],
+    ) -> Option<RtMeshHandle> {
+        self.add_mesh_impl(
+            vertices,
+            vertex_stride,
+            vertex_count,
+            indices,
+            index_count,
+            material,
+            Some((normals, prim_indices)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_mesh_impl(
+        &mut self,
+        vertices: &GpuBuffer,
+        vertex_stride: u32,
+        vertex_count: u32,
+        indices: &GpuBuffer,
+        index_count: u32,
+        material: RtMaterial,
+        normals: Option<(&[[f32; 3]], &[u32])>,
     ) -> Option<RtMeshHandle> {
         if vertex_count == 0
             || vertex_stride < 12
@@ -227,7 +315,24 @@ impl RayTracingScene {
         );
         let index = self.meshes.len() as u32;
         self.material_bytes.extend_from_slice(&material.bytes());
-        self.meshes.push(MeshEntry { blas });
+        let (normal_offset, index_offset) = match normals {
+            Some((normals, prim_indices))
+                if valid_normal_data(normals, prim_indices, vertex_count, index_count) =>
+            {
+                let normal_offset = self.normals_cpu.len() as u32;
+                let index_offset = self.indices_cpu.len() as u32;
+                self.normals_cpu
+                    .extend(normals.iter().map(|n| [n[0], n[1], n[2], 0.0]));
+                self.indices_cpu.extend_from_slice(prim_indices);
+                (normal_offset, index_offset)
+            }
+            _ => (NO_NORMALS, NO_NORMALS),
+        };
+        self.meshes.push(MeshEntry {
+            blas,
+            normal_offset,
+            index_offset,
+        });
         Some(RtMeshHandle {
             scene: self.id,
             index,
@@ -387,6 +492,73 @@ impl RayTracingScene {
                 .write(0, &self.material_bytes);
             s.material_count = mesh_count;
         }
+        // Vertex normals, indices and the per-mesh table the ray-query
+        // passes read for interpolated secondary normals. Grown like the
+        // materials; rewritten when the mesh list changes (registrations
+        // only append, so a slot that has written the current mesh count
+        // at a fitting capacity already holds the bytes).
+        let want_normals = self.normals_cpu.len().max(1).next_power_of_two();
+        if s.normals_capacity < want_normals {
+            s.normals = Some(self.ctx.create_host_storage_buffer(
+                "ray tracing normals",
+                (want_normals * NORMAL_BYTES) as u64,
+            ));
+            s.normals_capacity = want_normals;
+            s.normals_written = 0;
+        }
+        let want_indices = self.indices_cpu.len().max(1).next_power_of_two();
+        if s.indices_capacity < want_indices {
+            s.prim_indices = Some(self.ctx.create_host_storage_buffer(
+                "ray tracing primitive indices",
+                (want_indices * 4) as u64,
+            ));
+            s.indices_capacity = want_indices;
+            s.normals_written = 0;
+        }
+        let want_prims = mesh_count.max(1).next_power_of_two();
+        if s.mesh_prims_capacity < want_prims {
+            s.mesh_prims = Some(self.ctx.create_host_storage_buffer(
+                "ray tracing mesh primitives",
+                (want_prims * MESH_PRIM_BYTES) as u64,
+            ));
+            s.mesh_prims_capacity = want_prims;
+            s.normals_written = 0;
+        }
+        if mesh_count > 0 && s.normals_written != mesh_count {
+            let mut normal_bytes = Vec::with_capacity(self.normals_cpu.len() * NORMAL_BYTES);
+            for n in &self.normals_cpu {
+                for value in n {
+                    normal_bytes.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            if !normal_bytes.is_empty() {
+                s.normals
+                    .as_mut()
+                    .expect("normals buffer")
+                    .write(0, &normal_bytes);
+            }
+            if !self.indices_cpu.is_empty() {
+                let mut index_bytes = Vec::with_capacity(self.indices_cpu.len() * 4);
+                for index in &self.indices_cpu {
+                    index_bytes.extend_from_slice(&index.to_le_bytes());
+                }
+                s.prim_indices
+                    .as_mut()
+                    .expect("primitive indices buffer")
+                    .write(0, &index_bytes);
+            }
+            let mut prim_bytes = Vec::with_capacity(mesh_count * MESH_PRIM_BYTES);
+            for mesh in &self.meshes {
+                for value in [mesh.normal_offset, mesh.index_offset, 0, 0] {
+                    prim_bytes.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            s.mesh_prims
+                .as_mut()
+                .expect("mesh primitives buffer")
+                .write(0, &prim_bytes);
+            s.normals_written = mesh_count;
+        }
 
         let instances_addr = self
             .ctx
@@ -473,12 +645,18 @@ impl RayTracingScene {
         let s = &self.slots[slot % self.slots.len()];
         let handle = s.handle?;
         let materials = s.materials.as_ref()?;
+        let normals = s.normals.as_ref()?;
+        let prim_indices = s.prim_indices.as_ref()?;
+        let mesh_prims = s.mesh_prims.as_ref()?;
         let env_view = env.map_or(self.dummy_env.view, |(_, view)| view);
         Some(RtFrameBinds {
             tlas: handle,
             materials,
             env_view,
             env_sampler: self.env_sampler,
+            normals,
+            prim_indices,
+            mesh_prims,
         })
     }
 }
@@ -693,6 +871,22 @@ fn align_up(value: u64, alignment: u64) -> u64 {
     }
 }
 
+/// Whether CPU normal/index data may back a mesh's shader-side records:
+/// one finite normal per vertex and one in-range index per index slot.
+fn valid_normal_data(
+    normals: &[[f32; 3]],
+    prim_indices: &[u32],
+    vertex_count: u32,
+    index_count: u32,
+) -> bool {
+    normals.len() as u64 == u64::from(vertex_count)
+        && prim_indices.len() as u64 == u64::from(index_count)
+        && normals
+            .iter()
+            .all(|n| n.iter().all(|v| v.is_finite()))
+        && prim_indices.iter().all(|i| *i < vertex_count)
+}
+
 /// FNV-1a hash of the instances a TLAS build would place from `staged`
 /// (the same validity filter as [`RayTracingScene::record_build`]), in
 /// order: mesh index and every transform matrix element, so moving,
@@ -839,7 +1033,7 @@ fn build_blas(
 mod tests {
     use super::{
         MATERIAL_BYTES, RtInstance, RtMaterial, RtMeshHandle, hash_rt_instances,
-        valid_transform,
+        valid_normal_data, valid_transform,
     };
     use glam::{Mat4, Vec3};
 
@@ -921,5 +1115,23 @@ mod tests {
             hash_rt_instances(&foreign, 7, 2),
             hash_rt_instances(&still[..1], 7, 2)
         );
+    }
+
+    #[test]
+    fn rt_normal_data_validation_accepts_only_matching_finite_data() {
+        let normals = [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let indices = [0, 1, 2];
+        assert!(valid_normal_data(&normals, &indices, 3, 3));
+        // Wrong lengths, out-of-range indices and non-finite normals are
+        // rejected so the mesh keeps its flat triangle normal.
+        assert!(!valid_normal_data(&normals[..2], &indices, 3, 3));
+        assert!(!valid_normal_data(&normals, &indices[..2], 3, 3));
+        assert!(!valid_normal_data(&normals, &[0, 1, 3], 3, 3));
+        assert!(!valid_normal_data(
+            &[[0.0, f32::NAN, 0.0], normals[1], normals[2]],
+            &indices,
+            3,
+            3
+        ));
     }
 }

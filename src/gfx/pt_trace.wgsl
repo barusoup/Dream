@@ -11,9 +11,9 @@
 // Each estimator's path uses next-event estimation (sun and sampled local
 // lights, shadow tested) at every hit, emissive hits, roughness-dependent
 // lobe choice at secondary hits, and Russian roulette. Secondary hits shade
-// from the registered material factors with flat triangle normals (the
-// ray-query position fetch exposes positions only), like the other RT
-// passes. Keep the shared core in step with pt_reference.wgsl.
+// from the registered material factors, with interpolated vertex normals
+// where the mesh registered them (otherwise the flat triangle normal).
+// Keep the shared core in step with pt_reference.wgsl.
 struct PtParams {
     size: vec4<f32>, full: vec4<f32>, depth: vec4<f32>, proj: vec4<f32>,
     view_from_world: mat4x4<f32>, world_from_view: mat4x4<f32>,
@@ -36,6 +36,9 @@ struct LightRecord {
 @group(0) @binding(7) var environment: texture_2d<f32>;
 @group(0) @binding(8) var env_sampler: sampler;
 @group(0) @binding(9) var<storage, read> lights: array<LightRecord>;
+@group(0) @binding(10) var<storage, read> vertex_normals: array<vec4<f32>>;
+@group(0) @binding(11) var<storage, read> prim_indices: array<u32>;
+@group(0) @binding(12) var<storage, read> mesh_prims: array<vec4<u32>>;
 const PI: f32 = 3.14159265359;
 const SKY_DEPTH: f32 = 65000.0;
 fn decode_normal(s: vec4<f32>) -> vec3<f32> {
@@ -166,6 +169,25 @@ fn trace_ray(origin: vec3<f32>, dir: vec3<f32>, t_max: f32) -> PathHit {
     let nl = length(n);
     if nl <= 1e-12 { return out; }
     n = n / nl;
+    // Interpolated vertex normal where the mesh registered one: barycentric
+    // interpolation of the primitive's vertex normals, transformed by the
+    // inverse-transpose of the object-to-world matrix. Meshes without
+    // normal data (sentinel offsets) keep the flat triangle normal.
+    let prim_meta = mesh_prims[hit.instance_custom_data];
+    if prim_meta.x != 4294967295u {
+        let base = prim_meta.y + hit.primitive_index * 3u;
+        let bary = hit.barycentrics;
+        let w0 = 1.0 - bary.x - bary.y;
+        let on = vertex_normals[prim_meta.x + prim_indices[base]].xyz * w0
+            + vertex_normals[prim_meta.x + prim_indices[base + 1u]].xyz * bary.x
+            + vertex_normals[prim_meta.x + prim_indices[base + 2u]].xyz * bary.y;
+        let ol = length(on);
+        if ol > 1e-8 {
+            let wn = (transpose(hit.world_to_object) * (on / ol)).xyz;
+            let wl = length(wn);
+            if wl > 1e-8 { n = wn / wl; }
+        }
+    }
     if !hit.front_face { n = -n; }
     if dot(n, dir) > 0.0 { n = -n; }
     let mat = materials[hit.instance_custom_data];

@@ -250,6 +250,9 @@ impl PathTrace {
             BindKind::Sampled,
             BindKind::Sampler,
             BindKind::StorageBuffer,
+            BindKind::StorageBuffer,
+            BindKind::StorageBuffer,
+            BindKind::StorageBuffer,
         ];
         let temporal_kinds = [
             BindKind::Uniform,
@@ -492,6 +495,12 @@ impl PathTrace {
         self.trace_pass.bind_sampled(slot, 7, inputs.rt.env_view);
         self.trace_pass.bind_sampler(slot, 8, inputs.rt.env_sampler);
         self.trace_pass.bind_storage_buffer(slot, 9, lights);
+        self.trace_pass
+            .bind_storage_buffer(slot, 10, inputs.rt.normals);
+        self.trace_pass
+            .bind_storage_buffer(slot, 11, inputs.rt.prim_indices);
+        self.trace_pass
+            .bind_storage_buffer(slot, 12, inputs.rt.mesh_prims);
         self.trace_pass.dispatch(cmd, slot, ww, wh);
 
         // 2. Temporal accumulation into history[write].
@@ -609,6 +618,9 @@ impl PathTrace {
                 BindKind::Sampled,
                 BindKind::Sampled,
                 BindKind::Sampler,
+                BindKind::StorageBuffer,
+                BindKind::StorageBuffer,
+                BindKind::StorageBuffer,
             ];
             // The primary sky replicates the atmosphere sky pass, so the
             // shader takes the shared atmosphere maths, as build.rs does.
@@ -671,6 +683,9 @@ impl PathTrace {
                 trace_pass.bind_sampler(slot, 12, self.dummy_lut_sampler);
             }
         }
+        trace_pass.bind_storage_buffer(slot, 13, inputs.rt.normals);
+        trace_pass.bind_storage_buffer(slot, 14, inputs.rt.prim_indices);
+        trace_pass.bind_storage_buffer(slot, 15, inputs.rt.mesh_prims);
         trace_pass.dispatch(cmd, slot, ww, wh);
 
         let w = self.ref_acc_write;
