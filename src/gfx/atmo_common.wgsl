@@ -29,7 +29,7 @@ struct AtmoParams {
     // x: camera radius from the planet centre (km), y: sun disk on (0/1),
     // z: sun angular radius (rad), w: sky intensity.
     camera: vec4<f32>,
-    // xyz: world camera position, w unused.
+    // xyz: world camera position, w: horizon zenith angle (precomputed per frame).
     cam_pos: vec4<f32>,
     // width, height, 1/width, 1/height of the scene target.
     screen: vec4<f32>,
@@ -172,21 +172,22 @@ fn atmo_night(p: AtmoParams) -> vec3<f32> {
 // concentrated at the horizon: v in [0, 0.5] is the sky above the horizon.
 fn atmo_sun_basis(sun: vec3<f32>) -> mat2x3<f32> {
     let h = vec3<f32>(sun.x, 0.0, sun.z);
+    let len_sq = dot(h, h);
     var e1 = vec3<f32>(1.0, 0.0, 0.0);
-    if length(h) >= 1e-4 {
-        e1 = normalize(h);
+    if len_sq >= 1e-8 {
+        e1 = h * inverseSqrt(len_sq);
     }
     return mat2x3<f32>(e1, cross(vec3<f32>(0.0, 1.0, 0.0), e1));
 }
 
-fn atmo_horizon_zenith(p: AtmoParams, r: f32) -> f32 {
-    return acos(-sqrt(max(1.0 - (p.planet.x / r) * (p.planet.x / r), 0.0)));
+fn atmo_horizon_zenith(p: AtmoParams) -> f32 {
+    // Constant per frame; see `frame_params` in gfx/atmosphere.rs.
+    return p.cam_pos.w;
 }
 
 fn atmo_skyview_dir(p: AtmoParams, uv: vec2<f32>, sun: vec3<f32>) -> vec3<f32> {
-    let r = p.camera.x;
     let basis = atmo_sun_basis(sun);
-    let theta_h = atmo_horizon_zenith(p, r);
+    let theta_h = atmo_horizon_zenith(p);
     var theta = theta_h + (ATMO_PI - theta_h) * (2.0 * uv.y - 1.0);
     if uv.y <= 0.5 {
         theta = theta_h * sqrt(2.0 * uv.y);
@@ -197,9 +198,8 @@ fn atmo_skyview_dir(p: AtmoParams, uv: vec2<f32>, sun: vec3<f32>) -> vec3<f32> {
 }
 
 fn atmo_skyview_uv(p: AtmoParams, dir: vec3<f32>, sun: vec3<f32>) -> vec2<f32> {
-    let r = p.camera.x;
     let basis = atmo_sun_basis(sun);
-    let theta_h = atmo_horizon_zenith(p, r);
+    let theta_h = atmo_horizon_zenith(p);
     let theta = acos(clamp(dir.y, -1.0, 1.0));
     var v = 0.5 + 0.5 * (theta - theta_h) / (ATMO_PI - theta_h);
     if theta <= theta_h {

@@ -35,9 +35,13 @@ fn fs_main(in: ApplyVsOut) -> @location(0) vec4<f32> {
     let n = fog.grid.z;
     let tan_x = fog.tan_fov.x;
     let tan_y = fog.tan_fov.y;
-    // Euclidean distance along the view ray per unit of view depth.
-    let k = length(vec3<f32>(in.ndc.x * tan_x, in.ndc.y * tan_y, -1.0));
-    let dir = normalize((fog.cam_to_world * vec4<f32>(in.ndc.x * tan_x, in.ndc.y * tan_y, -1.0, 0.0)).xyz);
+    // Euclidean distance along the view ray per unit of view depth. The camera
+    // matrix is a rigid transform, so rotating the view ray and scaling by its
+    // inverse length gives the unit world ray without a second length.
+    let rx = in.ndc.x * tan_x;
+    let ry = in.ndc.y * tan_y;
+    let k = length(vec3<f32>(rx, ry, -1.0));
+    let dir = (fog.cam_to_world * vec4<f32>(rx, ry, -1.0, 0.0)).xyz * (1.0 / k);
     let sky = d >= 1.0;
     var z = far;
     if !sky {
@@ -46,7 +50,12 @@ fn fs_main(in: ApplyVsOut) -> @location(0) vec4<f32> {
 
     if !sky && z <= dist {
         // Integrated froxels: texel k holds the total up to the end of slice k.
-        let s = fog_depth_to_slice_x(z, near, dist, n, fog.tan_fov.w);
+        let log_ratio = log2(dist / near);
+        let r = log2(max(z, near) / near) / log_ratio;
+        var s = n * r;
+        if fog.tan_fov.w != 1.0 {
+            s = n * pow(max(r, 0.0), 1.0 / fog.tan_fov.w);
+        }
         let w = clamp((s - 0.5) / n, 0.0, 1.0);
         let v = textureSampleLevel(integrated, lin, vec3<f32>(uv, w), 0.0);
         return vec4<f32>(v.rgb, v.a);
@@ -68,15 +77,4 @@ fn fs_main(in: ApplyVsOut) -> @location(0) vec4<f32> {
     let source = fog.ambient.rgb * fog.light.x + fog.sun_color.rgb * fog.light.y * fog_hg(cos_sd, fog.scatter.w);
     let in_scatter = v_end.rgb + v_end.a * fog.scatter.rgb * source * (1.0 - tf);
     return vec4<f32>(in_scatter, v_end.a * tf);
-}
-
-// Depth to slice coordinate with the distribution exponent in
-// `fog.tan_fov.w` (see `depth_to_slice` in gfx/fog.rs); exponent 1 is the
-// exponential mapping of fog_common.wgsl, taken with its exact expression.
-fn fog_depth_to_slice_x(z: f32, near: f32, dist: f32, n: f32, exponent: f32) -> f32 {
-    if exponent == 1.0 {
-        return n * log2(max(z, near) / near) / log2(dist / near);
-    }
-    let r = log2(max(z, near) / near) / log2(dist / near);
-    return n * pow(max(r, 0.0), 1.0 / exponent);
 }

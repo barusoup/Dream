@@ -90,6 +90,10 @@ pub(crate) fn frame_params(
     let altitude = (camera.position.y - settings.sea_level).max(1.0);
     let night = settings.night_sky;
     let r_cam = planet.rg + altitude / 1000.0;
+    // Horizon zenith angle, constant for the frame: precomputed here so every
+    // sky-view lookup avoids recomputing the same acos per pixel.
+    let horizon_cos = -((1.0 - (planet.rg / r_cam).powi(2)).max(0.0)).sqrt();
+    let theta_h = horizon_cos.acos();
     let irradiance = Vec3::from_slice(&env.sun_color[..3]) * crate::render::SKY_IRRADIANCE_SCALE;
     let clouds = if camera.clouds { 1.0 } else { 0.0 };
     let (w, h) = (camera.size.0.max(1) as f32, camera.size.1.max(1) as f32);
@@ -125,7 +129,13 @@ pub(crate) fn frame_params(
             settings.sun_angular_radius,
             settings.sky_intensity,
         ],
-        cam_pos: [camera.position.x, camera.position.y, camera.position.z, 0.0],
+        // w carries the precomputed horizon zenith angle (see `atmo_horizon_zenith`).
+        cam_pos: [
+            camera.position.x,
+            camera.position.y,
+            camera.position.z,
+            theta_h,
+        ],
         screen: [w, h, 1.0 / w, 1.0 / h],
         inv_view_proj: camera.inv_view_proj.to_cols_array_2d(),
         view_proj: camera.view_proj.to_cols_array_2d(),
@@ -622,5 +632,23 @@ mod tests {
         assert_eq!(std::mem::offset_of!(AtmoParams, camera), 112);
         assert_eq!(std::mem::offset_of!(AtmoParams, inv_view_proj), 160);
         assert_eq!(std::mem::offset_of!(AtmoParams, prev_view_proj), 288);
+    }
+
+    #[test]
+    fn atmosphere_precomputes_the_horizon_zenith_in_cam_pos_w() {
+        let settings = AtmosphereSettings::earth();
+        let camera = SkyCamera {
+            position: Vec3::new(0.0, 2.0, 0.0),
+            inv_view_proj: Mat4::IDENTITY,
+            view_proj: Mat4::IDENTITY,
+            prev_view_proj: Mat4::IDENTITY,
+            size: (1, 1),
+            clouds: false,
+        };
+        let block = frame_params(&settings, &LightingEnv::default(), &camera);
+        let planet = PlanetKm::from_settings(&settings);
+        let r = planet.rg + 2.0 / 1000.0;
+        let expected = (-((1.0 - (planet.rg / r).powi(2)).max(0.0)).sqrt()).acos();
+        assert!((block.cam_pos[3] - expected).abs() < 1e-6);
     }
 }

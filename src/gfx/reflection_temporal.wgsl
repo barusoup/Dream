@@ -1,8 +1,9 @@
 // Screen-space reflections, pass 2: temporal accumulation. The previous
-// accumulated result is reprojected with the surface velocity, rejected where its
-// stored depth disagrees with the current surface, clamped to the current 3x3
-// neighbourhood (widened by 25%) and blended with the current trace. The blend
-// is premultiplied by confidence, so misses do not darken hits, and renormalised.
+// accumulated result is reprojected with the surface velocity and the working
+// texel centre's motion, rejected where the stored depth disagrees with the
+// current surface, clamped to the current 3x3 neighbourhood (widened by 25%)
+// and blended with the current trace premultiplied by confidence. Fast motion
+// raises the current-frame weight so trails stay short.
 //
 // Mirror of `ReflectionParams`; see reflection_trace.wgsl.
 
@@ -32,11 +33,10 @@ struct ReflectionParams {
 
 const SKY_DEPTH: f32 = 65000.0;
 
-fn depth_at(q: vec2<i32>) -> f32 {
-    let wq = clamp(q, vec2<i32>(0), vec2<i32>(P.size.xy) - vec2<i32>(1));
-    let dmax = vec2<i32>(round(P.depth.xy)) - vec2<i32>(1);
-    let dq = clamp(vec2<i32>(vec2<f32>(wq) * P.depth.xy * P.size.zw), vec2<i32>(0), dmax);
-    return textureLoad(linear_depth, dq, 0).r;
+// Linear depth at working-texel centre `uv` (depth texel containing it).
+fn depth_at_uv(tex: texture_2d<f32>, uv: vec2<f32>, dmax: vec2<i32>) -> f32 {
+    let dq = clamp(vec2<i32>(floor(uv * P.depth.xy)), vec2<i32>(0), dmax);
+    return textureLoad(tex, dq, 0).r;
 }
 
 @compute @workgroup_size(8, 8)
@@ -45,43 +45,36 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let q = vec2<i32>(gid.xy);
-    let max_q = vec2<i32>(P.size.xy) - vec2<i32>(1);
+    let size_max = vec2<i32>(P.size.xy) - vec2<i32>(1);
+    let dmax = vec2<i32>(round(P.depth.xy)) - vec2<i32>(1);
+    let depth_scale = P.depth.xy * P.size.zw;
     let qf = vec2<f32>(q) + vec2<f32>(0.5);
+    let uv = qf * P.size.zw;
     let cur = textureLoad(raw, q, 0);
-    let dc = depth_at(q);
+    let dq = clamp(vec2<i32>(vec2<f32>(q) * depth_scale), vec2<i32>(0), dmax);
+    let dc = textureLoad(linear_depth, dq, 0).r;
     if dc >= SKY_DEPTH * 0.5 {
         textureStore(out_tex, q, cur);
         return;
     }
 
-    let scale = vec2<i32>(round(P.full.xy / P.size.xy));
     let full_max = vec2<i32>(P.full.xy) - vec2<i32>(1);
-    let vel = textureLoad(velocity, min(q * scale, full_max), 0).xy;
-    let prev_uv = qf * P.size.zw + vel;
+    let fq = clamp(vec2<i32>(floor(uv * P.full.xy)), vec2<i32>(0), full_max);
+    let vel = textureLoad(velocity, fq, 0).xy;
+    let prev_uv = uv + vel;
 
-    // Current neighbourhood of confident samples, for clamping the history.
-    var mn = vec3<f32>(1e9);
-    var mx = vec3<f32>(-1e9);
-    var count = 0.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-            let s = textureLoad(raw, clamp(q + vec2<i32>(dx, dy), vec2<i32>(0), max_q), 0);
-            if s.a > 0.01 {
-                mn = min(mn, s.rgb);
-                mx = max(mx, s.rgb);
-                count += 1.0;
-            }
-        }
-    }
-
-    // Blend weight of the current frame: 1 starts a fresh history.
+    // Blend weight of the current frame: 1 starts a fresh history. Decide this
+    // before reading the neighbourhood so rejected pixels skip those loads.
     var weight = 1.0;
     if P.frame.y < 0.5 && all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv <= vec2<f32>(1.0)) {
-        let dmax = vec2<i32>(round(P.depth.xy)) - vec2<i32>(1);
-        let pq = clamp(vec2<i32>(floor(prev_uv * P.depth.xy)), vec2<i32>(0), dmax);
-        let dp = textureLoad(depth_prev, pq, 0).r;
-        if dp < SKY_DEPTH * 0.5 && abs(dp - dc) <= P.temporal.y * dc {
+        let dp = depth_at_uv(depth_prev, prev_uv, dmax);
+        // The current pixel is already known to be a surface (the sky early-out
+        // above), so only the previous depth can be sky here.
+        if dp < SKY_DEPTH * 0.5 && abs(dp - dc) <= P.temporal.y * dc + 0.02 {
             weight = P.temporal.x;
+            // Fast screen motion: trust this frame more, so trails stay short.
+            let motion_texels = length(vel * P.size.xy);
+            weight = max(weight, clamp(motion_texels / 16.0, 0.0, 0.75));
         }
     }
     // A fresh history is never read: an uninitialised image may hold NaN.
@@ -92,13 +85,35 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let hist = textureSampleLevel(history, history_sampler, prev_uv, 0.0);
     var hist_rgb = hist.rgb;
-    if count > 0.0 {
+    var hist_a = hist.a;
+    // A pixel with no current confidence keeps only the temporal fade and uses
+    // no neighbourhood clamp, so it skips the 3x3 reads entirely.
+    if cur.a > 0.01 {
+        var mn = cur.rgb;
+        var mx = cur.rgb;
+        var mn_a = cur.a;
+        var mx_a = cur.a;
+        for (var dy = -1; dy <= 1; dy++) {
+            for (var dx = -1; dx <= 1; dx++) {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let s = textureLoad(raw, clamp(q + vec2<i32>(dx, dy), vec2<i32>(0), size_max), 0);
+                if s.a > 0.01 {
+                    mn = min(mn, s.rgb);
+                    mx = max(mx, s.rgb);
+                    mn_a = min(mn_a, s.a);
+                    mx_a = max(mx_a, s.a);
+                }
+            }
+        }
         let centre = 0.5 * (mn + mx);
         let half_range = 0.5 * (mx - mn) * 1.25 + vec3<f32>(1e-3);
         hist_rgb = clamp(hist_rgb, centre - half_range, centre + half_range);
+        hist_a = clamp(hist_a, mn_a * 0.5, max(mx_a * 1.25, 0.05));
     }
-    let pm = mix(hist_rgb * hist.a, cur.rgb * cur.a, weight);
-    let conf = mix(hist.a, cur.a, weight);
+    let pm = mix(hist_rgb * hist_a, cur.rgb * cur.a, weight);
+    let conf = mix(hist_a, cur.a, weight);
     let rgb = select(vec3<f32>(0.0), pm / max(conf, 1e-4), conf > 1e-4);
     textureStore(out_tex, q, vec4<f32>(rgb, conf));
 }

@@ -46,16 +46,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndc = uv * 2.0 - vec2<f32>(1.0);
     let tan_x = fog.tan_fov.x;
     let tan_y = fog.tan_fov.y;
-
-    // World position of a froxel at slice coordinate s (view-depth z).
-    let world = fog_world_at(fog, ndc, fog_slice_depth(k + fog.light.w, near, dist, n));
+    let cam = fog.cam_pos.xyz;
+    // World-space ray per unit of view depth for this froxel column. Every
+    // slice lies on the same ray, so one matrix multiply serves the current
+    // slice, local-light depth and temporal reprojection, and the ray's
+    // direction is shared by all of them.
+    let ray_world = (fog.cam_to_world * vec4<f32>(ndc.x * tan_x, ndc.y * tan_y, -1.0, 0.0)).xyz;
+    let log_ratio = log2(dist / near);
+    let slice_z = near * exp2(log_ratio * ((k + fog.light.w) / n));
+    let world = cam + ray_world * slice_z;
     let density = fog_density(fog, world);
     var value = vec4<f32>(0.0);
     if density > 1e-7 {
-        let cam = fog.cam_pos.xyz;
-        let dir = normalize(world - cam);
+        let inv_ray = inverseSqrt(max(dot(ray_world, ray_world), 1e-20));
+        let dir = ray_world * inv_ray;
         let cos_sd = dot(dir, fog.sun_dir.xyz);
-        let vis = fog_shadow(lf, shadow_map, shadow_cmp, world)
+        let vis = fog_shadow(lf, shadow_map, shadow_cmp, cam, world)
             * fog_cloud_visibility(lf, cloud_shadow_map, lin, world);
         let albedo = fog.scatter.rgb;
         let sun_term = fog.sun_color.rgb * vis * fog_hg(cos_sd, fog.scatter.w) * fog.light.y;
@@ -68,8 +74,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var local = vec3<f32>(0.0);
         if lf.clusters.x > 0.5 {
             let frag = uv * lf.screen.xy;
-            let view_depth = fog_slice_depth(k + fog.light.w, near, dist, n);
-            let cid = fog_cluster_index(lf, frag, view_depth);
+            let cid = fog_cluster_index(lf, frag, slice_z);
             let offset = fog_clusters.data[cid * 2u];
             let count = fog_clusters.data[cid * 2u + 1u];
             for (var i = 0u; i < count; i++) {
@@ -83,7 +88,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let l = to_light / d;
                 let dc = max(d, rec.color.w);
                 let x = clamp(dc / range, 0.0, 1.0);
-                let win = 1.0 - pow(x, 4.0);
+                let x2 = x * x;
+                let win = 1.0 - x2 * x2;
                 let falloff = win * win / (dc * dc + 1e-4);
                 var spot = 1.0;
                 if rec.dir_cos.w > -1.0 {
@@ -107,11 +113,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Reproject the unjittered centre of this froxel into the previous volume.
     if fog.wind.w > 0.0 && fog.range.w < 0.5 {
-        let centre = fog_world_at(fog, ndc, fog_slice_depth(k + 0.5, near, dist, n));
+        let centre_z = near * exp2(log_ratio * ((k + 0.5) / n));
+        let centre = cam + ray_world * centre_z;
         let prev = fog.prev_view_proj * vec4<f32>(centre, 1.0);
         if prev.w > near && prev.w < dist {
             let uvp = prev.xy / prev.w * 0.5 + vec2<f32>(0.5);
-            let sp = fog_depth_to_slice(prev.w, near, dist, n);
+            let sp = n * log2(max(prev.w, near) / near) / log_ratio;
             if uvp.x >= 0.0 && uvp.x <= 1.0 && uvp.y >= 0.0 && uvp.y <= 1.0 {
                 // Injected texels are centred on their slice: texel k sits at s = k + 0.5.
                 let hist = textureSampleLevel(history, lin, vec3<f32>(uvp, sp / n), 0.0);
@@ -136,10 +143,4 @@ fn fog_cluster_index(lf: LightingFrame, frag: vec2<f32>, view_depth: f32) -> u32
         z = u32(clamp(floor(log(view_depth / c.y) / c.w * grid.z), 0.0, grid.z - 1.0));
     }
     return x + y * u32(grid.x) + z * u32(grid.x * grid.y);
-}
-
-// World position of the view-space point at ndc (x, y) and view depth z.
-fn fog_world_at(p: FogParams, ndc: vec2<f32>, z: f32) -> vec3<f32> {
-    let view = vec4<f32>(ndc.x * p.tan_fov.x * z, ndc.y * p.tan_fov.y * z, -z, 1.0);
-    return (p.cam_to_world * view).xyz;
 }

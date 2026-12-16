@@ -192,7 +192,10 @@ pub(crate) struct LightingFrame {
     /// shadow rays per pixel, w: soft samples per light.
     pub rt_shadow: [f32; 4],
     /// x: sun angular radius (radians), y: sun RT max camera distance (m),
-    /// z: local-light minimum luminance contribution for a shadow ray.
+    /// z: local-light minimum luminance contribution for a shadow ray,
+    /// w: RT sun lights without cascade fallback (1 when cascades are skipped,
+    /// so RT visibility applies at every distance even if the map is rendered
+    /// for fog or god rays).
     pub rt_sun: [f32; 4],
     /// x: RT shadow origin normal bias (m), y: distance bias (per metre of
     /// camera distance), z: real-time path tracing publishes the feedback

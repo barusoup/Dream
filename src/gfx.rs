@@ -19,6 +19,7 @@ mod draw;
 mod fog;
 mod frame;
 mod framegen;
+mod god_rays;
 mod hiz;
 mod indirect;
 mod lights;
@@ -391,6 +392,8 @@ pub struct Renderer {
     atmosphere: Option<atmosphere::Atmosphere>,
     /// Volumetric fog, present while the fog setting is on.
     fog: Option<fog::Fog>,
+    /// Screen-space or volumetric god rays, present while `god_rays` is set.
+    god_rays: Option<god_rays::GodRays>,
     /// Volumetric clouds and their sky panorama, present while the clouds setting is on.
     clouds: Option<clouds::Clouds>,
     /// Optional hardware ray-tracing scene. Created only after explicit access

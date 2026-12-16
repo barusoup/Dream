@@ -1,10 +1,16 @@
-// Screen-space reflections, pass 1: trace. Per working texel, a reflection
-// direction (mirror, or a visible-normal GGX sample for rough surfaces) is
-// marched through the linear depth of the scene pass, and the lit colour of the
-// hit is gathered. Output: rgb = gathered colour (0 on a miss), a = confidence.
+// Screen-space reflections, pass 1: trace. Per working texel, one or more
+// reflection directions (mirror, or visible-normal GGX samples for rough
+// surfaces) are marched through the linear depth of the scene pass, and the lit
+// colour at each hit is gathered. Output: rgb = gathered colour (0 on a miss),
+// a = confidence.
 //
-// Mirror of `ReflectionParams` (192 bytes) in reflection.rs; see that file for
-// the field meanings. Every block is a vec4 so there is no padding to track.
+// Mirror of `ReflectionParams` (352 bytes) in reflection.rs.
+//
+// March: the ray segment is projected to working-texel space and sampled at
+// uniform screen intervals with perspective-correct view depth; a crossing
+// from in front of the visible surface to behind it is refined binary-search
+// style, then validated for thickness, surface class and front-facing normal.
+// Thin-feature misses are accepted; hits are sub-texel accurate.
 
 struct ReflectionParams {
     size: vec4<f32>,         // working width, height, 1/width, 1/height
@@ -13,7 +19,7 @@ struct ReflectionParams {
     proj: vec4<f32>,         // near, far, tan(fov_y / 2), aspect
     view_from_world: mat4x4<f32>,
     trace: vec4<f32>,        // max distance (m), thickness (m), steps, refinement steps
-    surface: vec4<f32>,      // max roughness, edge fade, intensity, unused
+    surface: vec4<f32>,      // max roughness, edge fade, intensity, samples
     frame: vec4<f32>,        // frame index (0 unless animated), history reset, unused
     temporal: vec4<f32>,     // current weight, relative depth tolerance, unused
 };
@@ -59,24 +65,11 @@ fn view_to_texel(v: vec3<f32>) -> vec2<f32> {
     return (ndc * 0.5 + 0.5) * P.size.xy;
 }
 
-// Linear depth at the working-texel-space point `sp` (texel q covers [q, q+1)):
-// the depth texel that contains the same point, so a ray sample and the depth it
-// is compared with describe the same place on the screen.
-fn depth_at_point(sp: vec2<f32>) -> f32 {
-    let dmax = vec2<i32>(round(P.depth.xy)) - vec2<i32>(1);
-    let dq = clamp(vec2<i32>(floor(sp * P.depth.xy * P.size.zw)), vec2<i32>(0), dmax);
+// Linear depth at the working-texel-space point `sp` (texel q covers [q, q+1)).
+// `scale` is depth texels per working texel, `dmax` the last depth texel.
+fn depth_at_scaled(sp: vec2<f32>, scale: vec2<f32>, dmax: vec2<i32>) -> f32 {
+    let dq = clamp(vec2<i32>(floor(sp * scale)), vec2<i32>(0), dmax);
     return textureLoad(linear_depth, dq, 0).r;
-}
-
-// Full-resolution texel containing the working-texel-space point `sp`.
-fn full_texel_at_point(sp: vec2<f32>) -> vec2<i32> {
-    let full_max = vec2<i32>(P.full.xy) - vec2<i32>(1);
-    return clamp(vec2<i32>(floor(sp * P.full.xy * P.size.zw)), vec2<i32>(0), full_max);
-}
-
-// Surface at the working-texel-space point `sp`.
-fn surface_at_point(sp: vec2<f32>) -> vec4<f32> {
-    return textureLoad(surface_tex, full_texel_at_point(sp), 0);
 }
 
 fn world_to_view_normal(n: vec3<f32>) -> vec3<f32> {
@@ -128,96 +121,88 @@ fn reflection_direction(v: vec3<f32>, n: vec3<f32>, alpha: f32, u1_in: f32, u2_i
     return normalize(dir);
 }
 
-// True when a depth sample is a surface the ray can hit (not sky).
-fn is_surface_depth(d: f32) -> bool {
-    return d < SKY_DEPTH * 0.5;
+// Bilinear surface-aware fetch from the full-resolution lit colour at `sp`.
+fn gather_colour(sp: vec2<f32>, full_scale: vec2<f32>, full_max: vec2<i32>) -> vec3<f32> {
+    let fc = sp * full_scale - vec2<f32>(0.5);
+    let f0 = floor(fc);
+    let ff = fc - f0;
+    let i0 = clamp(vec2<i32>(f0), vec2<i32>(0), full_max);
+    let i1 = clamp(vec2<i32>(f0) + vec2<i32>(1), vec2<i32>(0), full_max);
+    let w00 = (1.0 - ff.x) * (1.0 - ff.y) * select(0.0, 1.0, textureLoad(surface_tex, vec2<i32>(i0.x, i0.y), 0).a > 0.1);
+    let w10 = ff.x * (1.0 - ff.y) * select(0.0, 1.0, textureLoad(surface_tex, vec2<i32>(i1.x, i0.y), 0).a > 0.1);
+    let w01 = (1.0 - ff.x) * ff.y * select(0.0, 1.0, textureLoad(surface_tex, vec2<i32>(i0.x, i1.y), 0).a > 0.1);
+    let w11 = ff.x * ff.y * select(0.0, 1.0, textureLoad(surface_tex, vec2<i32>(i1.x, i1.y), 0).a > 0.1);
+    let wsum = w00 + w10 + w01 + w11;
+    if wsum > 1e-4 {
+        return (textureLoad(colour_tex, vec2<i32>(i0.x, i0.y), 0).rgb * w00
+            + textureLoad(colour_tex, vec2<i32>(i1.x, i0.y), 0).rgb * w10
+            + textureLoad(colour_tex, vec2<i32>(i0.x, i1.y), 0).rgb * w01
+            + textureLoad(colour_tex, vec2<i32>(i1.x, i1.y), 0).rgb * w11) / wsum;
+    }
+    let centre = clamp(vec2<i32>(floor(sp * full_scale)), vec2<i32>(0), full_max);
+    return textureLoad(colour_tex, centre, 0).rgb;
 }
 
-// True when the ray, at working-texel-space point `sp` and ray depth `ray_d`,
-// is behind the scene surface it lands on.
-fn ray_behind(sp: vec2<f32>, ray_d: f32) -> bool {
-    let sd = depth_at_point(sp);
-    return is_surface_depth(sd) && sd < ray_d;
+fn apply_firefly_knee(col: vec3<f32>) -> vec3<f32> {
+    let lum = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
+    if lum > FIREFLY_KNEE {
+        let head = FIREFLY_LIMIT - FIREFLY_KNEE;
+        let soft = FIREFLY_KNEE + head * (1.0 - exp(-(lum - FIREFLY_KNEE) / head));
+        return col * (soft / max(lum, 1e-4));
+    }
+    return col;
 }
 
-// True when the ray is no more than the thickness allowance behind the surface.
-fn within_thickness(sp: vec2<f32>, ray_d: f32) -> bool {
-    let sd = depth_at_point(sp);
-    return ray_d - sd < P.trace.y * (1.0 + 0.02 * ray_d);
-}
-
-@compute @workgroup_size(8, 8)
-fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if f32(gid.x) >= P.size.x || f32(gid.y) >= P.size.y {
-        return;
-    }
-    let q = vec2<i32>(gid.xy);
-    let qf = vec2<f32>(q) + vec2<f32>(0.5);
-    let d = depth_at_point(qf);
-    let surf = surface_at_point(qf);
-    let rough = surf.b;
-    let max_rough = P.surface.x;
-    if !is_surface_depth(d) || surf.a <= 0.1 || rough >= max_rough {
-        textureStore(out_tex, q, vec4<f32>(0.0));
-        return;
-    }
-    let pv = view_at(qf, d);
-    let view_dir = normalize(-pv);
-    var n = world_to_view_normal(decode_world_normal(surf));
-    if dot(n, view_dir) < 0.0 {
-        n = -n;
-    }
-    let alpha = rough * rough;
-    // Noise animates with the frame only when temporal filtering runs.
-    let frame_offset = 5.588238 * P.frame.x;
-    let noise1 = ign(qf + vec2<f32>(frame_offset));
-    let noise2 = ign(qf + vec2<f32>(frame_offset) + vec2<f32>(17.0, 9.0));
-    var dir = reflect(-view_dir, n);
-    if alpha >= 0.005 {
-        dir = reflection_direction(view_dir, n, alpha, noise1, noise2);
-    }
-    // Far end of the ray, clipped in front of the near plane.
-    let near = P.proj.x;
-    var len = P.trace.x;
+// Trace one reflection ray from surface point `pv` with unit direction `dir`.
+// `start`, `s0` and `inv0` are the shared, direction-independent ray origin
+// offset along the surface normal and its working-texel and depth projections.
+// Returns rgb = hit colour, a = confidence (0 on a miss).
+fn trace_ray(
+    pv: vec3<f32>,
+    view_dir: vec3<f32>,
+    dir: vec3<f32>,
+    rough: f32,
+    jitter: f32,
+    start: vec3<f32>,
+    s0: vec2<f32>,
+    inv0: f32,
+    near: f32,
+    depth_scale: vec2<f32>,
+    dmax: vec2<i32>,
+    full_scale: vec2<f32>,
+    full_max: vec2<i32>,
+) -> vec4<f32> {
+    let max_dist = P.trace.x;
+    var len = max_dist;
     if dir.z > 0.0 {
         len = min(len, max((-near - pv.z) / dir.z, 0.0));
     }
     if len <= 1e-4 {
-        textureStore(out_tex, q, vec4<f32>(0.0));
-        return;
+        return vec4<f32>(0.0);
     }
     let far_pt = pv + dir * len;
-    // Start one working texel's footprint off the surface toward the viewer, so
-    // the ray does not hit its own surface and does not skip nearby hits.
-    let start = pv + n * (2.0 * d * P.proj.z / P.size.y);
-    let inv0 = 1.0 / -start.z;
     let inv1 = 1.0 / -far_pt.z;
-    let s0 = view_to_texel(start);
     let s1 = view_to_texel(far_pt);
     let seg = s1 - s0;
     let seg_len = length(seg);
     if seg_len < 0.5 {
-        textureStore(out_tex, q, vec4<f32>(0.0));
-        return;
+        return vec4<f32>(0.0);
     }
-    let steps = u32(P.trace.z);
-    let refine = u32(P.trace.w);
-    // Samples are denser near the start: t = (i + jitter)^2 / steps^2. Far steps
-    // can be many texels long, so a hit is the crossing from in front of a surface
-    // to behind it, found by refinement. A sample can sit farther behind a thin
-    // surface than the thickness allowance when the step is long, and the crossing
-    // is still the hit; the allowance is checked at the refined hit.
-    // Keep mirror rays (alpha < 0.005) free of per-frame ray-march jitter when
-    // enough steps are available so crisp mirror reflections never shimmer.
-    let jitter = select(noise2, 0.5, alpha < 0.005 && steps >= 24u);
+    let steps = max(u32(P.trace.z + 0.5), 1u);
+    let refine = u32(P.trace.w + 0.5);
+    let inv_steps = 1.0 / f32(steps);
+    // Uniform screen-space samples; the perspective-correct view depth is
+    // linear in 1/z along the projected segment. Near the start the minimum
+    // step is one working texel so several samples never repeat one texel.
     var prev_t = 0.0;
     var prev_front = true;
     var hit = false;
     var lo = 0.0;
     var hi = 0.0;
+    let min_step = 1.0 / seg_len;
     for (var i = 0u; i < steps; i++) {
-        let tt = (f32(i) + jitter) / f32(steps);
-        let t = max(tt * tt, prev_t + 1.0 / seg_len);
+        let tt = (f32(i) + jitter) * inv_steps;
+        let t = max(tt, prev_t + min_step);
         if t > 1.0 {
             break;
         }
@@ -225,7 +210,11 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         if any(sp < vec2<f32>(0.0)) || any(sp >= P.size.xy) {
             break;
         }
-        let behind = ray_behind(sp, 1.0 / mix(inv0, inv1, t));
+        // Behind when a surface is closer than the ray: sd < ray_d, and
+        // ray_d = 1 / mix(inv0, inv1, t), so sd * mix(inv0, inv1, t) < 1.
+        let inv_ray = mix(inv0, inv1, t);
+        let sd = depth_at_scaled(sp, depth_scale, dmax);
+        let behind = sd < SKY_DEPTH * 0.5 && sd * inv_ray < 1.0;
         if behind && prev_front {
             hit = true;
             lo = prev_t;
@@ -236,13 +225,13 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         prev_t = t;
     }
     if !hit {
-        textureStore(out_tex, q, vec4<f32>(0.0));
-        return;
+        return vec4<f32>(0.0);
     }
     // Binary refinement between the last sample in front and the first behind.
     for (var k = 0u; k < refine; k++) {
         let mid = 0.5 * (lo + hi);
-        if ray_behind(s0 + seg * mid, 1.0 / mix(inv0, inv1, mid)) {
+        let sd = depth_at_scaled(s0 + seg * mid, depth_scale, dmax);
+        if sd < SKY_DEPTH * 0.5 && sd * mix(inv0, inv1, mid) < 1.0 {
             hi = mid;
         } else {
             lo = mid;
@@ -250,24 +239,24 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let hit_t = hi;
     let hit_sp = s0 + seg * hit_t;
-    if !within_thickness(hit_sp, 1.0 / mix(inv0, inv1, hit_t)) {
-        textureStore(out_tex, q, vec4<f32>(0.0));
-        return;
+    let ray_d = 1.0 / mix(inv0, inv1, hit_t);
+    let sd = depth_at_scaled(hit_sp, depth_scale, dmax);
+    // Thickness: the surface behind the visible depth must be close enough
+    // that this is a real hit and not something hidden far behind a wall.
+    if ray_d - sd > P.trace.y * (1.0 + 0.03 * ray_d) {
+        return vec4<f32>(0.0);
     }
-    let hit_surf = surface_at_point(hit_sp);
+    let hit_surf = textureLoad(surface_tex, clamp(vec2<i32>(floor(hit_sp * full_scale)), vec2<i32>(0), full_max), 0);
     if hit_surf.a <= 0.1 {
-        textureStore(out_tex, q, vec4<f32>(0.0));
-        return;
+        return vec4<f32>(0.0);
     }
     // The hit surface must face the ray; its back is not a reflection.
     let hit_n = world_to_view_normal(decode_world_normal(hit_surf));
-    if dot(hit_n, dir) > 0.0 {
-        textureStore(out_tex, q, vec4<f32>(0.0));
-        return;
+    if dot(hit_n, dir) > -0.01 {
+        return vec4<f32>(0.0);
     }
-    // Distance along the 3D ray: the screen parameter maps to the ray parameter
-    // through the ray depth at the hit (perspective-correct).
-    let ray_d = 1.0 / mix(inv0, inv1, hit_t);
+    // Distance along the 3D ray: perspective-correct mapping of the screen
+    // parameter to the ray fraction.
     let tau = clamp(hit_t * ray_d / -far_pt.z, 0.0, 1.0);
     let dist = tau * length(far_pt - start);
     let hit_uv = hit_sp * P.size.zw;
@@ -276,43 +265,83 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     if P.surface.y > 0.0 {
         c_edge = smoothstep(0.0, P.surface.y, edge);
     }
-    let max_dist = P.trace.x;
-    let c_rough = clamp((max_rough - rough) / 0.15, 0.0, 1.0);
-    let c_dist = 1.0 - smoothstep(0.8 * max_dist, max_dist, dist);
-    let c_view = 1.0 - smoothstep(0.6, 0.95, dot(dir, view_dir));
+    let max_rough = P.surface.x;
+    let c_rough = clamp((max_rough - rough) / 0.12, 0.0, 1.0);
+    let c_dist = 1.0 - smoothstep(0.85 * max_dist, max_dist, dist);
+    let c_view = 1.0 - smoothstep(0.65, 0.97, dot(dir, view_dir));
     let conf = c_rough * c_edge * c_dist * c_view;
     if conf <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let col = apply_firefly_knee(gather_colour(hit_sp, full_scale, full_max));
+    return vec4<f32>(col, conf);
+}
+
+@compute @workgroup_size(8, 8)
+fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if f32(gid.x) >= P.size.x || f32(gid.y) >= P.size.y {
+        return;
+    }
+    let q = vec2<i32>(gid.xy);
+    let qf = vec2<f32>(q) + vec2<f32>(0.5);
+    let depth_scale = P.depth.xy * P.size.zw;
+    let dmax = vec2<i32>(round(P.depth.xy)) - vec2<i32>(1);
+    let full_scale = P.full.xy * P.size.zw;
+    let full_max = vec2<i32>(P.full.xy) - vec2<i32>(1);
+    let d = depth_at_scaled(qf, depth_scale, dmax);
+    let surf = textureLoad(surface_tex, clamp(vec2<i32>(floor(qf * full_scale)), vec2<i32>(0), full_max), 0);
+    let rough = surf.b;
+    let max_rough = P.surface.x;
+    if d >= SKY_DEPTH * 0.5 || surf.a <= 0.1 || rough >= max_rough {
         textureStore(out_tex, q, vec4<f32>(0.0));
         return;
     }
-    // Bilinear surface-aware fetch from full-resolution `colour_tex` at `hit_sp`.
-    let fc = hit_sp * P.full.xy * P.size.zw - vec2<f32>(0.5);
-    let f0 = floor(fc);
-    let ff = fc - f0;
-    let fmax = vec2<i32>(P.full.xy) - vec2<i32>(1);
-    let i0 = clamp(vec2<i32>(f0), vec2<i32>(0), fmax);
-    let i1 = clamp(vec2<i32>(f0) + vec2<i32>(1), vec2<i32>(0), fmax);
-    let q00 = vec2<i32>(i0.x, i0.y);
-    let q10 = vec2<i32>(i1.x, i0.y);
-    let q01 = vec2<i32>(i0.x, i1.y);
-    let q11 = vec2<i32>(i1.x, i1.y);
-    let w00 = (1.0 - ff.x) * (1.0 - ff.y) * select(0.0, 1.0, textureLoad(surface_tex, q00, 0).a > 0.1);
-    let w10 = ff.x * (1.0 - ff.y) * select(0.0, 1.0, textureLoad(surface_tex, q10, 0).a > 0.1);
-    let w01 = (1.0 - ff.x) * ff.y * select(0.0, 1.0, textureLoad(surface_tex, q01, 0).a > 0.1);
-    let w11 = ff.x * ff.y * select(0.0, 1.0, textureLoad(surface_tex, q11, 0).a > 0.1);
-    let wsum = w00 + w10 + w01 + w11;
-    var col = textureLoad(colour_tex, full_texel_at_point(hit_sp), 0).rgb;
-    if wsum > 1e-4 {
-        col = (textureLoad(colour_tex, q00, 0).rgb * w00
-            + textureLoad(colour_tex, q10, 0).rgb * w10
-            + textureLoad(colour_tex, q01, 0).rgb * w01
-            + textureLoad(colour_tex, q11, 0).rgb * w11) / wsum;
+    let pv = view_at(qf, d);
+    let view_dir = normalize(-pv);
+    var n = world_to_view_normal(decode_world_normal(surf));
+    if dot(n, view_dir) < 0.0 {
+        n = -n;
     }
-    let lum = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
-    if lum > FIREFLY_KNEE {
-        let head = FIREFLY_LIMIT - FIREFLY_KNEE;
-        let soft = FIREFLY_KNEE + head * (1.0 - exp(-(lum - FIREFLY_KNEE) / head));
-        col = col * (soft / max(lum, 1e-4));
+    // Push the start off the surface along its normal by about one and a half
+    // working texels at this depth, so the ray cannot hit its own surface.
+    let texel_world = 2.0 * P.proj.z / P.size.y;
+    let start = pv + n * max(d * texel_world * 1.5, 0.0015);
+    if -start.z <= P.proj.x * 0.5 {
+        textureStore(out_tex, q, vec4<f32>(0.0));
+        return;
     }
-    textureStore(out_tex, q, vec4<f32>(col, conf));
+    let inv0 = 1.0 / -start.z;
+    let s0 = view_to_texel(start);
+    let alpha = rough * rough;
+    let frame_offset = 5.588238 * P.frame.x;
+    let noise_p = qf + vec2<f32>(frame_offset, frame_offset * 0.5625);
+    let rot = ign(noise_p) + ign(noise_p + vec2<f32>(17.0, 9.0)) * 0.6180339887;
+    // Mirror-like surfaces always trace one deterministic ray; rough surfaces
+    // trace the requested number of visible-normal samples with a rotated R2
+    // sequence and average them by confidence.
+    let mirror = alpha < 0.005;
+    let samples = select(clamp(u32(P.surface.w + 0.5), 1u, 4u), 1u, mirror);
+    var col_sum = vec3<f32>(0.0);
+    var conf_sum = 0.0;
+    for (var si = 0u; si < samples; si++) {
+        var dir = reflect(-view_dir, n);
+        var jitter = 0.5;
+        if !mirror {
+            let u1 = fract(rot + f32(si) * 0.6180339887);
+            let u2 = fract(rot * 1.3247179572 + f32(si) * 0.7548776662 + 0.5);
+            dir = reflection_direction(view_dir, n, alpha, u1, u2);
+            jitter = fract(ign(noise_p + vec2<f32>(f32(si) * 41.0, f32(si) * 13.0)));
+        }
+        // Rays this close to the view direction have zero confidence.
+        if dot(dir, view_dir) >= 0.97 {
+            continue;
+        }
+        let r = trace_ray(pv, view_dir, dir, rough, jitter, start, s0, inv0, P.proj.x,
+            depth_scale, dmax, full_scale, full_max);
+        col_sum += r.rgb * r.a;
+        conf_sum += r.a;
+    }
+    let conf = conf_sum / f32(samples);
+    let rgb = select(vec3<f32>(0.0), col_sum / max(conf_sum, 1e-5), conf_sum > 1e-5);
+    textureStore(out_tex, q, vec4<f32>(rgb, conf));
 }

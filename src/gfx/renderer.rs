@@ -425,6 +425,7 @@ impl Renderer {
             path_trace: None,
             atmosphere: None,
             fog: None,
+            god_rays: None,
             clouds: None,
             rt_scene: None,
             sky_cpu: Default::default(),
@@ -1122,6 +1123,7 @@ impl Renderer {
         self.indirect = None;
         self.reflection = None;
         self.path_trace = None;
+        self.god_rays = None;
         self.linear_depth = None;
         self.screen_generation += 1;
     }
@@ -1176,6 +1178,10 @@ impl Renderer {
         let indirect_half = settings.indirect_quality.half_res;
         let want_reflection = self.targets_ready && !pt_active && settings.reflections.is_some();
         let reflection_half = settings.reflections.is_some_and(|r| r.half_res);
+        // God rays work at their own resolution but read the full-resolution
+        // linear depth for exact surface distances.
+        let god_settings = settings.god_rays;
+        let want_god_rays = self.targets_ready && god_settings.is_some();
         // The view clouds read the depth per pixel, so they need it at full resolution.
         let want_clouds = self.targets_ready && settings.clouds.is_some();
         // Real-time path tracing reads the depth at its working resolution,
@@ -1186,12 +1192,17 @@ impl Renderer {
         });
         // The depth is built at the finer resolution of the passes that run.
         let depth_half = !want_clouds
+            && !want_god_rays
             && (!want_indirect || indirect_half)
             && (!want_reflection || reflection_half)
             && (!pt_realtime || pt_depth_half)
             && !pt_reference;
-        let want_depth =
-            want_indirect || want_reflection || want_clouds || pt_realtime || pt_reference;
+        let want_depth = want_indirect
+            || want_reflection
+            || want_god_rays
+            || want_clouds
+            || pt_realtime
+            || pt_reference;
 
         let mut changed = false;
         if self
@@ -1208,6 +1219,20 @@ impl Renderer {
             .is_some_and(|chain| !want_reflection || chain.half_res() != reflection_half)
         {
             self.reflection = None;
+            changed = true;
+        }
+        // Only the mode and working resolution force a rebuild; the other
+        // controls are uploaded every frame.
+        if self.god_rays.as_ref().is_some_and(|chain| {
+            let Some(settings) = god_settings else {
+                return true;
+            };
+            let settings = settings.sanitised();
+            !want_god_rays
+                || chain.built_for().mode != settings.mode
+                || chain.built_for().resolution != settings.resolution
+        }) {
+            self.god_rays = None;
             changed = true;
         }
         let mut depth_rebuilt = false;
@@ -1248,6 +1273,9 @@ impl Renderer {
             if let Some(pt) = &mut self.path_trace {
                 pt.invalidate_history();
             }
+            if let Some(chain) = &mut self.god_rays {
+                chain.invalidate_history();
+            }
         }
         if want_indirect && self.indirect.is_none() {
             self.indirect = Some(super::indirect::Indirect::new(
@@ -1271,6 +1299,17 @@ impl Renderer {
                 self.render_size,
                 pt_working.expect("path tracing working size"),
                 pt_reference,
+            ));
+            changed = true;
+        }
+        if want_god_rays
+            && self.god_rays.is_none()
+            && let Some(settings) = god_settings
+        {
+            self.god_rays = Some(super::god_rays::GodRays::new(
+                &self.ctx,
+                &settings,
+                self.render_size,
             ));
             changed = true;
         }

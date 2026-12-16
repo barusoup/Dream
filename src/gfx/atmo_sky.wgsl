@@ -57,14 +57,19 @@ fn fs_main(in: SkyVsOut) -> SkyFsOut {
     var radiance = atmo_sky_view_radiance(atmo, skyview, lut_sampler, sdir, sun) * haze
         + atmo_night(atmo);
     if atmo.camera.y > 0.5 {
-        let ang = acos(clamp(dot(dir, sun), -1.0, 1.0));
         let rad = atmo.camera.z;
-        if ang < rad {
-            let x = ang / rad;
-            let limb = 1.0 - 0.6 * (1.0 - sqrt(max(1.0 - x * x, 0.0)));
-            let t = atmo_transmittance(atmo, tlut, lut_sampler, atmo.camera.x, sun.y);
-            let disk = atmo.sun_irradiance.rgb * t * limb / (ATMO_PI * rad * rad);
-            radiance += min(disk, vec3<f32>(ATMO_SUN_DISK_MAX));
+        // Test the small sun disc by cosine first so only disk pixels compute
+        // the angle and transmittance; each sky pixel used to call acos.
+        let cos_sun = dot(dir, sun);
+        if rad > 0.0 && cos_sun >= cos(rad) {
+            let ang = acos(clamp(cos_sun, -1.0, 1.0));
+            if ang < rad {
+                let x = ang / rad;
+                let limb = 1.0 - 0.6 * (1.0 - sqrt(max(1.0 - x * x, 0.0)));
+                let t = atmo_transmittance(atmo, tlut, lut_sampler, atmo.camera.x, sun.y);
+                let disk = atmo.sun_irradiance.rgb * t * limb / (ATMO_PI * rad * rad);
+                radiance += min(disk, vec3<f32>(ATMO_SUN_DISK_MAX));
+            }
         }
     }
     // Motion of a point at infinity under camera rotation only.

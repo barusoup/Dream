@@ -2,8 +2,7 @@
 // extinction (a, per metre) per froxel, with temporal reprojection of the
 // previous volume. Prepended with fog_common.wgsl at load. Dispatch:
 // (width / 8, height / 8, slices). This is the volumes variant of
-// fog_inject.wgsl; the plain pass keeps its original shader so fog without
-// volumes compiles and runs exactly as before. Volume parameters ride in
+// fog_inject.wgsl; both share fog_common.wgsl. Volume parameters ride in
 // otherwise-unused FogParams components: range.z volume count, sun_color.w
 // local-light scatter multiplier, tan_fov.w slice exponent, cam_pos.w time.
 
@@ -68,9 +67,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
     let k = f32(gid.z);
     let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(f32(width), f32(height));
     let ndc = uv * 2.0 - vec2<f32>(1.0);
-
-    // World position of a froxel at slice coordinate s (view-depth z).
-    let world = fog_world_at(fog, ndc, fog_slice_depth_x(k + fog.light.w, near, dist, n, exponent));
+    let cam = fog.cam_pos.xyz;
+    // World-space ray per unit of view depth for this froxel column. Every
+    // slice lies on the same ray, so one matrix multiply serves the current
+    // slice, local-light depth and temporal reprojection, and the ray's
+    // direction is shared by all of them.
+    let ray_world = (fog.cam_to_world * vec4<f32>(ndc.x * fog.tan_fov.x, ndc.y * fog.tan_fov.y, -1.0, 0.0)).xyz;
+    let log_ratio = log2(dist / near);
+    let slice_z = fog_slice_depth_log(k + fog.light.w, near, n, log_ratio, exponent);
+    let world = cam + ray_world * slice_z;
     let density = fog_density(fog, world);
 
     // Local fog volumes covering this froxel. The density terms need no
@@ -86,7 +91,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
     let volume_count = u32(fog.range.z + 0.5);
     if volume_count > 0u {
         let cell = vec2<i32>(gid.xy) - vec2<i32>(lid.xy);
-        let wg = fog_workgroup_aabb(fog, cell, k, near, dist, n, exponent);
+        let wg = fog_workgroup_aabb(fog, cell, k, near, n, log_ratio, exponent);
         let wg_min = wg[0];
         let wg_max = wg[1];
         for (var i = 0u; i < volume_count; i++) {
@@ -107,10 +112,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
     var value = vec4<f32>(0.0);
     let total_density = density + vol_density;
     if total_density > 1e-7 {
-        let cam = fog.cam_pos.xyz;
-        let dir = normalize(world - cam);
+        let dir = ray_world * inverseSqrt(max(dot(ray_world, ray_world), 1e-20));
         let cos_sd = dot(dir, fog.sun_dir.xyz);
-        let vis = fog_shadow(lf, shadow_map, shadow_cmp, world)
+        let vis = fog_shadow(lf, shadow_map, shadow_cmp, cam, world)
             * fog_cloud_visibility(lf, cloud_shadow_map, lin, world);
         let sun_term = fog.sun_color.rgb * vis * fog_hg(cos_sd, fog.scatter.w) * fog.light.y;
         let ambient = fog.ambient.rgb * fog.light.x;
@@ -122,8 +126,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
         var local = vec3<f32>(0.0);
         if lf.clusters.x > 0.5 {
             let frag = uv * lf.screen.xy;
-            let view_depth = fog_slice_depth_x(k + fog.light.w, near, dist, n, exponent);
-            let cid = fog_cluster_index(lf, frag, view_depth);
+            let cid = fog_cluster_index(lf, frag, slice_z);
             let offset = fog_clusters.data[cid * 2u];
             let count = fog_clusters.data[cid * 2u + 1u];
             for (var i = 0u; i < count; i++) {
@@ -137,7 +140,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
                 let l = to_light / d;
                 let dc = max(d, rec.color.w);
                 let x = clamp(dc / range, 0.0, 1.0);
-                let win = 1.0 - pow(x, 4.0);
+                let x2 = x * x;
+                let win = 1.0 - x2 * x2;
                 let falloff = win * win / (dc * dc + 1e-4);
                 var spot = 1.0;
                 if rec.dir_cos.w > -1.0 {
@@ -163,11 +167,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
 
     // Reproject the unjittered centre of this froxel into the previous volume.
     if fog.wind.w > 0.0 && fog.range.w < 0.5 {
-        let centre = fog_world_at(fog, ndc, fog_slice_depth_x(k + 0.5, near, dist, n, exponent));
+        let centre_z = fog_slice_depth_log(k + 0.5, near, n, log_ratio, exponent);
+        let centre = cam + ray_world * centre_z;
         let prev = fog.prev_view_proj * vec4<f32>(centre, 1.0);
         if prev.w > near && prev.w < dist {
             let uvp = prev.xy / prev.w * 0.5 + vec2<f32>(0.5);
-            let sp = fog_depth_to_slice_x(prev.w, near, dist, n, exponent);
+            let r = log2(max(prev.w, near) / near) / log_ratio;
+            var sp = n * r;
+            if exponent != 1.0 {
+                sp = n * pow(max(r, 0.0), 1.0 / exponent);
+            }
             if uvp.x >= 0.0 && uvp.x <= 1.0 && uvp.y >= 0.0 && uvp.y <= 1.0 {
                 // Injected texels are centred on their slice: texel k sits at s = k + 0.5.
                 let hist = textureSampleLevel(history, lin, vec3<f32>(uvp, sp / n), 0.0);
@@ -232,12 +241,12 @@ fn fog_volume_shape_density(rec: FogVolumeRecord, world: vec3<f32>, time: f32) -
 // at the slice's near and far depth bounds. Every thread computes the same
 // box, so no workgroup reduction is needed. `cell` is the workgroup's first
 // froxel (global id minus local id). Returns (min, max).
-fn fog_workgroup_aabb(p: FogParams, cell: vec2<i32>, k: f32, near: f32, dist: f32, n: f32, exponent: f32) -> array<vec3<f32>, 2> {
+fn fog_workgroup_aabb(p: FogParams, cell: vec2<i32>, k: f32, near: f32, n: f32, log_ratio: f32, exponent: f32) -> array<vec3<f32>, 2> {
     let grid = vec2<f32>(p.grid.xy);
     let lo = clamp(vec2<f32>(cell) / grid, vec2<f32>(0.0), vec2<f32>(1.0));
     let hi = clamp(vec2<f32>(cell + vec2<i32>(8)) / grid, vec2<f32>(0.0), vec2<f32>(1.0));
-    let z0 = fog_slice_depth_x(k, near, dist, n, exponent);
-    let z1 = fog_slice_depth_x(k + 1.0, near, dist, n, exponent);
+    let z0 = fog_slice_depth_log(k, near, n, log_ratio, exponent);
+    let z1 = fog_slice_depth_log(k + 1.0, near, n, log_ratio, exponent);
     var mn = vec3<f32>(1e30);
     var mx = vec3<f32>(-1e30);
     for (var ix = 0u; ix < 2u; ix++) {
@@ -277,23 +286,13 @@ fn fog_world_at(p: FogParams, ndc: vec2<f32>, z: f32) -> vec3<f32> {
 }
 
 // Slice mapping with the distribution exponent (see `slice_depth` in
-// gfx/fog.rs); the plain passes keep the exponential forms in
-// fog_common.wgsl. Exponent 1 is the exponential mapping (taken exactly,
-// without the pow).
-fn fog_slice_depth_x(s: f32, near: f32, dist: f32, n: f32, exponent: f32) -> f32 {
+// gfx/fog.rs) and the frame's precomputed log2(dist / near). Exponent 1 is
+// the exponential mapping (taken exactly, without the pow).
+fn fog_slice_depth_log(s: f32, near: f32, n: f32, log_ratio: f32, exponent: f32) -> f32 {
     let t = s / n;
     var p = t;
     if exponent != 1.0 {
         p = pow(t, exponent);
     }
-    return near * exp2(log2(dist / near) * p);
-}
-
-fn fog_depth_to_slice_x(z: f32, near: f32, dist: f32, n: f32, exponent: f32) -> f32 {
-    let r = log2(max(z, near) / near) / log2(dist / near);
-    var p = r;
-    if exponent != 1.0 {
-        p = pow(max(r, 0.0), 1.0 / exponent);
-    }
-    return n * p;
+    return near * exp2(log_ratio * p);
 }

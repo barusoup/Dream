@@ -132,6 +132,16 @@ impl Renderer {
                 depth.record(cmd, frame, self.targets.depth.view, &params);
             }
 
+            // --- Shared linear depth views for the sky block, god rays, and the
+            // screen-space chains below. ---
+            let depth_size = self.linear_depth.as_ref().map_or(render_size, |d| d.size());
+            let depth_views = self.linear_depth.as_ref().and_then(|depth| {
+                Some(DepthViews {
+                    now: depth.now()?,
+                    prev: depth.prev(),
+                })
+            });
+
             // --- Physically based sky, then the per-pixel view clouds, then volumetric
             // fog: over the scene's empty pixels and through its geometry, before the
             // chains below read it ---
@@ -149,6 +159,48 @@ impl Renderer {
                     reset,
                     cloud_shadow.map(|shadow| shadow.view),
                 );
+
+                // --- God rays, additive over sky, fog and opaque geometry,
+                // before the transparent pass composites over them ---
+                self.pass_timer.mark(&device, cmd, frame, "god rays");
+                if let (Some(views), Some(god), Some(god_settings)) = (
+                    depth_views,
+                    self.god_rays.as_mut(),
+                    self.render_settings.god_rays.as_ref(),
+                ) {
+                    let god_frame = super::super::god_rays::GodRayFrame {
+                        settings: god_settings,
+                        view: camera.view(),
+                        view_projection: camera.view_projection(),
+                        cam_pos: camera.position,
+                        near,
+                        far,
+                        fov_y: camera.fov_y(),
+                        aspect: camera.aspect(),
+                        full: render_size,
+                        depth: depth_size,
+                        sun_dir: glam::Vec3::from_slice(&request.env.sun_direction[..3]),
+                        sun_color: glam::Vec3::from_slice(&request.env.sun_color[..3]),
+                        frame: self.frame_id,
+                        reset,
+                    };
+                    let shadow_view = if self.render_settings.shadows.is_some() {
+                        self.shadows.as_ref().map(|map| map.image.view)
+                    } else {
+                        None
+                    };
+                    let targets = super::super::god_rays::GodRayTargets {
+                        colour: self.targets.color.view,
+                        depth: views,
+                        velocity: self.targets.velocity.view,
+                        shadow: shadow_view,
+                        cloud_shadow: cloud_shadow.map(|shadow| shadow.view),
+                        region: (scene_viewport, scene_scissor),
+                    };
+                    god.record(&device, cmd, frame, &god_frame, &targets, &mut |label| {
+                        self.pass_timer.mark(&device, cmd, frame, label);
+                    });
+                }
             }
 
             self.pass_timer.mark(&device, cmd, frame, "transparent");
@@ -224,13 +276,6 @@ impl Renderer {
             self.pass_timer.mark(&device, cmd, frame, "AO and GI");
 
             // --- Screen-space AO/GI and reflections (read by frame N+1) ---
-            let depth_size = self.linear_depth.as_ref().map_or(render_size, |d| d.size());
-            let depth_views = self.linear_depth.as_ref().and_then(|depth| {
-                Some(DepthViews {
-                    now: depth.now()?,
-                    prev: depth.prev(),
-                })
-            });
             if let (Some(views), Some(chain)) = (depth_views, self.indirect.as_mut()) {
                 let mut inputs = IndirectInputs {
                     colour: self.targets.color.view,

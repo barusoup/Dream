@@ -43,11 +43,18 @@ fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-// Blackman-Harris window over [-RECON_RADIUS, RECON_RADIUS] texels.
+// Blackman-Harris window over [-RECON_RADIUS, RECON_RADIUS] texels. The
+// second and third harmonics follow from cos(a) alone (Chebyshev: cos(2a) =
+// 2 cos^2(a) - 1, cos(3a) = cos(a)(4 cos^2(a) - 3)), so one cosine replaces the
+// three per evaluation; the window is evaluated six times per pixel instead of
+// eighteen times.
 fn recon_weight(d: f32) -> f32 {
     let t = clamp(d / (2.0 * RECON_RADIUS) + 0.5, 0.0, 1.0);
     let a = 6.283185307 * t;
-    return 0.35875 - 0.48829 * cos(a) + 0.14128 * cos(2.0 * a) - 0.01168 * cos(3.0 * a);
+    let c = cos(a);
+    let c2 = 2.0 * c * c - 1.0;
+    let c3 = c * (4.0 * c * c - 3.0);
+    return 0.35875 - 0.48829 * c + 0.14128 * c2 - 0.01168 * c3;
 }
 
 // Move q toward the box centre just far enough to lie inside the box. The
@@ -110,20 +117,32 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let jitter = vec2<f32>(taa.jitter.x, taa.jitter.y);
 
     // 1. Dilate motion: the velocity of the nearest-depth texel in a 5-tap cross.
+    // Unrolled so the tap order and strict comparison match the loop exactly.
     var nearest = px;
-    var nearest_depth = 2.0;
-    for (var i = 0u; i < 5u; i++) {
-        var o = vec2<i32>(0);
-        if i == 1u { o = vec2<i32>(1, 0); }
-        if i == 2u { o = vec2<i32>(-1, 0); }
-        if i == 3u { o = vec2<i32>(0, 1); }
-        if i == 4u { o = vec2<i32>(0, -1); }
-        let q = clamp(px + o, vec2<i32>(0), max_px);
-        let d = textureLoad(scene_depth, q, 0);
-        if d < nearest_depth {
-            nearest_depth = d;
-            nearest = q;
-        }
+    var nearest_depth = textureLoad(scene_depth, px, 0);
+    let right = clamp(px + vec2<i32>(1, 0), vec2<i32>(0), max_px);
+    let right_d = textureLoad(scene_depth, right, 0);
+    if right_d < nearest_depth {
+        nearest_depth = right_d;
+        nearest = right;
+    }
+    let left = clamp(px - vec2<i32>(1, 0), vec2<i32>(0), max_px);
+    let left_d = textureLoad(scene_depth, left, 0);
+    if left_d < nearest_depth {
+        nearest_depth = left_d;
+        nearest = left;
+    }
+    let up = clamp(px + vec2<i32>(0, 1), vec2<i32>(0), max_px);
+    let up_d = textureLoad(scene_depth, up, 0);
+    if up_d < nearest_depth {
+        nearest_depth = up_d;
+        nearest = up;
+    }
+    let down = clamp(px - vec2<i32>(0, 1), vec2<i32>(0), max_px);
+    let down_d = textureLoad(scene_depth, down, 0);
+    if down_d < nearest_depth {
+        nearest_depth = down_d;
+        nearest = down;
     }
     let velocity = textureLoad(scene_velocity, nearest, 0).xy * VELOCITY_TO_TEXTURE;
 
@@ -137,7 +156,15 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inside = all(hist_uv >= vec2<f32>(0.0)) && all(hist_uv <= vec2<f32>(1.0));
 
     // 3. Current 3x3: Blackman-Harris reconstruction at the pixel centre, and
-    // the neighbourhood statistics in YCoCg.
+    // the neighbourhood statistics in YCoCg. The window is separable and the
+    // loop offsets are only -1, 0 and 1, so precompute the three x and three y
+    // weights once per pixel instead of evaluating the window for every tap.
+    let wxm1 = recon_weight(jitter.x - 1.0);
+    let wx0 = recon_weight(jitter.x);
+    let wx1 = recon_weight(jitter.x + 1.0);
+    let wym1 = recon_weight(jitter.y - 1.0);
+    let wy0 = recon_weight(jitter.y);
+    let wy1 = recon_weight(jitter.y + 1.0);
     var recon_sum = vec3<f32>(0.0);
     var recon_total = 0.0;
     var box_min = vec3<f32>(1e30);
@@ -145,12 +172,13 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     var mean = vec3<f32>(0.0);
     var moment = vec3<f32>(0.0);
     for (var dy = -1; dy <= 1; dy++) {
+        let wy = select(select(wy0, wy1, dy == 1), wym1, dy == -1);
         for (var dx = -1; dx <= 1; dx++) {
             let q = clamp(px + vec2<i32>(dx, dy), vec2<i32>(0), max_px);
             let c = textureLoad(scene_color, q, 0).rgb;
             // The texel's sample sits at (dx, dy) + jitter from the pixel centre.
-            let d = vec2<f32>(f32(dx), f32(dy)) + jitter;
-            let w = recon_weight(d.x) * recon_weight(d.y);
+            let wx = select(select(wx0, wx1, dx == 1), wxm1, dx == -1);
+            let w = wx * wy;
             recon_sum += c * w;
             recon_total += w;
             let ycc = rgb_to_ycocg(c);

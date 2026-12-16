@@ -2,7 +2,7 @@
 // accumulated result with this frame's velocity, rejects history whose stored
 // depth disagrees with the current surface, and blends in the current frame.
 
-// Mirror of `IndirectParams` (176 bytes); see `indirect_horizon.wgsl`.
+// Mirror of `IndirectParams` (336 bytes); see `indirect_horizon.wgsl`.
 struct IndirectParams {
     size: vec4<f32>,
     full: vec4<f32>,
@@ -26,15 +26,6 @@ struct IndirectParams {
 
 const SKY_DEPTH: f32 = 65000.0;
 
-// Linear depth of working texel q: the shared depth texel at its top-left
-// (`march.zw` is depth texels per working texel). Clamped to the chain's edges.
-fn depth_at(q: vec2<i32>) -> f32 {
-    let wq = clamp(q, vec2<i32>(0), vec2<i32>(P.size.xy) - vec2<i32>(1));
-    let dmax = vec2<i32>(round(P.size.xy * P.march.zw)) - vec2<i32>(1);
-    let dq = clamp(vec2<i32>(vec2<f32>(wq) * P.march.zw), vec2<i32>(0), dmax);
-    return textureLoad(depth_now, dq, 0).r;
-}
-
 @compute @workgroup_size(8, 8)
 fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     if f32(gid.x) >= P.size.x || f32(gid.y) >= P.size.y {
@@ -42,27 +33,35 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let q = vec2<i32>(gid.xy);
     let max_q = vec2<i32>(P.size.xy) - vec2<i32>(1);
+    let march_xy = P.march.zw;
+    let depth_size = P.size.xy * march_xy;
+    let dmax = vec2<i32>(round(depth_size)) - vec2<i32>(1);
     let cur = textureLoad(current, q, 0);
-    let dc = depth_at(q);
+    // q is inside [0, max_q], so the lower depth clamp is unnecessary.
+    let dq0 = min(vec2<i32>(vec2<f32>(q) * march_xy), dmax);
+    let dc = textureLoad(depth_now, dq0, 0).r;
     if dc >= SKY_DEPTH * 0.5 {
         textureStore(out_tex, q, cur);
         return;
     }
 
-    let scale = vec2<i32>(round(P.full.xy / P.size.xy));
     let full_max = vec2<i32>(P.full.xy) - vec2<i32>(1);
-    let vel = textureLoad(velocity, min(q * scale, full_max), 0).xy;
     let uv = (vec2<f32>(q) + vec2<f32>(0.5)) * P.size.zw;
+    // The full-resolution texel at the working texel's centre.
+    let fq = clamp(vec2<i32>(floor(uv * P.full.xy)), vec2<i32>(0), full_max);
+    let vel = textureLoad(velocity, fq, 0).xy;
     let prev_uv = uv + vel;
 
     // Weight of the current frame: 1 starts a fresh history.
     var weight = 1.0;
     if P.march.y < 0.5 && all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv <= vec2<f32>(1.0)) {
-        let dmax = vec2<i32>(round(P.size.xy * P.march.zw)) - vec2<i32>(1);
-        let pq = clamp(vec2<i32>(floor(prev_uv * P.size.xy * P.march.zw)), vec2<i32>(0), dmax);
+        let pq = clamp(vec2<i32>(floor(prev_uv * depth_size)), vec2<i32>(0), dmax);
         let dp = textureLoad(depth_prev, pq, 0).r;
-        if dp < SKY_DEPTH * 0.5 && abs(dp - dc) <= P.temporal.y * dc {
+        if dp < SKY_DEPTH * 0.5 && abs(dp - dc) <= P.temporal.y * dc + 0.02 {
             weight = P.temporal.x;
+            // Fast screen motion: weight the fresh frame more so trails stay short.
+            let motion_texels = length(vel * P.size.xy);
+            weight = max(weight, clamp(motion_texels * 0.0625, 0.0, 0.6));
         }
     }
     // A fresh history is never read: an uninitialised image may hold NaN.
@@ -70,12 +69,17 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out_tex, q, cur);
         return;
     }
+    // The centre is `cur` itself (already loaded and on the finite-depth side).
     var mn = cur;
     var mx = cur;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
             let nq = clamp(q + vec2<i32>(dx, dy), vec2<i32>(0), max_q);
-            let ds = depth_at(nq);
+            let dqn = min(vec2<i32>(vec2<f32>(nq) * march_xy), dmax);
+            let ds = textureLoad(depth_now, dqn, 0).r;
             if ds < SKY_DEPTH * 0.5 && abs(ds - dc) <= 0.2 * dc + 0.05 {
                 let s = textureLoad(current, nq, 0);
                 mn = min(mn, s);

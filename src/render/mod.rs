@@ -62,13 +62,22 @@
 //! The sun term traces toward the sun (averaged over
 //! [`RtShadowSettings::soft_samples`] directions in a cone of
 //! [`RtShadowSettings::sun_angular_radius_deg`] when soft), falling back to
-//! the cascade shadow beyond [`RtShadowSettings::sun_max_distance`]. Local
+//! the cascade shadow beyond [`RtShadowSettings::sun_max_distance`] only when
+//! a cascade map was rendered; with cascades skipped, RT sun shadows stay at
+//! full strength at every distance (they do not fade out). Disc directions
+//! below the surface horizon count as occluded instead of being traced, which
+//! avoids self-intersection speckle and softens terminator penumbrae. Local
 //! lights trace only the [`RtShadowSettings::max_local_shadow_rays`] lights
 //! with the largest unshadowed luminance contribution at the pixel among
 //! those whose record asks for shadows, skipping contributions below
 //! [`RtShadowSettings::local_min_contribution`]; soft local shadows sample
-//! the light's source radius. Soft patterns rotate with the frame index and
-//! integrate under temporal AA, like the cascade filter noise.
+//! the light's source radius with the same horizon check. Soft patterns rotate
+//! with the frame index and integrate under temporal AA, like the cascade
+//! filter noise. The raster cascade filter picks the cascade covering a point
+//! by camera view depth against each slice's far plane (`cascade_params.z`)
+//! instead of projecting every cascade, skips shadow lookups when strength is
+//! zero, and far cascades are staggered in every preset (cascade 2 every other
+//! frame, cascade 3 every fourth).
 //!
 //! Pipelines are built once per device: on a ray-tracing device the built-in
 //! PBR and impostor pipelines carry the ray-query lighting variant (set 3
@@ -82,10 +91,12 @@
 //! [`crate::gfx::Renderer::ray_tracing_scene_mut`] as usual.
 //!
 //! With [`RtShadowSettings::skip_cascades`] on (the default) and RT sun
-//! shadows tracing, the cascade passes are skipped unless volumetric fog is
-//! on, because fog samples the cascade map directly and does not trace. If
-//! no instances are registered the RT trace is gated off and the cascades
-//! (when configured) shadow the sun as before.
+//! shadows tracing, the cascade passes are skipped unless volumetric fog or
+//! god rays are on, because both sample the cascade map directly and do not
+//! trace. Even when the map is kept for them, `skip_cascades` keeps RT sun
+//! visibility at full strength at every distance (it does not fall back to the
+//! cascades). If no instances are registered the RT trace is gated off and the
+//! cascades (when configured) shadow the sun as before.
 //!
 //! Limitations: traced geometry is opaque, so alpha masks cast as solid
 //! triangles; occluders are limited to the
@@ -178,12 +189,12 @@
 //! 1. **Shadow cascades** ([`RenderSettings::shadows`]): the scene is drawn
 //!    depth-only once per cascade that updates this frame, with
 //!    [`crate::gfx::DrawCtx::pass`] returning [`crate::gfx::ScenePass::Shadow`].
-//!    Skipped when ray-traced sun shadows trace and fog does not need the map
-//!    (see the ray-traced shadows section).
+//!    Skipped when ray-traced sun shadows trace and neither fog nor god rays
+//!    need the map (see the ray-traced shadows section).
 //! 2. **Scene pass** ([`ScenePass::Main`](crate::gfx::ScenePass::Main)): opaque
 //!    and alpha-masked geometry is drawn into the scene colour, velocity and
 //!    surface attachments and the depth buffer. Alpha-blended geometry waits for
-//!    step 6.
+//!    step 8.
 //! 3. **Hi-Z** ([`RenderSettings::occlusion`]): the depth is reduced to a small
 //!    grid, read back a few frames later for [`crate::cull::OcclusionBuffer`].
 //! 4. **Sky** ([`RenderSettings::atmosphere`]): the physically based sky is drawn
@@ -200,30 +211,33 @@
 //!    the cloud layer is recorded, and lighting and fog read it.
 //! 6. **Fog** ([`RenderSettings::fog`]): volumetric in-scatter and transmittance
 //!    blended over the scene colour, using the depth buffer.
-//! 7. **Transparent pass** ([`ScenePass::Transparent`](crate::gfx::ScenePass::Transparent)):
-//!    alpha-blended geometry is composited over the sky and fog. It loads colour,
-//!    velocity, surface and depth, tests depth without writing it, and writes
-//!    colour only. Begun only when something draws in it. It runs after fog, so
-//!    blended surfaces are not fogged (see the limitations).
-//! 8. **AO and GI** ([`RenderSettings::ao`], [`RenderSettings::gi`],
+//! 7. **God rays** ([`RenderSettings::god_rays`]): screen-space or shadow-cascade
+//!    volumetric sun shafts, added over the sky, fog and opaque geometry; see
+//!    the god-rays section.
+//! 8. **Transparent pass** ([`ScenePass::Transparent`](crate::gfx::ScenePass::Transparent)):
+//!    alpha-blended geometry is composited over the sky, fog and god rays. It loads
+//!    colour, velocity, surface and depth, tests depth without writing it, and
+//!    writes colour only. Begun only when something draws in it. It runs after
+//!    fog, so blended surfaces are not fogged (see the limitations).
+//! 9. **AO and GI** ([`RenderSettings::ao`], [`RenderSettings::gi`],
 //!    [`RenderSettings::indirect_quality`]): a horizon march over the depth and
 //!    surface data, or a scene ray query when RT ambient is enabled.
-//! 9. **Reflections** ([`RenderSettings::reflections`]): a screen-space trace of
-//!    the current scene's lit colour, denoised over time and space.
-//!    RT reflections replace the screen trace with a scene ray query.
-//!    Steps 8-9 are skipped while path tracing is on ([`RenderSettings::path_tracing`]),
-//!    which replaces both; in reference mode it also replaces step 11's
-//!    source image (see the path-tracing section).
-//! 10. **Anti-aliasing**: native TAA ([`RenderSettings::taa`]) or FSR 3.1
+//! 10. **Reflections** ([`RenderSettings::reflections`]): a screen-space trace of
+//!     the current scene's lit colour, denoised over time and space.
+//!     RT reflections replace the screen trace with a scene ray query.
+//!     Steps 9-10 are skipped while path tracing is on ([`RenderSettings::path_tracing`]),
+//!     which replaces both; in reference mode it also replaces step 12's
+//!     source image (see the path-tracing section).
+//! 11. **Anti-aliasing**: native TAA ([`RenderSettings::taa`]) or FSR 3.1
 //!     upscaling, chosen by [`crate::settings::AaMode`].
-//! 11. **Tone curve and blit** ([`RenderSettings::tonemap`],
+//! 12. **Tone curve and blit** ([`RenderSettings::tonemap`],
 //!     [`RenderSettings::exposure`], [`RenderSettings::dither`]) to the
 //!     swapchain.
-//! 12. **UI**: the [`crate::ui`] frame is drawn last, on top.
+//! 13. **UI**: the [`crate::ui`] frame is drawn last, on top.
 //!
 //! Linear depth is recorded at the start of the post work, before the sky and
 //! the clouds, because the view clouds read it per pixel. It is full resolution
-//! whenever the clouds are on.
+//! whenever the clouds or god rays are on.
 //!
 //! The order is deliberate. Transparent draws must sit over the sky and fog,
 //! so they come after both. They must not touch the surface and velocity data
@@ -587,6 +601,37 @@
 //! records and cluster indices reach shaders at set 3 bindings 11 and 12
 //! (see the binding table on [`crate::lighting::Lighting`]).
 //!
+//! # God rays
+//!
+//! [`RenderSettings::god_rays`] enables sun shafts with two modes, both off in
+//! every preset and allocated only while set. [`GodRaySettings`] exposes the
+//! artistic controls: `intensity` and `color` tint the added light (the sun
+//! colour is multiplied in), `density` sets shaft opacity or extinction,
+//! `anisotropy` sets the Henyey-Greenstein phase (positive values brighten the
+//! shafts when looking toward the sun), `occlusion` blends the sun shadow
+//! toward lit, `sun_size` widens the shaft penumbra, `steps` sets the sample
+//! count and `resolution` picks full, half or quarter working size.
+//!
+//! - [`GodRayMode::ScreenSpace`] builds a sun-visibility mask from the depth,
+//!   cascade shadow map and cloud shadow map (sky is open; surfaces carry their
+//!   shadowed visibility, dimmed), then radially blurs it toward the sun's
+//!   screen position with a depth test that keeps light behind a near receiver
+//!   from bleeding onto it. `decay` sets the radial falloff per step. No
+//!   atmosphere or fog is needed, and the shafts fade out as the sun leaves the
+//!   screen.
+//! - [`GodRayMode::Volumetric`] marches each view ray from the camera to the
+//!   scene surface (or `max_distance`) through the cascade shadow map and cloud
+//!   shadow map, with extinction `density` (1/m), height falloff
+//!   `height_falloff` above `base_height`, phase `anisotropy` and `steps`
+//!   slices. A temporal pass reprojects the previous frame's shafts with the
+//!   surface velocity (weight `history_weight`), depth-checked and clamped to
+//!   the current neighbourhood. It handles the sun off screen and real depth
+//!   occlusion between objects, and normally runs together with fog.
+//!
+//! Both modes add their result with a fullscreen blend after the sky and fog and
+//! before the transparent pass, so alpha-blended surfaces draw over the shafts.
+//! Turning god rays on makes the shared linear depth run at full resolution.
+//!
 //! # Volumetric fog and fog volumes
 //!
 //! The fog ([`FogSettings`]) is a view-aligned froxel volume: an inject pass
@@ -653,7 +698,22 @@
 //! - The default screen-space AO, GI and reflections only see what is on screen. Off-screen
 //!   geometry neither occludes nor bounces light. GI has no off-screen bounce.
 //!   Where a reflection ray leaves the screen or misses, the result falls back
-//!   to the sky environment map (or the gradient with no atmosphere).
+//!   to the sky environment map (or the gradient with no atmosphere). The
+//!   horizon march sums the cosine-lobe sector weights in closed form and
+//!   samples only set bits; the reference AO check stays within its tolerance.
+//!   Screen-space reflections trace one deterministic mirror ray below GGX
+//!   alpha 0.005 (roughness 0.0707) and `samples` visible-normal GGX rays
+//!   above it, march uniformly in
+//!   screen space with sub-texel binary refinement, then apply a variance-
+//!   and motion-aware temporal filter and a roughness-aware spatial filter.
+//!   Thin geometry between coarse steps can still be missed.
+//! - God rays need the cascade shadow map for shadowed shafts: with shadows off
+//!   they show only the cloud-shadowed mask (screen space) or unshadowed
+//!   in-scatter (volumetric). Volumetric mode is temporally reprojected with
+//!   the surface velocity, so fast motion raises the fresh-frame weight and
+//!   can show short-lived bits of noise; it does not scatter from local lights.
+//!   Screen-space mode fades out when the sun is off screen and cannot show
+//!   depth-correct occlusion beyond its depth test.
 //! - The feedback is one frame late (see above).
 //! - Impostors receive sun shadows but their cards do not cast them.
 //!   [`crate::world::World`] draws a mesh level in shadow passes instead, and
@@ -738,9 +798,10 @@ pub(crate) use fog::FogVolumeRecord;
 pub use fog::{FogResolution, FogSettings, FogVolume, FogVolumeShape, MAX_FOG_VOLUMES};
 pub use frame_gen::{FrameGenSettings, FrameGenStats, FramePacing};
 pub use settings::{
-    AoSettings, GiSettings, IndirectQuality, OcclusionSettings, PathTracingMode,
-    PathTracingSettings, RayTracingSettings, ReflectionSettings, RenderSettings, RtShadowSettings,
-    ShadowFilter, ShadowSettings, TaaSettings, Tonemap,
+    AoSettings, GiSettings, GodRayMode, GodRayResolution, GodRaySettings, IndirectQuality,
+    OcclusionSettings, PathTracingMode, PathTracingSettings, RayTracingSettings,
+    ReflectionSettings, RenderSettings, RtShadowSettings, ShadowFilter, ShadowSettings,
+    TaaSettings, Tonemap,
 };
 #[cfg(not(target_os = "macos"))]
 pub(crate) use shadows::{CascadeFit, fit_cascades};

@@ -25,6 +25,9 @@ pub(crate) struct CascadeFit {
     pub depth_range: f32,
     /// Bounding-sphere radius of the cascade's frustum slice, in metres.
     pub radius: f32,
+    /// Camera view depth of the slice's far plane, in metres: the shader picks
+    /// the cascade covering a point by this instead of projecting all of them.
+    pub view_far: f32,
 }
 
 /// `count + 1` view-space distances from `near` to `far`, practical split
@@ -69,7 +72,9 @@ pub(crate) fn fit_cascades(
     (0..count as usize)
         .map(|i| {
             let corners = frustum.slice_corners(splits[i], splits[i + 1]);
-            fit_slice(&corners, sun, settings.resolution, settings.caster_distance)
+            let mut fit = fit_slice(&corners, sun, settings.resolution, settings.caster_distance);
+            fit.view_far = splits[i + 1];
+            fit
         })
         .collect()
 }
@@ -166,6 +171,7 @@ pub(crate) fn fit_slice(
         texel_size: texel,
         depth_range: depth,
         radius,
+        view_far: 0.0,
     }
 }
 

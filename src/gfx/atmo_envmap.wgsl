@@ -23,14 +23,6 @@ struct EnvMapParams {
 // Width of the blend from the horizon sky into the ground, radians (3 degrees).
 const ENV_HORIZON_BLEND: f32 = 0.05235988;
 
-// Direction (unit, y up) of a map uv: the inverse of the lighting's `sky_env_uv`.
-fn atmo_env_dir(uv: vec2<f32>) -> vec3<f32> {
-    let phi = (uv.x - 0.5) * 2.0 * ATMO_PI;
-    let theta = uv.y * ATMO_PI;
-    let st = sin(theta);
-    return vec3<f32>(st * cos(phi), cos(theta), st * sin(phi));
-}
-
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let size = textureDimensions(out_map);
@@ -38,7 +30,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(size);
-    let dir = atmo_env_dir(uv);
+    let phi = (uv.x - 0.5) * 2.0 * ATMO_PI;
+    let theta = uv.y * ATMO_PI;
+    let st = sin(theta);
+    let dir = vec3<f32>(st * cos(phi), cos(theta), st * sin(phi));
     let sun = atmo.sun_dir.xyz;
     var c: vec3<f32>;
     if dir.y >= 0.0 {
@@ -48,16 +43,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     } else {
         // The horizon sky of this azimuth, from the same LUT the sky pass uses.
-        let hd = vec3<f32>(dir.x, 0.0, dir.z);
-        let hl = length(hd);
-        var az = vec3<f32>(1.0, 0.0, 0.0);
-        if hl > 1e-6 {
-            az = hd / hl;
-        }
+        // `st` is positive below the horizon, so the azimuth is (cos phi, sin phi)
+        // and the angle below the horizon is theta - pi/2; both avoid a second
+        // normalize and an asin per texel.
+        let azimuth = vec3<f32>(cos(phi), 0.0, sin(phi));
         let horizon = atmo_sky_view_radiance(atmo, skyview, lut_sampler,
-            normalize(vec3<f32>(az.x, 0.0005, az.z)), sun) + atmo_night(atmo);
-        let below = asin(clamp(-dir.y, 0.0, 1.0));
-        c = mix(horizon, env.ground.rgb, smoothstep(0.0, ENV_HORIZON_BLEND, below));
+            normalize(vec3<f32>(azimuth.x, 0.0005, azimuth.z)), sun) + atmo_night(atmo);
+        let below = theta - 0.5 * ATMO_PI;
+        c = mix(horizon, env.ground.rgb, smoothstep(0.0, ENV_HORIZON_BLEND, clamp(below, 0.0, 1.0)));
     }
     textureStore(out_map, gid.xy, vec4<f32>(c, 1.0));
 }

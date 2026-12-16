@@ -5,7 +5,10 @@
 //!
 //! 1. **Horizon** marches the depth, normals and lit colour of frame N and
 //!    writes indirect radiance (rgb) and ambient visibility (a). The method is
-//!    the visibility bitmask of Therrien et al. 2023.
+//!    the visibility bitmask of Therrien et al. 2023. While denoising is on,
+//!    even slice budgets march one half set per frame in a checkerboard pattern
+//!    that alternates between frames; temporal accumulation covers all slices,
+//!    and a reset frame renders every slice.
 //! 2. **Denoise** (when [`IndirectQuality::denoise`]) filters the raw result
 //!    with depth-weighted neighbours.
 //! 3. **Accumulate** (when denoising) blends it into a history reprojected with
@@ -21,9 +24,11 @@
 //! full-resolution texel `q * scale` (its top-left in each 2x2 block), and the
 //! depth texel `q * depth_ratio` of the shared linear depth.
 //!
-//! Visibility and light are weighted by the cosine lobe around the normal with
-//! four 8-sector bands (see [`band_weight`]), so occluders overhead count more
-//! than occluders near the tangent plane.
+//! Visibility and light are weighted by the cosine lobe around the normal over
+//! a 32-sector visibility bitmask (`sector_bits_weight` in the shader): occluders
+//! overhead count more than occluders near the tangent plane, the slice's
+//! 32-sector total is evaluated in closed form, and only set bits are summed
+//! (see [`band_weight`] for the equivalent band reference).
 
 use super::linear_depth::DepthViews;
 use super::post::{BindKind, PostPass, create_general_image, host_uniform_slots};
@@ -42,9 +47,9 @@ const TARGET_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// Weight of the current frame in the temporal blend when history is valid.
 const TEMPORAL_WEIGHT: f32 = 0.1;
 /// Relative depth difference beyond which reprojected history is rejected.
-const TEMPORAL_DEPTH_TOLERANCE: f32 = 0.15;
+const TEMPORAL_DEPTH_TOLERANCE: f32 = 0.08;
 
-/// CPU mirror of `IndirectParams` in the three `indirect_*.wgsl` files (176 bytes).
+/// CPU mirror of `IndirectParams` in the three `indirect_*.wgsl` files (336 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct IndirectParams {
@@ -56,7 +61,7 @@ pub(crate) struct IndirectParams {
     pub proj: [f32; 4],
     /// World to view rotation (unjittered camera).
     pub view_from_world: [[f32; 4]; 4],
-    /// x: AO radius (m), y: thickness (m), z: AO on, w: unused.
+    /// x: AO radius (m), y: thickness (m), z: AO on, w: denoise/accumulate on.
     pub ao: [f32; 4],
     /// x: GI radius (m), y: GI on, z: slices, w: steps per side.
     pub gi: [f32; 4],
@@ -114,7 +119,7 @@ impl IndirectParams {
                 ao.as_ref().map_or(0.0, |a| a.radius),
                 ao.as_ref().map_or(0.0, |a| a.thickness),
                 if ao.is_some() { 1.0 } else { 0.0 },
-                0.0,
+                if quality.denoise { 1.0 } else { 0.0 },
             ],
             gi: [
                 gi.as_ref().map_or(0.0, |g| g.radius),
@@ -294,6 +299,7 @@ impl Indirect {
     ) {
         let rt = inputs.rt.as_ref();
         let mut params = *params;
+        params.ao[3] = if denoise { 1.0 } else { 0.0 };
         if !self.primed {
             params.march[1] = 1.0;
         }
@@ -398,7 +404,9 @@ impl Drop for Indirect {
 /// band's weight is the integral of cos over it divided by 2 (the integral over
 /// the whole hemisphere): 0.14645, 0.35355, 0.35355, 0.14645. The weights are
 /// symmetric, so the side does not matter. Matches `band_weight` in
-/// `indirect_horizon.wgsl`.
+/// `sector_bits_weight` and `slice_total` in `indirect_horizon.wgsl` (the shader
+/// sums the per-sector midpoint weights over set bits and normalises by the
+/// closed-form total instead of using four band constants).
 #[cfg(test)]
 pub(crate) fn band_weight(bits: u32) -> f32 {
     const WEIGHTS: [f32; 4] = [0.146_446_6, 0.353_553_4, 0.353_553_4, 0.146_446_6];
@@ -564,7 +572,7 @@ mod tests {
 
     #[test]
     fn indirect_params_follow_the_settings() {
-        let setup = IndirectFrameSetup {
+        let mut setup = IndirectFrameSetup {
             view: Mat4::IDENTITY,
             near: 0.1,
             far: 100.0,
@@ -582,6 +590,19 @@ mod tests {
         let p = IndirectParams::new(&setup, (640, 360), (1280, 720));
         // Both features off: their enable flags are 0 and the march runs anyway.
         assert_eq!(p.ao[2], 0.0);
+        // Low quality denoises (and accumulates), so half-slice amortization
+        // is allowed; its flag rides in the spare ao.w component.
+        assert_eq!(p.ao[3], 1.0);
+        let low = setup.quality;
+        setup.quality = IndirectQuality {
+            denoise: false,
+            ..IndirectQuality::medium()
+        };
+        let p = IndirectParams::new(&setup, (640, 360), (1280, 720));
+        assert_eq!(p.ao[3], 0.0);
+        assert_eq!(p.gi[2], 2.0);
+        setup.quality = low;
+        let p = IndirectParams::new(&setup, (640, 360), (1280, 720));
         assert_eq!(p.gi[1], 0.0);
         assert_eq!(p.gi[2], 1.0);
         assert_eq!(p.gi[3], 4.0);
@@ -605,5 +626,86 @@ mod tests {
         assert_eq!(p.gi[1], 1.0);
         assert_eq!(p.march[1], 0.0);
         assert_eq!(p.march[2..], [1.0, 1.0]);
+    }
+
+    #[test]
+    fn indirect_closed_form_slice_total_matches_the_sector_sum() {
+        let pi = std::f64::consts::PI;
+        for i in 0..=64 {
+            let a = -pi + i as f64 * pi / 32.0;
+            let mut sum = 0.0f64;
+            for k in 0..32 {
+                let beta = -std::f64::consts::FRAC_PI_2 + (k as f64 + 0.5) * pi / 32.0;
+                sum += beta.cos() * (beta + a).sin().abs();
+            }
+            let ap = a - (a / pi).round() * pi;
+            let closed = (32.0 / pi) * (ap.cos().abs() + ap * ap.sin());
+            let rel = (closed - sum).abs() / sum;
+            assert!(rel < 0.005, "a={a}: closed={closed}, sum={sum}, rel={rel}");
+        }
+    }
+
+    #[test]
+    fn indirect_arc_weight_mask_reordered_endpoints_match_the_shader() {
+        // GPU port: swap the angle endpoints so the sector loop runs in
+        // ascending order and reuse the swapped distance endpoints.
+        fn shader(
+            h_front: f32,
+            h_back: f32,
+            d_front: f32,
+            d_back: f32,
+            radius: f32,
+            seed: f32,
+        ) -> u32 {
+            let lo = h_front.min(h_back);
+            let hi = h_front.max(h_back);
+            let start = (lo * 32.0 + 0.5).floor().clamp(0.0, 32.0) as u32;
+            let end = (hi * 32.0 + 0.5).floor().clamp(0.0, 32.0) as u32;
+            if end <= start {
+                return 0;
+            }
+            let flat = (h_back - h_front).abs() < 1e-6;
+            let flip = h_front > h_back && !flat;
+            let hf = if flip { h_back } else { h_front };
+            let span = if flip {
+                h_front - h_back
+            } else {
+                h_back - h_front
+            };
+            let inv_span = if flat { 0.0 } else { 1.0 / span.max(1e-6) };
+            let inv_radius = 1.0 / radius;
+            let d0 = (if flip { d_back } else { d_front }) * inv_radius;
+            let d1 = if flip { d_front } else { d_back };
+            let dd = (d1 - if flip { d_back } else { d_front }) * inv_radius;
+            let mut bits = 0u32;
+            for k in start..end {
+                let along = if flat {
+                    0.0
+                } else {
+                    (((k as f32 + 0.5) * 0.03125 - hf) * inv_span).clamp(0.0, 1.0)
+                };
+                let d = d0 + dd * along;
+                if (seed + k as f32 * 0.6180339887).fract() < 1.0 - d * d {
+                    bits |= 1u32 << k;
+                }
+            }
+            bits
+        }
+        let angles = [0.05f32, 0.3, 0.62, 0.71];
+        for &hf in &angles {
+            for &hb in &angles {
+                for &df in &[0.1f32, 0.6, 1.1] {
+                    for &db in &[0.1f32, 0.9, 2.0] {
+                        for &seed in &[0.13f32, 0.37, 0.81] {
+                            assert_eq!(
+                                shader(hf, hb, df, db, 1.5, seed),
+                                arc_weight_mask(hf, hb, df, db, 1.5, seed),
+                                "hf={hf} hb={hb} df={df} db={db} seed={seed}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

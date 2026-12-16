@@ -3,7 +3,7 @@
 // alignment, and tangent-plane distance so GI and AO never bleed across walls,
 // floors, or foreground edges.
 
-// Mirror of `IndirectParams` (176 bytes); see `indirect_horizon.wgsl`.
+// Mirror of `IndirectParams` (336 bytes); see `indirect_horizon.wgsl`.
 struct IndirectParams {
     size: vec4<f32>,
     full: vec4<f32>,
@@ -23,6 +23,10 @@ struct IndirectParams {
 
 const SKY_DEPTH: f32 = 65000.0;
 const DEPTH_EDGE: f32 = 0.08;
+// Separable Gaussian exp(-dx^2 / 4.5) steps 1 and 2; the spatial weight is
+// wx * wy, so the 5x5 kernel needs no exp per neighbour.
+const GAUSS_1: f32 = 0.8007374029;
+const GAUSS_2: f32 = 0.4111122905;
 
 fn decode_world_normal(s: vec4<f32>) -> vec3<f32> {
     let e = s.xy * 2.0 - vec2<f32>(1.0);
@@ -34,23 +38,6 @@ fn decode_world_normal(s: vec4<f32>) -> vec3<f32> {
     }
     let ny = (1.0 - abs(o.x) - abs(o.y)) * select(1.0, -1.0, folded);
     return normalize(vec3<f32>(o.x, ny, o.y));
-}
-
-fn depth_texel(q: vec2<i32>) -> vec2<i32> {
-    let wq = clamp(q, vec2<i32>(0), vec2<i32>(P.size.xy) - vec2<i32>(1));
-    let dmax = vec2<i32>(round(P.size.xy * P.march.zw)) - vec2<i32>(1);
-    return clamp(vec2<i32>(vec2<f32>(wq) * P.march.zw), vec2<i32>(0), dmax);
-}
-
-fn depth_at(q: vec2<i32>) -> f32 {
-    return textureLoad(linear_depth, depth_texel(q), 0).r;
-}
-
-fn view_of(q: vec2<i32>, d: f32) -> vec3<f32> {
-    let dq = depth_texel(q);
-    let depth_size = P.size.xy * P.march.zw;
-    let ndc = (vec2<f32>(dq) + vec2<f32>(0.5)) / depth_size * 2.0 - vec2<f32>(1.0);
-    return vec3<f32>(ndc.x * P.proj.z * P.proj.w * d, ndc.y * P.proj.z * d, -d);
 }
 
 fn normal_at(q: vec2<i32>, scale: vec2<i32>, full_max: vec2<i32>, fallback: vec3<f32>) -> vec3<f32> {
@@ -69,7 +56,11 @@ fn denoise(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let q = vec2<i32>(gid.xy);
     let max_q = vec2<i32>(P.size.xy) - vec2<i32>(1);
-    let dc = depth_at(q);
+    let march_xy = P.march.zw;
+    let depth_size = P.size.xy * march_xy;
+    let dmax = vec2<i32>(round(depth_size)) - vec2<i32>(1);
+    let dq0 = min(vec2<i32>(vec2<f32>(q) * march_xy), dmax);
+    let dc = textureLoad(linear_depth, dq0, 0).r;
     let centre = textureLoad(raw, q, 0);
     if dc >= SKY_DEPTH * 0.5 {
         textureStore(out_tex, q, centre);
@@ -77,31 +68,65 @@ fn denoise(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let scale = vec2<i32>(round(P.full.xy / P.size.xy));
     let full_max = vec2<i32>(P.full.xy) - vec2<i32>(1);
-    let pv = view_of(q, dc);
+    let proj_x = P.proj.z * P.proj.w;
+    let proj_y = P.proj.z;
+    let sx = 2.0 * proj_x / depth_size.x;
+    let sy = 2.0 * proj_y / depth_size.y;
+    let pv = vec3<f32>(
+        (sx * (f32(dq0.x) + 0.5) - proj_x) * dc,
+        (sy * (f32(dq0.y) + 0.5) - proj_y) * dc,
+        -dc,
+    );
     let facing = normalize(-pv);
     let nc = normal_at(q, scale, full_max, facing);
     let plane_tol = 0.03 * dc + 0.015;
+    let plane_k = 1.0 / (2.0 * plane_tol * plane_tol);
+    let inv_dc = 1.0 / max(dc, 1e-3);
+    let inv_edge = 1.0 / DEPTH_EDGE;
 
-    var sum = vec4<f32>(0.0);
-    var total = 0.0;
+    // The centre texel has every weight equal to 1; start from it so the loop
+    // skips its redundant depth, surface and colour loads.
+    var sum = centre;
+    var total = 1.0;
     for (var dy = -2; dy <= 2; dy++) {
+        let ady = abs(dy);
+        let wy = select(select(1.0, GAUSS_1, ady == 1), GAUSS_2, ady == 2);
         for (var dx = -2; dx <= 2; dx++) {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
             let sq = clamp(q + vec2<i32>(dx, dy), vec2<i32>(0), max_q);
-            let ds = depth_at(sq);
+            let dq = min(vec2<i32>(vec2<f32>(sq) * march_xy), dmax);
+            let ds = textureLoad(linear_depth, dq, 0).r;
             if ds >= SKY_DEPTH * 0.5 {
                 continue;
             }
-            let rel = abs(ds - dc) / max(dc, 1e-3);
+            let rel = abs(ds - dc) * inv_dc;
             if rel >= DEPTH_EDGE {
                 continue;
             }
-            let sv = view_of(sq, ds);
-            let ns = normal_at(sq, scale, full_max, nc);
+            let sv = vec3<f32>(
+                (sx * (f32(dq.x) + 0.5) - proj_x) * ds,
+                (sy * (f32(dq.y) + 0.5) - proj_y) * ds,
+                -ds,
+            );
             let plane = abs(dot(sv - pv, nc));
-            let gw = exp(-f32(dx * dx + dy * dy) / 4.5);
-            let dw = 1.0 - rel / DEPTH_EDGE;
-            let nw = pow(max(dot(nc, ns), 0.0), 16.0);
-            let pw = exp(-plane * plane / (2.0 * plane_tol * plane_tol));
+            let plane_arg = plane * plane * plane_k;
+            // exp(-16) ~ 1e-7: skip the normal and colour loads entirely.
+            if plane_arg > 16.0 {
+                continue;
+            }
+            let ns = normal_at(sq, scale, full_max, nc);
+            let n_dot = max(dot(nc, ns), 0.0);
+            let n2 = n_dot * n_dot;
+            let n4 = n2 * n2;
+            let n8 = n4 * n4;
+            let nw = n8 * n8;
+            let adx = abs(dx);
+            let wx = select(select(1.0, GAUSS_1, adx == 1), GAUSS_2, adx == 2);
+            let dw = 1.0 - rel * inv_edge;
+            let gw = wx * wy;
+            let pw = exp(-plane_arg);
             let w = gw * dw * nw * pw;
             sum += textureLoad(raw, sq, 0) * w;
             total += w;

@@ -136,14 +136,37 @@ fn fog_hg(c: f32, g: f32) -> f32 {
 
 // Visibility of the sun at a world position: one comparison sample of the
 // cascade that contains it (1 when shadows are off or outside every cascade).
-fn fog_shadow(lf: LightingFrame, map: texture_depth_2d_array, cmp: sampler_comparison, world: vec3<f32>) -> f32 {
+// The cascade is picked by camera view depth against each slice's far plane
+// (cascade_params.z), so the common case does one projection instead of one
+// per cascade; points outside the selected map fall back to a full search.
+fn fog_shadow(lf: LightingFrame, map: texture_depth_2d_array, cmp: sampler_comparison, cam: vec3<f32>, world: vec3<f32>) -> f32 {
     let count = u32(lf.shadow.x + 0.5);
+    if count == 0u {
+        return 1.0;
+    }
+    let view_depth = dot(world - cam, lf.view_forward.xyz);
+    var chosen = count - 1u;
+    for (var i = 0u; i < count; i++) {
+        if view_depth <= lf.cascade_params[i].z {
+            chosen = i;
+            break;
+        }
+    }
+    let clip = lf.cascade_view_proj[chosen] * vec4<f32>(world, 1.0);
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, ndc.y * 0.5 + 0.5);
+    if uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0 {
+        return textureSampleCompareLevel(map, cmp, uv, i32(chosen), ndc.z);
+    }
     for (var c = 0u; c < count; c++) {
-        let clip = lf.cascade_view_proj[c] * vec4<f32>(world, 1.0);
-        let ndc = clip.xyz / clip.w;
-        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, ndc.y * 0.5 + 0.5);
-        if uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0 {
-            return textureSampleCompareLevel(map, cmp, uv, i32(c), ndc.z);
+        if c == chosen {
+            continue;
+        }
+        let alt = lf.cascade_view_proj[c] * vec4<f32>(world, 1.0);
+        let alt_ndc = alt.xyz / alt.w;
+        let alt_uv = vec2<f32>(alt_ndc.x * 0.5 + 0.5, alt_ndc.y * 0.5 + 0.5);
+        if alt_uv.x > 0.0 && alt_uv.x < 1.0 && alt_uv.y > 0.0 && alt_uv.y < 1.0 && alt_ndc.z >= 0.0 && alt_ndc.z <= 1.0 {
+            return textureSampleCompareLevel(map, cmp, alt_uv, i32(c), alt_ndc.z);
         }
     }
     return 1.0;

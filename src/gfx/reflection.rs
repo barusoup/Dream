@@ -32,12 +32,12 @@ const SPATIAL_WGSL: &str = include_str!("reflection_spatial.wgsl");
 const RT_TRACE_WGSL: &str = include_str!("rt_reflection.wgsl");
 const TARGET_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// Weight of the current trace in the temporal blend when history is valid.
-const TEMPORAL_WEIGHT: f32 = 0.12;
+const TEMPORAL_WEIGHT: f32 = 0.1;
 /// Relative depth difference beyond which reprojected history is rejected.
-const TEMPORAL_DEPTH_TOLERANCE: f32 = 0.15;
+const TEMPORAL_DEPTH_TOLERANCE: f32 = 0.05;
 
 /// CPU mirror of `ReflectionParams` in the three `reflection_*.wgsl` files
-/// (192 bytes). Every block is a `vec4`, so the layout has no padding.
+/// (352 bytes). Every block is a `vec4` or `mat4`, so there is no padding.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct ReflectionParams {
@@ -53,7 +53,7 @@ pub(crate) struct ReflectionParams {
     pub view_from_world: [[f32; 4]; 4],
     /// x: max distance (m), y: thickness (m), z: steps, w: refinement steps.
     pub trace: [f32; 4],
-    /// x: max roughness, y: edge fade, z: intensity, w: unused.
+    /// x: max roughness, y: edge fade, z: intensity, w: GGX samples per pixel.
     pub surface: [f32; 4],
     /// x: frame index mod 64 (0 unless noise animates), y: history reset, z/w: unused.
     pub frame: [f32; 4],
@@ -116,7 +116,7 @@ impl ReflectionParams {
                 s.steps as f32,
                 s.refine_steps as f32,
             ],
-            surface: [s.max_roughness, s.edge_fade, s.intensity, 0.0],
+            surface: [s.max_roughness, s.edge_fade, s.intensity, s.samples as f32],
             frame: [
                 if setup.animated {
                     (setup.frame % 64) as f32
@@ -486,8 +486,10 @@ mod tests {
         );
         assert_eq!(p.size[..2], [640.0, 360.0]);
         assert_eq!(p.depth[..2], [1280.0, 720.0]);
+        // The working size is unaffected by the settings's full-resolution default;
+        // the chain chooses its own working resolution in `Reflection::new`.
         assert_eq!(p.trace, [40.0, 0.35, 32.0, 4.0]);
-        assert_eq!(p.surface[..3], [0.6, 0.1, 1.0]);
+        assert_eq!(p.surface, [0.6, 0.1, 1.0, 2.0]);
         // The animated frame index wraps at 64, as the other chains' does.
         assert_eq!(p.frame[0], 4.0);
         let still = ReflectionParams::new(

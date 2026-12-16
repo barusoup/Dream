@@ -231,15 +231,17 @@ impl Renderer {
 
     /// Whether this frame must render the sun cascades. They are skipped
     /// only when ray-traced sun shadows trace against a bound TLAS
-    /// (`rt_tlas_bound`), the settings allow skipping, and volumetric fog is
-    /// off (fog samples the cascade map). Without a bound TLAS the cascades
-    /// stay, so an empty RT scene keeps its cascade shadows.
+    /// (`rt_tlas_bound`), the settings allow skipping, and neither volumetric
+    /// fog nor god rays are on (both sample the cascade map directly). Without
+    /// a bound TLAS the cascades stay, so an empty RT scene keeps its cascade
+    /// shadows.
     pub(super) fn cascades_needed(&self, rt_tlas_bound: bool) -> bool {
         if self.render_settings.shadows.is_none() {
             return false;
         }
         let skip = rt_tlas_bound
             && self.render_settings.fog.is_none()
+            && self.render_settings.god_rays.is_none()
             && self
                 .rt_shadow_settings()
                 .is_some_and(|s| s.sun && s.skip_cascades);
@@ -447,7 +449,9 @@ impl Renderer {
             for (c, fit) in map.fits.iter().enumerate().take(map.cascades as usize) {
                 if let Some(fit) = fit {
                     frame.cascade_view_proj[c] = fit.view_projection.to_cols_array_2d();
-                    frame.cascade_params[c] = [fit.texel_size, fit.depth_range, 0.0, 0.0];
+                    // z: the slice's far view depth, so the shader selects the
+                    // cascade by view depth instead of projecting every one.
+                    frame.cascade_params[c] = [fit.texel_size, fit.depth_range, fit.view_far, 0.0];
                 }
             }
             let filter = match settings.filter {
@@ -492,7 +496,7 @@ impl Renderer {
                 rt.sun_angular_radius_deg.to_radians(),
                 rt.sun_max_distance,
                 rt.local_min_contribution,
-                0.0,
+                if rt.skip_cascades { 1.0 } else { 0.0 },
             ];
             frame.rt_bias = [rt.normal_bias, rt.distance_bias, 0.0, 0.0];
         }

@@ -34,7 +34,7 @@ use dream::model::render::{ModelGpu, ModelRenderer};
 use dream::model::shapes;
 use dream::model::{AlphaMode, Material, Model, ModelInstance};
 use dream::render::{
-    AoSettings, GiSettings, IndirectQuality, PathTracingMode, PathTracingSettings,
+    AoSettings, GiSettings, GodRaySettings, IndirectQuality, PathTracingMode, PathTracingSettings,
     RayTracingSettings, ReflectionSettings, RenderSettings, RtShadowSettings, ShadowFilter,
     ShadowSettings, TaaSettings, Tonemap,
 };
@@ -92,6 +92,9 @@ const SUN: (f32, f32, f32) = (2.2, 0.6, 3.0);
 /// Least mean abs difference, in 8-bit steps, between the mirror floor patch
 /// and `taa` for the forward shader to count as showing reflections.
 const MIN_REFL_PATCH_DIFF: f64 = 5.0;
+/// Least mean abs difference, in 8-bit steps, between a `god_rays_*` case and
+/// the same shot with god rays off.
+const MIN_GOD_RAY_DIFF: f64 = 0.5;
 /// Reference AO grid: every this many debug-image texels.
 const AO_GRID_STEP: u32 = 2;
 /// Discontinuity guard: a grid point is skipped when a neighbour this many
@@ -874,6 +877,66 @@ const CASES: &[Case] = &[
         look_up_deg: 0.0,
         eye_altitude: 0.0,
         sun: Some((-1.0, 0.25)),
+        time_step: 0.0,
+    },
+    Case {
+        name: "god_rays_screen",
+        surface_png: "surface_god_rays_screen.png",
+        shadows: medium(),
+        aa: AaMode::Taa,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: TAA_FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: Some((-1.9, 0.28)),
+        time_step: 0.0,
+    },
+    Case {
+        name: "god_rays_rt_sun",
+        surface_png: "surface_god_rays_rt_sun.png",
+        shadows: medium(),
+        aa: AaMode::Taa,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: TAA_FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: Some((-1.9, 0.28)),
+        time_step: 0.0,
+    },
+    Case {
+        name: "god_rays_volumetric",
+        surface_png: "surface_god_rays_volumetric.png",
+        shadows: medium(),
+        aa: AaMode::Taa,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: TAA_FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: Some(earth_sky),
+        fog: Some(shaft_fog),
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: Some((-1.9, 0.28)),
         time_step: 0.0,
     },
     Case {
@@ -1825,6 +1888,7 @@ fn mirror_shot() -> Shot {
         time_step: 0.0,
         rt_shadows: None,
         path_tracing: None,
+        god_rays: None,
         manual_rt: false,
     }
 }
@@ -1884,6 +1948,8 @@ struct Shot {
     rt_shadows: Option<fn() -> RtShadowSettings>,
     /// Path-tracing settings; `None` leaves path tracing off.
     path_tracing: Option<fn() -> PathTracingSettings>,
+    /// God-ray settings; `None` leaves god rays off.
+    god_rays: Option<GodRaySettings>,
     /// Register the scene's meshes with the RT scene by hand (the analytic
     /// scene does not go through `World`); set for the ray-traced cases
     /// whose settings do not name RT shadows or path tracing.
@@ -1966,6 +2032,7 @@ fn render_shot(
                 rt
             });
             settings.path_tracing = shot.path_tracing.map(|make| make());
+            settings.god_rays = shot.god_rays;
             settings
         }
     };
@@ -2333,6 +2400,7 @@ fn rt_shadows_for(name: &str) -> Option<fn() -> RtShadowSettings> {
         "rt_shadows_sun_hard" => Some(rt_sun_hard),
         "rt_shadows_sun_soft" => Some(rt_sun_soft),
         "rt_shadows_local" => Some(rt_local),
+        "god_rays_rt_sun" => Some(rt_sun_hard),
         _ => None,
     }
 }
@@ -2501,7 +2569,18 @@ fn shot_of(case: &Case) -> Shot {
         time_step: case.time_step,
         rt_shadows: rt_shadows_for(case.name),
         path_tracing: path_tracing_for(case.name),
+        god_rays: god_rays_for(case.name),
         manual_rt: case.name == "pt_rt",
+    }
+}
+
+/// God-ray settings of the `god_rays_*` cases, by case name.
+fn god_rays_for(name: &str) -> Option<GodRaySettings> {
+    match name {
+        "god_rays_screen" => Some(GodRaySettings::screen_space()),
+        "god_rays_volumetric" => Some(GodRaySettings::volumetric()),
+        "god_rays_rt_sun" => Some(GodRaySettings::screen_space()),
+        _ => None,
     }
 }
 
@@ -3243,6 +3322,31 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
     }) {
         let shot = shot_of(case);
         let captured = render_shot(&mut renderer, &mut models, &lighting, &mut objects, &shot);
+        if shot.god_rays.is_some() {
+            // The god rays must be visible: compare with the same shot off.
+            let without = render_shot(
+                &mut renderer,
+                &mut models,
+                &lighting,
+                &mut objects,
+                &Shot {
+                    god_rays: None,
+                    ..shot_of(case)
+                },
+            );
+            let diff = mean_abs_diff(&captured.last, &without.last);
+            println!(
+                "{}: mean abs diff vs god rays off = {diff:.2}/255",
+                case.name
+            );
+            if diff < MIN_GOD_RAY_DIFF {
+                eprintln!(
+                    "case {}: god rays change the frame by only {diff:.2}/255 (limit {MIN_GOD_RAY_DIFF})",
+                    case.name
+                );
+                passed = false;
+            }
+        }
         if let Some(probe) = shot.blend {
             let without = render_shot(
                 &mut renderer,
@@ -3518,6 +3622,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 time_step: shot.time_step,
                 rt_shadows: shot.rt_shadows,
                 path_tracing: shot.path_tracing,
+                god_rays: None,
                 manual_rt: shot.manual_rt,
             };
             let ref_captured = render_shot(
@@ -3568,6 +3673,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 time_step: shot.time_step,
                 rt_shadows: shot.rt_shadows,
                 path_tracing: shot.path_tracing,
+                god_rays: None,
                 manual_rt: shot.manual_rt,
             };
             let ref_captured = render_shot(
@@ -3623,6 +3729,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 time_step: shot.time_step,
                 rt_shadows: shot.rt_shadows,
                 path_tracing: shot.path_tracing,
+                god_rays: None,
                 manual_rt: shot.manual_rt,
             };
             let ref_captured = render_shot(
@@ -3669,6 +3776,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 time_step: 0.0,
                 rt_shadows: shot.rt_shadows,
                 path_tracing: shot.path_tracing,
+                god_rays: None,
                 manual_rt: shot.manual_rt,
             };
             let ref_captured = render_shot(
