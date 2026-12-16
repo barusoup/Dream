@@ -125,6 +125,17 @@ const PARTITION3: [[u8; 16]; 64] = [
     [0,0,0,2,0,0,0,1,0,0,0,2,0,0,0,1],[0,2,2,2,1,2,2,2,0,2,2,2,1,2,2,2],[0,1,0,1,2,2,2,2,2,2,2,2,2,2,2,2],[0,1,1,1,2,0,1,1,2,2,0,1,2,2,2,0],
 ];
 
+/// Bit `i` is set when texel `i` belongs to subset 1 of a two-subset
+/// partition (the 16-bit mask form used by BC7 reference code).
+#[cfg(test)]
+#[rustfmt::skip]
+const PARTITION2_MASK: [u16; 64] = [
+    0xCCCC,0x8888,0xEEEE,0xECC8,0xC880,0xFEEC,0xFEC8,0xEC80,0xC800,0xFFEC,0xFE80,0xE800,0xFFE8,0xFF00,0xFFF0,0xF000,
+    0xF710,0x008E,0x7100,0x08CE,0x008C,0x7310,0x3100,0x8CCE,0x088C,0x3110,0x6666,0x366C,0x17E8,0x0FF0,0x718E,0x399C,
+    0xAAAA,0xF0F0,0x5A5A,0x33CC,0x3C3C,0x55AA,0x9696,0xA55A,0x73CE,0x13C8,0x324C,0x3BDC,0x6996,0xC33C,0x9966,0x0660,
+    0x0272,0x04E4,0x4E40,0x2720,0xC936,0x936C,0x39C6,0x639C,0x9336,0x9CC6,0x817E,0xE718,0xCCF0,0x0FCC,0x7744,0xEE22,
+];
+
 #[rustfmt::skip]
 const ANCHOR2: [u8; 64] = [
     15,15,15,15,15,15,15,15, 15,15,15,15,15,15,15,15, 15, 2, 8, 2, 2, 8, 8,15,  2, 8, 2, 2, 8, 8, 2, 2,
@@ -360,39 +371,46 @@ pub fn encode(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     );
     let (w, h) = (width as usize, height as usize);
     let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
-    let mut out = vec![0u8; bw * bh * BLOCK_BYTES];
+    let blocks = bw * bh;
+    let mut out = vec![0u8; blocks * BLOCK_BYTES];
     if out.is_empty() {
         return out;
     }
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .min(bh);
-    let rows_per = bh.div_ceil(threads);
+        .min(blocks);
+    if threads <= 1 {
+        encode_blocks(rgba, w, h, bw, 0, &mut out);
+        return out;
+    }
+    // Split by block count, not rows: a wide, short image still uses every
+    // core, and every chunk has the same amount of work.
+    let blocks_per = blocks.div_ceil(threads);
     std::thread::scope(|scope| {
-        for (chunk_index, chunk) in out.chunks_mut(rows_per * bw * BLOCK_BYTES).enumerate() {
+        for (chunk_index, chunk) in out.chunks_mut(blocks_per * BLOCK_BYTES).enumerate() {
             scope.spawn(move || {
-                let first_row = chunk_index * rows_per;
-                for (b, block) in chunk
-                    .as_chunks_mut::<BLOCK_BYTES>()
-                    .0
-                    .iter_mut()
-                    .enumerate()
-                {
-                    let (bx, by) = (b % bw, first_row + b / bw);
-                    let mut px = [[0u8; 4]; 16];
-                    for (i, texel) in px.iter_mut().enumerate() {
-                        let x = (bx * 4 + i % 4).min(w - 1);
-                        let y = (by * 4 + i / 4).min(h - 1);
-                        let o = (y * w + x) * 4;
-                        texel.copy_from_slice(&rgba[o..o + 4]);
-                    }
-                    *block = encode_block(&px);
-                }
+                encode_blocks(rgba, w, h, bw, chunk_index * blocks_per, chunk);
             });
         }
     });
     out
+}
+
+/// Encode consecutive blocks starting at block `first` into `out`.
+fn encode_blocks(rgba: &[u8], w: usize, h: usize, bw: usize, first: usize, out: &mut [u8]) {
+    for (offset, block) in out.as_chunks_mut::<BLOCK_BYTES>().0.iter_mut().enumerate() {
+        let b = first + offset;
+        let (bx, by) = (b % bw, b / bw);
+        let mut px = [[0u8; 4]; 16];
+        for (i, texel) in px.iter_mut().enumerate() {
+            let x = (bx * 4 + i % 4).min(w - 1);
+            let y = (by * 4 + i / 4).min(h - 1);
+            let o = (y * w + x) * 4;
+            texel.copy_from_slice(&rgba[o..o + 4]);
+        }
+        *block = encode_block(&px);
+    }
 }
 
 /// Encode one block of 16 RGBA8 texels (row order).
@@ -400,6 +418,11 @@ pub fn encode_block(px: &[[u8; 4]; 16]) -> [u8; 16] {
     let pixels: [[f32; 4]; 16] = px.map(|p| p.map(f32::from));
     let opaque = px.iter().all(|p| p[3] == 255);
     let mut best = encode_mode6(&pixels);
+    // An exact mode-6 fit cannot be beaten: skip the expensive search on flat
+    // and smooth blocks. The decoded result is unchanged.
+    if best.0 == 0.0 {
+        return best.1;
+    }
     if opaque {
         let candidate = encode_mode1(&pixels);
         if candidate.0 < best.0 {
@@ -497,15 +520,14 @@ fn quantize_pair(ends: &[[f32; 4]; 2], q: Quant, pb: [u32; 2]) -> ([[u32; 4]; 2]
 }
 
 /// Best index per texel for expanded endpoints, and the total error.
-fn assign(
+fn assign<const N: usize>(
     pixels: &[[f32; 4]; 16],
     members: &[usize],
     expanded: &[[u32; 4]; 2],
     index_bits: u32,
-    channels: std::ops::Range<usize>,
 ) -> ([u32; 16], f32) {
     let w = weights(index_bits);
-    let mut palette = [[0f32; 4]; 16];
+    let mut palette = [[0f32; N]; 16];
     for (k, entry) in palette.iter_mut().enumerate().take(w.len()) {
         for (c, value) in entry.iter_mut().enumerate() {
             *value = interpolate(expanded[0][c], expanded[1][c], w[k]) as f32;
@@ -518,9 +540,9 @@ fn assign(
         let mut best = (0u32, f32::MAX);
         for (k, entry) in palette.iter().enumerate().take(w.len()) {
             let mut err = 0.0;
-            for c in channels.clone() {
-                let d = entry[c] - p[c];
-                err += d * d;
+            for c in 0..N {
+                let diff = entry[c] - p[c];
+                err += diff * diff;
             }
             if err < best.1 {
                 best = (k as u32, err);
@@ -532,43 +554,43 @@ fn assign(
     (indices, total)
 }
 
-/// Principal-axis endpoints of the texels in `members` over `channels`.
-fn initial_endpoints(
-    pixels: &[[f32; 4]; 16],
-    members: &[usize],
-    channels: std::ops::Range<usize>,
-) -> [[f32; 4]; 2] {
+/// Principal-axis endpoints of the texels in `members` over the first `N`
+/// channels. `N` is a const generic so the compiler unrolls every channel
+/// loop for RGB, RGBA and scalar fits.
+fn initial_endpoints<const N: usize>(pixels: &[[f32; 4]; 16], members: &[usize]) -> [[f32; 4]; 2] {
     let n = members.len().max(1) as f32;
-    let mut mean = [0f32; 4];
+    let mut mean = [0f32; N];
+    let mut lo = [f32::MAX; N];
+    let mut hi = [f32::MIN; N];
     for &i in members {
-        for c in 0..4 {
-            mean[c] += pixels[i][c];
+        for c in 0..N {
+            let v = pixels[i][c];
+            mean[c] += v;
+            lo[c] = lo[c].min(v);
+            hi[c] = hi[c].max(v);
         }
     }
     for m in &mut mean {
         *m /= n;
     }
-    let mut cov = [[0f32; 4]; 4];
+    let mut cov = [[0f32; N]; N];
     for &i in members {
-        let d: [f32; 4] = std::array::from_fn(|c| pixels[i][c] - mean[c]);
-        for a in channels.clone() {
-            for b in channels.clone() {
+        let d: [f32; N] = std::array::from_fn(|c| pixels[i][c] - mean[c]);
+        for a in 0..N {
+            for b in 0..N {
                 cov[a][b] += d[a] * d[b];
             }
         }
     }
     // Power iteration for the principal axis, seeded with the extent.
-    let mut axis = [0f32; 4];
-    for c in channels.clone() {
-        let (lo, hi) = members.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &i| {
-            (lo.min(pixels[i][c]), hi.max(pixels[i][c]))
-        });
-        axis[c] = hi - lo + 1e-3;
+    let mut axis = [0f32; N];
+    for c in 0..N {
+        axis[c] = hi[c] - lo[c] + 1e-3;
     }
     for _ in 0..8 {
-        let mut next = [0f32; 4];
-        for a in channels.clone() {
-            for b in channels.clone() {
+        let mut next = [0f32; N];
+        for a in 0..N {
+            for b in 0..N {
                 next[a] += cov[a][b] * axis[b];
             }
         }
@@ -580,44 +602,43 @@ fn initial_endpoints(
     }
     let (mut tmin, mut tmax) = (f32::MAX, f32::MIN);
     for &i in members {
-        let t: f32 = channels
-            .clone()
-            .map(|c| (pixels[i][c] - mean[c]) * axis[c])
-            .sum();
+        let mut t = 0.0;
+        for c in 0..N {
+            t += (pixels[i][c] - mean[c]) * axis[c];
+        }
         tmin = tmin.min(t);
         tmax = tmax.max(t);
     }
     if tmin > tmax {
         (tmin, tmax) = (0.0, 0.0);
     }
-    let mut ends = [mean; 2];
-    for c in channels {
+    let mut ends = [[0f32; 4]; 2];
+    for c in 0..N {
         ends[0][c] = (mean[c] + axis[c] * tmin).clamp(0.0, 255.0);
         ends[1][c] = (mean[c] + axis[c] * tmax).clamp(0.0, 255.0);
     }
     ends
 }
 
-/// Least-squares endpoints for fixed indices.
-fn refit(
+/// Least-squares endpoints for fixed indices of the first `N` channels.
+fn refit<const N: usize>(
     pixels: &[[f32; 4]; 16],
     members: &[usize],
     indices: &[u32; 16],
     index_bits: u32,
-    channels: std::ops::Range<usize>,
     previous: &[[f32; 4]; 2],
 ) -> [[f32; 4]; 2] {
     let w = weights(index_bits);
     let (mut a, mut b, mut c) = (0f32, 0f32, 0f32);
-    let mut x0 = [0f32; 4];
-    let mut x1 = [0f32; 4];
+    let mut x0 = [0f32; N];
+    let mut x1 = [0f32; N];
     for &i in members {
         let t = w[indices[i] as usize] as f32 / 64.0;
         let s = 1.0 - t;
         a += s * s;
         b += s * t;
         c += t * t;
-        for ch in channels.clone() {
+        for ch in 0..N {
             x0[ch] += s * pixels[i][ch];
             x1[ch] += t * pixels[i][ch];
         }
@@ -627,27 +648,22 @@ fn refit(
         return *previous;
     }
     let mut ends = *previous;
-    for ch in channels {
+    for ch in 0..N {
         ends[0][ch] = ((c * x0[ch] - b * x1[ch]) / det).clamp(0.0, 255.0);
         ends[1][ch] = ((a * x1[ch] - b * x0[ch]) / det).clamp(0.0, 255.0);
     }
     ends
 }
 
-/// Fit one subset: principal axis, then two rounds of index assignment and
+/// Fit one subset: principal axis, then three rounds of index assignment and
 /// least-squares refit, trying every p-bit combination at each round.
-fn fit_subset(
-    pixels: &[[f32; 4]; 16],
-    members: &[usize],
-    q: Quant,
-    channels: std::ops::Range<usize>,
-) -> Fit {
+fn fit_subset<const N: usize>(pixels: &[[f32; 4]; 16], members: &[usize], q: Quant) -> Fit {
     let combos: &[[u32; 2]] = match q.pbits {
         PBits::None => &[[0, 0]],
         PBits::Shared => &[[0, 0], [1, 1]],
         PBits::PerEndpoint => &[[0, 0], [0, 1], [1, 0], [1, 1]],
     };
-    let mut ends = initial_endpoints(pixels, members, channels.clone());
+    let mut ends = initial_endpoints::<N>(pixels, members);
     let mut best = Fit {
         stored: [[0; 4]; 2],
         pbits: [0; 2],
@@ -658,8 +674,7 @@ fn fit_subset(
         let mut round_best: Option<Fit> = None;
         for &pb in combos {
             let (stored, expanded) = quantize_pair(&ends, q, pb);
-            let (indices, error) =
-                assign(pixels, members, &expanded, q.index_bits, channels.clone());
+            let (indices, error) = assign::<N>(pixels, members, &expanded, q.index_bits);
             if round_best.is_none_or(|f| error < f.error) {
                 round_best = Some(Fit {
                     stored,
@@ -667,6 +682,9 @@ fn fit_subset(
                     indices,
                     error,
                 });
+            }
+            if error == 0.0 {
+                break;
             }
         }
         let round = round_best.expect("one p-bit combination");
@@ -676,14 +694,7 @@ fn fit_subset(
         if best.error == 0.0 {
             break;
         }
-        ends = refit(
-            pixels,
-            members,
-            &round.indices,
-            q.index_bits,
-            channels.clone(),
-            &ends,
-        );
+        ends = refit::<N>(pixels, members, &round.indices, q.index_bits, &ends);
     }
     best
 }
@@ -712,7 +723,7 @@ fn encode_mode6(pixels: &[[f32; 4]; 16]) -> (f32, [u8; 16]) {
         pbits: PBits::PerEndpoint,
         index_bits: 4,
     };
-    let mut fit = fit_subset(pixels, &ALL, q, 0..4);
+    let mut fit = fit_subset::<4>(pixels, &ALL, q);
     fix_anchor(&mut fit, &ALL, 0, 4);
     let mut w = BitWriter::default();
     w.write(1 << 6, 7);
@@ -787,19 +798,25 @@ fn encode_mode1(pixels: &[[f32; 4]; 16]) -> (f32, [u8; 16]) {
     ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut best: Option<(f32, usize, [Fit; 2])> = None;
     for &(_, partition) in ranked.iter().take(4) {
-        let mut members: [Vec<usize>; 2] = [Vec::with_capacity(16), Vec::with_capacity(16)];
+        // Fixed stack storage: no heap allocation per partition (the old
+        // Vec pairs were the encoder's largest allocation hotspot).
+        let mut members = [[0usize; 16]; 2];
+        let mut lens = [0usize; 2];
         for i in 0..16 {
-            members[PARTITION2[partition][i] as usize].push(i);
+            let s = PARTITION2[partition][i] as usize;
+            members[s][lens[s]] = i;
+            lens[s] += 1;
         }
+        let slices = [&members[0][..lens[0]], &members[1][..lens[1]]];
         let mut fits = [
-            fit_subset(pixels, &members[0], q, 0..3),
-            fit_subset(pixels, &members[1], q, 0..3),
+            fit_subset::<3>(pixels, slices[0], q),
+            fit_subset::<3>(pixels, slices[1], q),
         ];
         let error = fits[0].error + fits[1].error;
         if best.as_ref().is_none_or(|b| error < b.0) {
             let anchor = anchors(2, partition);
-            fix_anchor(&mut fits[0], &members[0], anchor[0], 3);
-            fix_anchor(&mut fits[1], &members[1], anchor[1], 3);
+            fix_anchor(&mut fits[0], slices[0], anchor[0], 3);
+            fix_anchor(&mut fits[1], slices[1], anchor[1], 3);
             best = Some((error, partition, fits));
         }
     }
@@ -872,7 +889,7 @@ fn encode_separate_one(
         pbits: PBits::None,
         index_bits: color_bits_idx,
     };
-    let mut color = fit_subset(&rotated, &ALL, color_q, 0..3);
+    let mut color = fit_subset::<3>(&rotated, &ALL, color_q);
     fix_anchor(&mut color, &ALL, 0, color_bits_idx);
     // The scalar channel is fitted through the same machinery by moving it
     // into channel 0 of a scratch block.
@@ -883,7 +900,7 @@ fn encode_separate_one(
         pbits: PBits::None,
         index_bits: alpha_bits_idx,
     };
-    let mut alpha = fit_subset(&scalar, &ALL, alpha_q, 0..1);
+    let mut alpha = fit_subset::<1>(&scalar, &ALL, alpha_q);
     fix_anchor(&mut alpha, &ALL, 0, alpha_bits_idx);
     // The first index set is the 2-bit one (index_bits), the second the
     // index2_bits one; index_sel decides which of them colour uses.
@@ -919,16 +936,9 @@ mod tests {
 
     #[test]
     fn bc7_tables_are_consistent() {
-        #[rustfmt::skip]
-        const MASKS: [u16; 64] = [
-            0xCCCC,0x8888,0xEEEE,0xECC8,0xC880,0xFEEC,0xFEC8,0xEC80,0xC800,0xFFEC,0xFE80,0xE800,0xFFE8,0xFF00,0xFFF0,0xF000,
-            0xF710,0x008E,0x7100,0x08CE,0x008C,0x7310,0x3100,0x8CCE,0x088C,0x3110,0x6666,0x366C,0x17E8,0x0FF0,0x718E,0x399C,
-            0xAAAA,0xF0F0,0x5A5A,0x33CC,0x3C3C,0x55AA,0x9696,0xA55A,0x73CE,0x13C8,0x324C,0x3BDC,0x6996,0xC33C,0x9966,0x0660,
-            0x0272,0x04E4,0x4E40,0x2720,0xC936,0x936C,0x39C6,0x639C,0x9336,0x9CC6,0x817E,0xE718,0xCCF0,0x0FCC,0x7744,0xEE22,
-        ];
         for p in 0..64 {
             let mask = (0..16).fold(0u16, |m, i| m | (u16::from(PARTITION2[p][i]) << i));
-            assert_eq!(mask, MASKS[p], "two-subset partition {p}");
+            assert_eq!(mask, PARTITION2_MASK[p], "two-subset partition {p}");
             assert_eq!(PARTITION2[p][ANCHOR2[p] as usize], 1, "anchor 2/{p}");
             assert_eq!(PARTITION3[p][ANCHOR3_1[p] as usize], 1, "anchor 3.1/{p}");
             assert_eq!(PARTITION3[p][ANCHOR3_2[p] as usize], 2, "anchor 3.2/{p}");

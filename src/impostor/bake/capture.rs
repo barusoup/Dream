@@ -14,7 +14,7 @@ use crate::gfx::vulkan::GpuContext;
 use crate::impostor::atlas::ImpostorAsset;
 use crate::impostor::atlas::ImpostorAssetLimits;
 use crate::impostor::{AXIS_COUNT, FallbackReason, VIEW_COUNT, VIEWS, projected_extent};
-use crate::model::render::{PbrFallbacks, PbrMaterialGpu, PbrVertex};
+use crate::model::render::{PbrFallbacks, PbrMaterialGpu, PbrTextureCache, PbrVertex};
 use crate::model::{AlphaMode, Material};
 use ash::vk;
 use glam::{Mat4, Vec3};
@@ -93,6 +93,7 @@ impl ImpostorBaker {
             base_dsl,
             post,
             pbr_fallbacks,
+            pbr_textures: std::sync::Mutex::new(PbrTextureCache::default()),
         }
     }
 
@@ -317,11 +318,13 @@ impl ImpostorBaker {
 
     /// One material's texture set + base-colour uniform, for capture draws.
     pub(super) fn bake_material(&self, material: &Material) -> BakeMaterial {
+        let mut cache = self.pbr_textures.lock().expect("pbr texture cache");
         let pbr = PbrMaterialGpu::new(
             &self.ctx,
             self.material_dsl,
             material,
             Some(&self.pbr_fallbacks),
+            &mut cache,
         );
         let mut base = self.ctx.create_host_buffer("bake base", 16);
         base.write(0, bytemuck::bytes_of(&material.base_color));

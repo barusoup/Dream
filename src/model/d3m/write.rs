@@ -7,13 +7,17 @@ use super::manifest::{
 };
 use super::optimize::{vertex_cache, vertex_fetch};
 use super::quantize::{bounds, oct_encode, unorm16_encode, unorm16_error, weights_encode};
-use super::{MAX_VERTICES, TextureEncoding, WriteOptions, par_map};
+use super::{
+    MAX_CHANNELS, MAX_CLIPS, MAX_MATERIALS, MAX_MESHES, MAX_NODES, MAX_SKINS, MAX_TEXTURES,
+    MAX_VERTICES, TextureEncoding, WriteOptions, par_map,
+};
 use crate::model::anim::{Interpolation, Target};
 use crate::model::{AlphaMode, Mesh, Model, TexelFilter, TextureRef, Wrap};
 use crate::texture::{DecodedTexture, PrepareOptions, PreparedFormat, PreparedTexture};
 use glam::Mat4;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// What a texture holds, which decides how its mips are built.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,8 +31,12 @@ pub(super) fn write<'m>(model: &'m Model, options: &WriteOptions) -> Result<Vec<
     validate(model)?;
     let mut writer = Writer::default();
 
-    // Textures, deduplicated by content and role.
-    let mut texture_index: HashMap<(u64, Role), usize> = HashMap::new();
+    // Textures, deduplicated by content and role. A hash bucket is only a
+    // filter: every candidate is compared for exact equality, so a hash
+    // collision can never substitute one image for another. Hashes of
+    // prepared chains are cached by their shared `Arc`.
+    let mut texture_buckets: HashMap<(u64, Role), Vec<usize>> = HashMap::new();
+    let mut prepared_hashes: HashMap<usize, u64> = HashMap::new();
     let mut texture_jobs: Vec<(&'m DecodedTexture, Role)> = Vec::new();
     let mut materials = Vec::with_capacity(model.materials.len());
     for material in &model.materials {
@@ -39,12 +47,27 @@ pub(super) fn write<'m>(model: &'m Model, options: &WriteOptions) -> Result<Vec<
             let Some(texture) = texture else {
                 return Ok(None);
             };
-            let key = (texture_key(texture)?, role);
-            let next = texture_jobs.len();
-            let index = *texture_index.entry(key).or_insert(next);
-            if index == next {
-                texture_jobs.push((texture, role));
+            let hash = texture_key(texture, &mut prepared_hashes);
+            let bucket = texture_buckets.entry((hash, role)).or_default();
+            let mut found = None;
+            for &candidate in bucket.iter() {
+                if same_texture_content(texture_jobs[candidate].0, texture) {
+                    found = Some(candidate);
+                    break;
+                }
             }
+            let index = match found {
+                Some(index) => index,
+                None => {
+                    let index = texture_jobs.len();
+                    if index >= MAX_TEXTURES {
+                        return Err("d3m: too many unique textures".into());
+                    }
+                    texture_jobs.push((texture, role));
+                    bucket.push(index);
+                    index
+                }
+            };
             Ok(Some(tex_ref(index, reference)))
         };
         let refd = |r: &'m Option<TextureRef>| (r.as_ref().map(|r| &r.texture), r.as_ref());
@@ -150,7 +173,7 @@ pub(super) fn write<'m>(model: &'m Model, options: &WriteOptions) -> Result<Vec<
                     .collect();
                 writer.add(
                     f32_bytes(&floats),
-                    Packing::filtered(0, 0, options.compress),
+                    Packing::filtered(4, 64, options.compress),
                 )
             });
             MSkin {
@@ -243,19 +266,156 @@ pub(super) fn write<'m>(model: &'m Model, options: &WriteOptions) -> Result<Vec<
         clips,
     };
     let json = serde_json::to_vec(&manifest).map_err(|error| format!("d3m: manifest: {error}"))?;
-    Ok(writer.finish(&json))
+    writer.finish(&json)
+}
+
+fn finite<const N: usize>(values: &[f32; N]) -> bool {
+    values.iter().all(|value| value.is_finite())
+}
+
+fn finite_slice(values: &[f32]) -> bool {
+    values.iter().all(|value| value.is_finite())
+}
+
+fn finite_values<const N: usize>(values: &[[f32; N]]) -> bool {
+    values.iter().all(finite)
+}
+
+/// Check an image's dimensions and that its storage agrees with them.
+fn validate_texture(texture: &DecodedTexture, what: &str) -> Result<(), String> {
+    if texture.width == 0 || texture.height == 0 || texture.width > 16384 || texture.height > 16384
+    {
+        return Err(format!(
+            "d3m: {what} has invalid dimensions {}x{}",
+            texture.width, texture.height
+        ));
+    }
+    let expected = (texture.width as usize)
+        .checked_mul(texture.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| format!("d3m: {what} is too large"))?;
+    match &texture.prepared {
+        Some(prepared) => {
+            if prepared.width() != texture.width || prepared.height() != texture.height {
+                return Err(format!(
+                    "d3m: {what} dims {}x{} differ from its prepared chain {}x{}",
+                    texture.width,
+                    texture.height,
+                    prepared.width(),
+                    prepared.height()
+                ));
+            }
+        }
+        None => {
+            if texture.pixels.len() != expected {
+                return Err(format!(
+                    "d3m: texture {}x{} has {} bytes of pixels",
+                    texture.width,
+                    texture.height,
+                    texture.pixels.len()
+                ));
+            }
+        }
+    }
+    if !texture.pixels.is_empty() && texture.pixels.len() != expected {
+        return Err(format!(
+            "d3m: texture {}x{} has {} bytes of pixels",
+            texture.width,
+            texture.height,
+            texture.pixels.len()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_texture_ref(reference: Option<&TextureRef>, what: &str) -> Result<(), String> {
+    let Some(reference) = reference else {
+        return Ok(());
+    };
+    validate_texture(&reference.texture, what)?;
+    if reference.tex_coord > 1 {
+        return Err(format!("d3m: {what} uses a UV set other than 0 or 1"));
+    }
+    if let Some(transform) = reference.transform {
+        if !finite(&transform.offset)
+            || !transform.rotation.is_finite()
+            || !finite(&transform.scale)
+            || transform.tex_coord.is_some_and(|uv| uv > 1)
+        {
+            return Err(format!("d3m: {what} has an invalid UV transform"));
+        }
+    }
+    Ok(())
 }
 
 /// Reject models the format (or the loader's validation) cannot hold.
+/// Running this before any encoding means an invalid model fails fast
+/// instead of spending minutes compressing textures for a file the reader
+/// would reject.
 fn validate(model: &Model) -> Result<(), String> {
+    if model.meshes.len() > MAX_MESHES
+        || model.materials.len() > MAX_MATERIALS
+        || model.nodes.len() > MAX_NODES
+        || model.skins.len() > MAX_SKINS
+        || model.clips.len() > MAX_CLIPS
+    {
+        return Err("d3m: model has too many meshes, materials, nodes, skins or clips".into());
+    }
+    for (index, node) in model.nodes.iter().enumerate() {
+        let q = node.rotation;
+        let length_squared = q.length_squared();
+        if !finite(&node.translation.to_array())
+            || !finite(&node.scale.to_array())
+            || !q.is_finite()
+            || !length_squared.is_finite()
+            || length_squared < 1e-12
+        {
+            return Err(format!("d3m: node {index} has an invalid transform"));
+        }
+        if node.children.iter().any(|&c| c >= model.nodes.len()) {
+            return Err(format!("d3m: node {index} names a missing child"));
+        }
+        if node.mesh.is_some_and(|m| m >= model.meshes.len())
+            || node.skin.is_some_and(|s| s >= model.skins.len())
+        {
+            return Err(format!("d3m: node {index} names a missing mesh or skin"));
+        }
+    }
+    super::read::roots(&model.nodes)?;
+
+    let mut max_joints = 0usize;
+    for (index, skin) in model.skins.iter().enumerate() {
+        if skin.joints.iter().any(|&j| j >= model.nodes.len()) {
+            return Err(format!("d3m: skin {index} names a missing joint node"));
+        }
+        if !skin.inverse_binds.is_empty() && skin.inverse_binds.len() != skin.joints.len() {
+            return Err(format!(
+                "d3m: skin {index} has {} inverse binds for {} joints",
+                skin.inverse_binds.len(),
+                skin.joints.len()
+            ));
+        }
+        if skin
+            .inverse_binds
+            .iter()
+            .any(|matrix| !finite(&matrix.to_cols_array()))
+        {
+            return Err(format!("d3m: skin {index} has a non-finite matrix"));
+        }
+        max_joints = max_joints.max(skin.joints.len());
+    }
+
     for (index, mesh) in model.meshes.iter().enumerate() {
         let n = mesh.positions.len();
         let bad = |what: &str| Err(format!("d3m: mesh {index} {what}"));
         if n == 0 || n > MAX_VERTICES {
             return bad("has no vertices or too many");
         }
-        if mesh.indices.is_empty() || mesh.indices.len() % 3 != 0 {
+        if mesh.indices.is_empty() || !mesh.indices.len().is_multiple_of(3) {
             return bad("needs a whole number of triangles");
+        }
+        if mesh.indices.len() > MAX_VERTICES * 6 {
+            return bad("has too many indices");
         }
         if mesh.indices.iter().any(|&i| i as usize >= n) {
             return bad("has an index outside its vertices");
@@ -274,6 +434,27 @@ fn validate(model: &Model) -> Result<(), String> {
         if mesh.joints.is_empty() != mesh.weights.is_empty() {
             return bad("needs both joints and weights");
         }
+        if !finite_values(&mesh.positions)
+            || !finite_values(&mesh.normals)
+            || !finite_values(&mesh.uvs)
+            || !finite_values(&mesh.uvs1)
+            || !finite_values(&mesh.tangents)
+            || !finite_values(&mesh.weights)
+        {
+            return bad("has a non-finite vertex value");
+        }
+        if mesh.is_skinned() {
+            if max_joints == 0 {
+                return bad("has skin weights but no skin joints");
+            }
+            for (joints, weights) in mesh.joints.iter().zip(&mesh.weights) {
+                for c in 0..4 {
+                    if weights[c] != 0.0 && joints[c] as usize >= max_joints {
+                        return bad("names a joint no skin has");
+                    }
+                }
+            }
+        }
         if mesh.material >= model.materials.len() {
             return bad("names a missing material");
         }
@@ -281,35 +462,130 @@ fn validate(model: &Model) -> Result<(), String> {
             return bad("names a missing node");
         }
     }
+
+    for (index, material) in model.materials.iter().enumerate() {
+        let name = if material.name.is_empty() {
+            format!("material {index}")
+        } else {
+            format!("material '{}'", material.name)
+        };
+        let scalars = [
+            material.metallic_factor,
+            material.roughness_factor,
+            material.emissive_strength,
+            material.alpha_cutoff,
+            material.normal_scale,
+            material.occlusion_strength,
+        ];
+        if !finite(&material.base_color)
+            || !finite(&material.emissive_factor)
+            || !scalars.iter().all(|value| value.is_finite())
+        {
+            return Err(format!("d3m: {name} has a non-finite factor"));
+        }
+        if let Some(texture) = &material.base_color_texture {
+            validate_texture(texture, &name)?;
+        }
+        validate_texture_ref(material.base_color_map.as_ref(), &name)?;
+        validate_texture_ref(material.metallic_roughness_texture.as_ref(), &name)?;
+        validate_texture_ref(material.normal_texture.as_ref(), &name)?;
+        validate_texture_ref(material.occlusion_texture.as_ref(), &name)?;
+        validate_texture_ref(material.emissive_texture.as_ref(), &name)?;
+    }
+
+    let mut total_channels = 0usize;
+    for (index, clip) in model.clips.iter().enumerate() {
+        let bad = |what: &str| Err(format!("d3m: clip {index} {what}"));
+        if !clip.duration.is_finite() {
+            return bad("has an invalid duration");
+        }
+        let mut last_key = 0.0f32;
+        for channel in &clip.channels {
+            if channel.keys.is_empty() {
+                continue;
+            }
+            total_channels += 1;
+            if total_channels > MAX_CHANNELS {
+                return Err("d3m: model has too many animation channels".into());
+            }
+            if channel.node >= model.nodes.len() {
+                return bad("has a channel naming a missing node");
+            }
+            let n = channel.keys.len();
+            if n > MAX_VERTICES {
+                return bad("has a channel with too many keys");
+            }
+            let comps = if channel.target == Target::Rotation {
+                4
+            } else {
+                3
+            };
+            let cubic = channel.interpolation == Interpolation::CubicSpline;
+            let mut previous = 0.0f32;
+            for key in &channel.keys {
+                if !key.time.is_finite() || key.time < 0.0 || key.time < previous {
+                    return bad("has invalid key times");
+                }
+                if !finite_slice(&key.value[..comps])
+                    || (cubic
+                        && (!finite_slice(&key.in_tangent[..comps])
+                            || !finite_slice(&key.out_tangent[..comps])))
+                {
+                    return bad("has a non-finite key value");
+                }
+                previous = key.time;
+                last_key = last_key.max(key.time);
+            }
+        }
+        let duration = clip.duration.max(last_key);
+        if !duration.is_finite() || duration < 0.0 {
+            return bad("has an invalid duration");
+        }
+    }
     Ok(())
 }
 
-/// Content hash of an image (prepared chains hash their encoded bytes).
-fn texture_key(texture: &DecodedTexture) -> Result<u64, String> {
+/// Cache-friendly content hash of an image (prepared chains hash their
+/// encoded bytes once per shared `Arc`).
+fn texture_key(texture: &DecodedTexture, cache: &mut HashMap<usize, u64>) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (texture.width, texture.height).hash(&mut hasher);
     match &texture.prepared {
         Some(prepared) => {
+            let key = Arc::as_ptr(prepared) as usize;
+            if let Some(&hash) = cache.get(&key) {
+                return hash;
+            }
             (1u8, prepared.format(), prepared.level_count()).hash(&mut hasher);
             prepared.data().hash(&mut hasher);
+            let hash = hasher.finish();
+            cache.insert(key, hash);
+            hash
         }
         None => {
-            if texture.pixels.len() != texture.width as usize * texture.height as usize * 4
-                || texture.width == 0
-                || texture.height == 0
-            {
-                return Err(format!(
-                    "d3m: texture {}x{} has {} bytes of pixels",
-                    texture.width,
-                    texture.height,
-                    texture.pixels.len()
-                ));
-            }
             0u8.hash(&mut hasher);
             texture.pixels.hash(&mut hasher);
+            hasher.finish()
         }
     }
-    Ok(hasher.finish())
+}
+
+/// Exact equality check for deduplication. A shared `Arc` is equal without
+/// touching its bytes; separate chains are compared byte for byte.
+fn same_texture_content(a: &DecodedTexture, b: &DecodedTexture) -> bool {
+    if a.width != b.width || a.height != b.height {
+        return false;
+    }
+    match (&a.prepared, &b.prepared) {
+        (Some(x), Some(y)) => {
+            Arc::ptr_eq(x, y)
+                || (x.format() == y.format()
+                    && x.level_count() == y.level_count()
+                    && x.data() == y.data())
+        }
+        (None, None) => a.pixels == b.pixels,
+        _ => false,
+    }
 }
 
 /// A texture reference; `None` (a bare base colour texture) takes the
@@ -417,11 +693,21 @@ fn encode_texture(
 }
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
 }
 
 fn u16_bytes(values: impl IntoIterator<Item = u16>) -> Vec<u8> {
-    values.into_iter().flat_map(|v| v.to_le_bytes()).collect()
+    let mut out = Vec::new();
+    let iter = values.into_iter();
+    out.reserve(iter.size_hint().0 * 2);
+    for value in iter {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
 }
 
 fn attrs_mut(mesh: &mut MMesh) -> impl Iterator<Item = &mut MAttr> {

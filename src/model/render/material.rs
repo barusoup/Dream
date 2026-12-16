@@ -2,9 +2,9 @@ use super::pipeline::{create_pbr_pipeline, create_pbr_shadow_pipeline};
 use super::{MaterialFactors, PbrMaterialGpu, PbrState, scene_set_layout};
 use crate::gfx::vulkan::GpuContext;
 use crate::model::Material;
-use crate::texture::{self, GpuTexture, TextureFormat, TextureOptions};
+use crate::texture::{self, GpuTexture, PreparedTexture, TextureFormat, TextureOptions};
 use ash::vk;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 // ---------------------------------------------------------------- PBR path
 
@@ -61,9 +61,90 @@ impl PbrFallbacks {
     }
 }
 
+/// Identity of an uploaded PBR map: prepared source, dimensions, format and
+/// sampler. Models referencing the same prepared texture share one GPU image
+/// and one upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PbrTextureKey {
+    source: usize,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    sampler: texture::SamplerDesc,
+}
+
+/// Weak cache of prepared PBR textures owned by the renderer's materials.
+/// Both the image and its source are weak: entries never keep a model alive,
+/// stale entries are rejected by source identity, and dead entries are pruned
+/// periodically and on lookup.
+struct PbrCacheEntry {
+    texture: Weak<GpuTexture>,
+    source: Weak<PreparedTexture>,
+}
+
+#[derive(Default)]
+pub(crate) struct PbrTextureCache {
+    entries: std::collections::HashMap<PbrTextureKey, PbrCacheEntry>,
+    prune_at: usize,
+}
+
+impl PbrTextureCache {
+    fn get(
+        &mut self,
+        key: PbrTextureKey,
+        source: &Arc<PreparedTexture>,
+    ) -> Option<Arc<GpuTexture>> {
+        let entry = self.entries.get(&key)?;
+        let same_source = entry
+            .source
+            .upgrade()
+            .is_some_and(|alive| Arc::as_ptr(&alive) == Arc::as_ptr(source));
+        if !same_source {
+            self.entries.remove(&key);
+            return None;
+        }
+        match entry.texture.upgrade() {
+            Some(texture) => Some(texture),
+            None => {
+                self.entries.remove(&key);
+                None
+            }
+        }
+    }
+
+    fn put(
+        &mut self,
+        key: PbrTextureKey,
+        source: &Arc<PreparedTexture>,
+        texture: &Arc<GpuTexture>,
+    ) {
+        let prune_at = if self.prune_at == 0 {
+            256
+        } else {
+            self.prune_at
+        };
+        if self.entries.len() >= prune_at {
+            self.entries.retain(|_, entry| {
+                entry.texture.strong_count() > 0 && entry.source.strong_count() > 0
+            });
+            self.prune_at = (self.entries.len() * 2).max(256);
+        } else {
+            self.prune_at = prune_at;
+        }
+        self.entries.insert(
+            key,
+            PbrCacheEntry {
+                texture: Arc::downgrade(texture),
+                source: Arc::downgrade(source),
+            },
+        );
+    }
+}
+
 /// One material map: real pixels when present, else a neutral 1x1 that is
 /// identity under the factor multiply (black for emissive, flat normal for
 /// the normal map, white elsewhere).
+#[allow(clippy::too_many_arguments)]
 fn map_texture(
     ctx: &Arc<GpuContext>,
     label: &str,
@@ -71,6 +152,7 @@ fn map_texture(
     fallback: [u8; 4],
     format: TextureFormat,
     shared_fallback: Option<&Arc<GpuTexture>>,
+    cache: &mut PbrTextureCache,
 ) -> Arc<GpuTexture> {
     match map {
         Some(reference) => {
@@ -95,17 +177,29 @@ fn map_texture(
                 sampler,
                 mip_levels: None,
             };
-            Arc::new(match &reference.texture.prepared {
-                Some(prepared) => GpuTexture::from_prepared(ctx, label, prepared, options),
-                None => GpuTexture::from_rgba8(
+            let Some(prepared) = &reference.texture.prepared else {
+                return Arc::new(GpuTexture::from_rgba8(
                     ctx,
                     label,
                     &reference.texture.pixels,
                     reference.texture.width,
                     reference.texture.height,
                     options,
-                ),
-            })
+                ));
+            };
+            let key = PbrTextureKey {
+                source: Arc::as_ptr(prepared) as usize,
+                width: reference.texture.width,
+                height: reference.texture.height,
+                format,
+                sampler,
+            };
+            if let Some(texture) = cache.get(key, prepared) {
+                return texture;
+            }
+            let texture = Arc::new(GpuTexture::from_prepared(ctx, label, prepared, options));
+            cache.put(key, prepared, &texture);
+            texture
         }
         None => {
             if let Some(shared) = shared_fallback {
@@ -148,6 +242,7 @@ impl PbrMaterialGpu {
         layout: vk::DescriptorSetLayout,
         material: &Material,
         fallbacks: Option<&PbrFallbacks>,
+        cache: &mut PbrTextureCache,
     ) -> Self {
         let name = material.name.as_str();
         let textures: Vec<Arc<GpuTexture>> = vec![
@@ -158,6 +253,7 @@ impl PbrMaterialGpu {
                 [255; 4],
                 TextureFormat::Srgb,
                 fallbacks.map(|f| &f.white_srgb),
+                cache,
             ),
             map_texture(
                 ctx,
@@ -166,6 +262,7 @@ impl PbrMaterialGpu {
                 [255; 4],
                 TextureFormat::Linear,
                 fallbacks.map(|f| &f.white_linear),
+                cache,
             ),
             map_texture(
                 ctx,
@@ -174,6 +271,7 @@ impl PbrMaterialGpu {
                 [128, 128, 255, 255],
                 TextureFormat::Linear,
                 fallbacks.map(|f| &f.flat_normal),
+                cache,
             ),
             map_texture(
                 ctx,
@@ -182,6 +280,7 @@ impl PbrMaterialGpu {
                 [255; 4],
                 TextureFormat::Linear,
                 fallbacks.map(|f| &f.white_linear),
+                cache,
             ),
             map_texture(
                 ctx,
@@ -190,6 +289,7 @@ impl PbrMaterialGpu {
                 [0; 4],
                 TextureFormat::Srgb,
                 fallbacks.map(|f| &f.black_srgb),
+                cache,
             ),
         ];
 
@@ -534,6 +634,7 @@ impl PbrState {
             layout,
             dsl_material,
             fallbacks,
+            textures: PbrTextureCache::default(),
         }
     }
 }

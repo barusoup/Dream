@@ -1,6 +1,6 @@
 //! The `.d3m` container: header, section table, manifest and section
-//! payloads, with per-section CRC-32, optional DEFLATE and the lane-delta
-//! filter. See the module docs of [`super`] for the byte layout.
+//! payloads, with per-section CRC-32, optional Zstandard compression and the
+//! lane-delta filter. See the module docs of [`super`] for the byte layout.
 
 use std::borrow::Cow;
 
@@ -16,7 +16,17 @@ pub(super) const MAX_MANIFEST: usize = 64 << 20;
 pub(super) const MAX_SECTION: u64 = 1 << 32;
 
 pub(super) const CODEC_NONE: u8 = 0;
-pub(super) const CODEC_DEFLATE: u8 = 1;
+pub(super) const CODEC_ZSTD: u8 = 2;
+
+/// Zstandard level the writer uses. Level 12 captures nearly all of level
+/// 19's ratio on block-compressed textures while compressing several times
+/// faster, so packing stays hidden behind encoding.
+const ZSTD_LEVEL: i32 = 12;
+/// Largest Zstandard window the reader accepts (64 MiB).
+const ZSTD_MAX_WINDOW_LOG: u32 = 26;
+/// Stack buffers serve every real filter element (the largest is a 64-byte
+/// matrix or cubic key); larger hostile strides use a heap fallback.
+const STACK_STRIDE: usize = 64;
 
 /// One section table entry.
 #[derive(Clone, Copy, Debug)]
@@ -111,7 +121,7 @@ impl<'a> Container<'a> {
                 stored: u64_at(bytes, at + 16),
                 raw: u64_at(bytes, at + 24),
             };
-            if entry.codec > CODEC_DEFLATE {
+            if !matches!(entry.codec, CODEC_NONE | CODEC_ZSTD) {
                 return Err(format!(
                     "d3m: section {index} has unknown codec {}",
                     entry.codec
@@ -123,12 +133,13 @@ impl<'a> Container<'a> {
             {
                 return Err(format!("d3m: section {index} has an invalid filter"));
             }
-            // DEFLATE expands at most ~1032:1, so a larger claim is a lie
-            // (and would allocate before inflating fails).
+            // A Zstandard RLE block expands at most ~32768:1, so a larger
+            // claim is a lie (and would allocate before decoding fails). The
+            // bound also sizes the output buffer before bulk decoding.
             if entry.raw > MAX_SECTION
                 || (entry.codec == CODEC_NONE && entry.raw != entry.stored)
-                || (entry.codec == CODEC_DEFLATE
-                    && entry.raw > entry.stored.saturating_mul(1040).saturating_add(64))
+                || (entry.codec == CODEC_ZSTD
+                    && entry.raw > entry.stored.saturating_mul(40_000).saturating_add(256))
             {
                 return Err(format!("d3m: section {index} has an invalid length"));
             }
@@ -158,10 +169,10 @@ impl<'a> Container<'a> {
         self.entries.get(index)
     }
 
-    /// The decoded bytes of section `index`, which must decode to exactly
-    /// `expected` bytes (the manifest's view; this also bounds the
-    /// decompression). Borrowed from the file when stored plain.
-    pub fn section(&self, index: usize, expected: usize) -> Result<Cow<'a, [u8]>, String> {
+    /// Decode section `index`'s stored bytes (checksum, decompression) while
+    /// leaving an optional lane filter lazy. The result must decode to
+    /// exactly `expected` bytes.
+    pub(super) fn decode(&self, index: usize, expected: usize) -> Result<Section<'a>, String> {
         let entry = self
             .entries
             .get(index)
@@ -172,38 +183,181 @@ impl<'a> Container<'a> {
                 entry.raw
             ));
         }
-        let start = entry.offset as usize;
-        let stored = &self.bytes[start..start + entry.stored as usize];
+        let start = usize::try_from(entry.offset)
+            .map_err(|_| format!("d3m: section {index} offset is out of range"))?;
+        let stored_len = usize::try_from(entry.stored)
+            .map_err(|_| format!("d3m: section {index} length is out of range"))?;
+        let end = start
+            .checked_add(stored_len)
+            .filter(|&end| end <= self.bytes.len())
+            .ok_or_else(|| format!("d3m: section {index} runs past the end of the file"))?;
+        let stored = &self.bytes[start..end];
         if crc32fast::hash(stored) != entry.crc {
             return Err(format!(
                 "d3m: section {index} checksum mismatch (corrupt file)"
             ));
         }
-        let mut data: Cow<'a, [u8]> = match entry.codec {
-            CODEC_DEFLATE => {
-                let mut out = vec![0u8; expected];
-                let written = miniz_oxide::inflate::decompress_slice_iter_to_slice(
-                    &mut out,
-                    std::iter::once(stored),
-                    false,
-                    true,
-                )
-                .map_err(|status| format!("d3m: section {index} does not inflate: {status:?}"))?;
-                if written != expected {
-                    return Err(format!(
-                        "d3m: section {index} inflates to {written} bytes, expected {expected}"
-                    ));
-                }
-                Cow::Owned(out)
-            }
+        let data: Cow<'a, [u8]> = match entry.codec {
+            CODEC_ZSTD => Cow::Owned(decode_zstd(stored, expected, index)?),
             _ => Cow::Borrowed(stored),
         };
-        if entry.lane != 0 {
-            let mut owned = data.into_owned();
-            unfilter(&mut owned, entry.lane as usize, entry.stride as usize);
-            data = Cow::Owned(owned);
+        Ok(Section {
+            data,
+            lane: entry.lane as usize,
+            stride: entry.stride as usize,
+        })
+    }
+
+    /// The fully decoded bytes of section `index`. Used by format tests.
+    #[cfg(test)]
+    pub fn section(&self, index: usize, expected: usize) -> Result<Vec<u8>, String> {
+        let section = self.decode(index, expected)?;
+        let mut out = Vec::with_capacity(expected);
+        section.for_each_chunk(1, |bytes| out.extend_from_slice(bytes));
+        Ok(out)
+    }
+}
+
+/// Decode a Zstandard section into exactly `expected` bytes. The manifest
+/// and parse-time ratio bound cap the allocation, and the window limit stops
+/// a tiny frame from requesting a huge decode table.
+fn decode_zstd(stored: &[u8], expected: usize, index: usize) -> Result<Vec<u8>, String> {
+    if expected > stored.len().saturating_mul(40_000).saturating_add(256) {
+        return Err(format!("d3m: section {index} has an invalid length"));
+    }
+    let mut decoder = zstd::bulk::Decompressor::new()
+        .map_err(|error| format!("d3m: section {index} zstd init: {error}"))?;
+    decoder
+        .window_log_max(ZSTD_MAX_WINDOW_LOG)
+        .map_err(|error| format!("d3m: section {index} zstd window: {error}"))?;
+    // The parse-time ratio bound caps this allocation, and the exact output
+    // slice lets the decoder write straight into it without streaming copies.
+    let mut out = vec![0u8; expected];
+    let written = decoder
+        .decompress_to_buffer(stored, &mut out)
+        .map_err(|error| format!("d3m: section {index} does not decompress: {error}"))?;
+    if written != expected {
+        return Err(format!(
+            "d3m: section {index} decompresses to {written} bytes, expected {expected}"
+        ));
+    }
+    Ok(out)
+}
+
+/// A decoded section whose lane filter, if any, is applied lazily while
+/// callers consume elements. This avoids materialising a second full-size
+/// copy of every filtered mesh, skin and animation section.
+pub(super) struct Section<'a> {
+    data: Cow<'a, [u8]>,
+    lane: usize,
+    stride: usize,
+}
+
+impl<'a> Section<'a> {
+    /// Stored bytes without filter decoding. Valid only for unfiltered
+    /// sections; texture readers reject filtered texture sections first.
+    pub fn into_data(self) -> Cow<'a, [u8]> {
+        debug_assert_eq!(self.lane, 0);
+        self.data
+    }
+
+    /// Visit every `chunk`-byte chunk of the unfiltered section in order.
+    /// Filtered elements decode into one element buffer and flow through a
+    /// chunk accumulator, so no section-sized temporary is ever allocated;
+    /// even a hostile stride that differs from the chunk size stays bounded.
+    /// `chunk` must divide the section length and be non-zero.
+    pub fn for_each_chunk(&self, chunk: usize, mut f: impl FnMut(&[u8])) {
+        debug_assert!(chunk > 0 && self.data.len().is_multiple_of(chunk));
+        if self.lane == 0 {
+            for bytes in self.data.chunks_exact(chunk) {
+                f(bytes);
+            }
+            return;
         }
-        Ok(data)
+        if self.stride == chunk {
+            for_each_filtered_element(&self.data, self.lane, self.stride, f);
+            return;
+        }
+        let mut pending = Vec::with_capacity(chunk);
+        for_each_filtered_element(&self.data, self.lane, self.stride, |elem| {
+            let mut rest = elem;
+            while !rest.is_empty() {
+                let take = (chunk - pending.len()).min(rest.len());
+                pending.extend_from_slice(&rest[..take]);
+                rest = &rest[take..];
+                if pending.len() == chunk {
+                    f(&pending);
+                    pending.clear();
+                }
+            }
+        });
+        debug_assert!(pending.is_empty());
+    }
+}
+
+/// Call `f` with each unfiltered element of a filtered section, keeping only
+/// one element and the running per-lane prefix sums in memory.
+fn for_each_filtered_element(planes: &[u8], lane: usize, stride: usize, mut f: impl FnMut(&[u8])) {
+    let n = planes.len() / stride;
+    let lanes = stride / lane;
+    if stride <= STACK_STRIDE {
+        let mut acc = [0u32; STACK_STRIDE];
+        let mut elem = [0u8; STACK_STRIDE];
+        decode_filtered_elements(
+            planes,
+            lane,
+            stride,
+            n,
+            &mut acc[..lanes],
+            &mut elem[..stride],
+            &mut f,
+        );
+    } else {
+        let mut acc = vec![0u32; lanes];
+        let mut elem = vec![0u8; stride];
+        decode_filtered_elements(planes, lane, stride, n, &mut acc, &mut elem, &mut f);
+    }
+}
+
+/// Shared decoder for one filtered element at a time.
+fn decode_filtered_elements(
+    planes: &[u8],
+    lane: usize,
+    stride: usize,
+    n: usize,
+    acc: &mut [u32],
+    elem: &mut [u8],
+    f: &mut impl FnMut(&[u8]),
+) {
+    for e in 0..n {
+        for j in (0..stride).step_by(lane) {
+            let g = j / lane;
+            match lane {
+                1 => {
+                    let v = (acc[g] as u8).wrapping_add(planes[j * n + e]);
+                    acc[g] = u32::from(v);
+                    elem[j] = v;
+                }
+                2 => {
+                    let d = u16::from_le_bytes([planes[j * n + e], planes[(j + 1) * n + e]]);
+                    let v = (acc[g] as u16).wrapping_add(d);
+                    acc[g] = u32::from(v);
+                    elem[j..j + 2].copy_from_slice(&v.to_le_bytes());
+                }
+                _ => {
+                    let d = u32::from_le_bytes([
+                        planes[j * n + e],
+                        planes[(j + 1) * n + e],
+                        planes[(j + 2) * n + e],
+                        planes[(j + 3) * n + e],
+                    ]);
+                    let v = acc[g].wrapping_add(d);
+                    acc[g] = v;
+                    elem[j..j + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        f(elem);
     }
 }
 
@@ -211,68 +365,49 @@ impl<'a> Container<'a> {
 /// `stride`-byte element becomes its difference from the same lane of the
 /// previous element (wrapping), then the bytes are split into `stride`
 /// planes (byte k of every element together). Neighbouring vertices and keys
-/// are similar, so the planes hold long runs of small values that DEFLATE
-/// packs far better than the interleaved values.
+/// are similar, so the planes hold long runs of small values that the
+/// compressor packs far better than the interleaved values.
 pub(super) fn filter(data: &[u8], lane: usize, stride: usize) -> Vec<u8> {
+    debug_assert!(lane != 0 && stride.is_multiple_of(lane));
     let n = data.len() / stride;
-    let mut delta = data.to_vec();
-    for e in (1..n).rev() {
+    let mut out = vec![0u8; data.len()];
+    for e in (0..n).rev() {
         for j in (0..stride).step_by(lane) {
             let cur = e * stride + j;
-            let prev = cur - stride;
+            let prev = cur.wrapping_sub(stride);
             match lane {
-                1 => delta[cur] = data[cur].wrapping_sub(data[prev]),
+                1 => {
+                    let prev_byte = if e == 0 { 0 } else { data[prev] };
+                    out[j * n + e] = data[cur].wrapping_sub(prev_byte);
+                }
                 2 => {
-                    let v = u16::from_le_bytes([data[cur], data[cur + 1]])
-                        .wrapping_sub(u16::from_le_bytes([data[prev], data[prev + 1]]));
-                    delta[cur..cur + 2].copy_from_slice(&v.to_le_bytes());
+                    let a = u16::from_le_bytes([data[cur], data[cur + 1]]);
+                    let b = if e == 0 {
+                        0
+                    } else {
+                        u16::from_le_bytes([data[prev], data[prev + 1]])
+                    };
+                    let d = a.wrapping_sub(b).to_le_bytes();
+                    out[j * n + e] = d[0];
+                    out[(j + 1) * n + e] = d[1];
                 }
                 _ => {
                     let a = u32::from_le_bytes(data[cur..cur + 4].try_into().expect("lane"));
-                    let b = u32::from_le_bytes(data[prev..prev + 4].try_into().expect("lane"));
-                    delta[cur..cur + 4].copy_from_slice(&a.wrapping_sub(b).to_le_bytes());
+                    let b = if e == 0 {
+                        0
+                    } else {
+                        u32::from_le_bytes(data[prev..prev + 4].try_into().expect("lane"))
+                    };
+                    let d = a.wrapping_sub(b).to_le_bytes();
+                    out[j * n + e] = d[0];
+                    out[(j + 1) * n + e] = d[1];
+                    out[(j + 2) * n + e] = d[2];
+                    out[(j + 3) * n + e] = d[3];
                 }
             }
-        }
-    }
-    let mut out = vec![0u8; data.len()];
-    for e in 0..n {
-        for k in 0..stride {
-            out[k * n + e] = delta[e * stride + k];
         }
     }
     out
-}
-
-/// Inverse of [`filter`], in place.
-pub(super) fn unfilter(data: &mut [u8], lane: usize, stride: usize) {
-    let n = data.len() / stride;
-    let planes = data.to_vec();
-    for k in 0..stride {
-        let plane = &planes[k * n..(k + 1) * n];
-        for (e, &byte) in plane.iter().enumerate() {
-            data[e * stride + k] = byte;
-        }
-    }
-    for e in 1..n {
-        for j in (0..stride).step_by(lane) {
-            let cur = e * stride + j;
-            let prev = cur - stride;
-            match lane {
-                1 => data[cur] = data[cur].wrapping_add(data[prev]),
-                2 => {
-                    let v = u16::from_le_bytes([data[cur], data[cur + 1]])
-                        .wrapping_add(u16::from_le_bytes([data[prev], data[prev + 1]]));
-                    data[cur..cur + 2].copy_from_slice(&v.to_le_bytes());
-                }
-                _ => {
-                    let a = u32::from_le_bytes(data[cur..cur + 4].try_into().expect("lane"));
-                    let b = u32::from_le_bytes(data[prev..prev + 4].try_into().expect("lane"));
-                    data[cur..cur + 4].copy_from_slice(&a.wrapping_add(b).to_le_bytes());
-                }
-            }
-        }
-    }
 }
 
 /// A section the writer has encoded.
@@ -295,7 +430,7 @@ pub(super) struct Packing {
     pub lane: u8,
     /// Element size the filter walks.
     pub stride: u16,
-    /// Try DEFLATE; kept only when it saves at least 5%.
+    /// Compress when it saves at least 5%.
     pub compress: bool,
 }
 
@@ -316,15 +451,16 @@ impl Packing {
     }
 }
 
-/// Filter and DEFLATE one section when that pays.
+/// Filter and compress one section when that pays.
 fn pack(raw: &[u8], packing: Packing) -> Stored {
     let mut chosen: Option<(u8, u16, Vec<u8>)> = None;
     if packing.compress && raw.len() >= 64 {
         let filtered = (packing.lane != 0 && packing.stride != 0)
             .then(|| filter(raw, packing.lane as usize, packing.stride as usize));
         let source = filtered.as_deref().unwrap_or(raw);
-        let packed = miniz_oxide::deflate::compress_to_vec(source, 8);
-        if (packed.len() as f64) <= raw.len() as f64 * 0.95 {
+        if let Ok(packed) = zstd::bulk::compress(source, ZSTD_LEVEL)
+            && (packed.len() as f64) <= raw.len() as f64 * 0.95
+        {
             let (lane, stride) = if filtered.is_some() {
                 (packing.lane, packing.stride)
             } else {
@@ -334,7 +470,7 @@ fn pack(raw: &[u8], packing: Packing) -> Stored {
         }
     }
     let (codec, lane, stride, bytes) = match chosen {
-        Some((lane, stride, packed)) => (CODEC_DEFLATE, lane, stride, packed),
+        Some((lane, stride, packed)) => (CODEC_ZSTD, lane, stride, packed),
         None => (CODEC_NONE, 0, 0, raw.to_vec()),
     };
     Stored {
@@ -365,31 +501,48 @@ impl Writer {
 
     /// Pack every section, then lay out header, table, manifest and
     /// payloads.
-    pub fn finish(self, manifest: &[u8]) -> Vec<u8> {
+    pub fn finish(self, manifest: &[u8]) -> Result<Vec<u8>, String> {
+        let count = self.pending.len();
+        if count > MAX_SECTIONS
+            || manifest.len() > MAX_MANIFEST
+            || manifest.len() > u32::MAX as usize
+        {
+            return Err("d3m: model is too large for one file".into());
+        }
         // Largest first so one big texture does not finish last alone.
-        let mut order: Vec<usize> = (0..self.pending.len()).collect();
+        let mut order: Vec<usize> = (0..count).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(self.pending[i].0.len()));
         let packed = super::par_map(&order, |&i| {
             let (raw, packing) = &self.pending[i];
             Ok(pack(raw, *packing))
         })
         .expect("packing cannot fail");
-        let mut sections: Vec<Option<Stored>> = (0..order.len()).map(|_| None).collect();
+        let mut sections: Vec<Option<Stored>> = (0..count).map(|_| None).collect();
         for (i, stored) in order.into_iter().zip(packed) {
             sections[i] = Some(stored);
         }
         let mut sections: Vec<Stored> = sections.into_iter().map(|s| s.expect("packed")).collect();
 
-        let count = sections.len();
         let table_end = HEADER_LEN + count * ENTRY_LEN;
+        if table_end > u32::MAX as usize {
+            return Err("d3m: too many sections for one file".into());
+        }
         let mut cursor = (table_end + manifest.len()).next_multiple_of(ALIGN);
         for section in &mut sections {
-            section.entry.offset = cursor as u64;
-            cursor = (cursor + section.bytes.len()).next_multiple_of(ALIGN);
+            section.entry.offset = u64::try_from(cursor)
+                .map_err(|_| "d3m: model is too large for this platform".to_string())?;
+            cursor = cursor
+                .checked_add(section.bytes.len())
+                .and_then(|end| end.checked_next_multiple_of(ALIGN))
+                .ok_or("d3m: model is too large for one file")?;
         }
-        let total = sections.last().map_or(table_end + manifest.len(), |s| {
-            s.entry.offset as usize + s.bytes.len()
-        });
+        let total = match sections.last() {
+            Some(last) => usize::try_from(last.entry.offset)
+                .ok()
+                .and_then(|offset| offset.checked_add(last.bytes.len()))
+                .ok_or("d3m: model is too large for one file")?,
+            None => table_end + manifest.len(),
+        };
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
@@ -415,6 +568,6 @@ impl Writer {
             out.extend_from_slice(&section.bytes);
         }
         debug_assert_eq!(out.len(), total);
-        out
+        Ok(out)
     }
 }

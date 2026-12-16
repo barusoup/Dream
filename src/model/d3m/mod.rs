@@ -9,8 +9,9 @@
 //! fast and stay small, in memory as well as on disk:
 //!
 //! - Textures are stored GPU-ready: a BC7 (or RGBA8) mip chain uploads with
-//!   one buffer copy per level. There is no image decode and no mip
-//!   generation at load, and BC7 holds a texel in one byte instead of four.
+//!   one buffer copy per level. Uploads need no image decode or GPU mip
+//!   generation, and BC7 holds a texel in one byte instead of four. Equal
+//!   textures in the same usage role are stored once.
 //! - Vertex attributes are quantised within a stated error: positions as
 //!   unorm16 inside the mesh bounds (default tolerance 0.2 mm), normals and
 //!   tangents as 16-bit octahedral vectors (under 0.01 degrees), UVs as
@@ -18,8 +19,9 @@
 //!   tolerance does not allow stays `f32`.
 //! - Triangles are reordered for the post-transform vertex cache and
 //!   vertices renumbered in first-use order.
-//! - Each section is optionally delta-filtered and DEFLATE-compressed, and
-//!   checked with CRC-32. Textures and meshes decode in parallel.
+//! - Each section is optionally delta-filtered and Zstandard-compressed, and
+//!   checked with CRC-32. Textures and meshes decode in parallel; section
+//!   packing also runs in parallel.
 //!
 //! Loading validates everything a renderer relies on (index ranges, finite
 //! values, a node forest, references in range, joint indices inside the
@@ -41,7 +43,7 @@
 //!   manifest crc     u32      CRC-32 of the manifest bytes
 //!   file length      u64
 //! section table (count * 32 bytes)
-//!   codec            u8       0 stored, 1 DEFLATE (raw, no zlib header)
+//!   codec            u8       0 stored, 2 Zstandard (write)
 //!   lane             u8       delta filter lane: 0 (none), 1, 2 or 4 bytes
 //!   stride           u16      element size the filter walks (0 if none)
 //!   crc              u32      CRC-32 of the stored bytes
@@ -55,7 +57,7 @@
 //! The filter turns each `lane`-byte integer of every `stride`-byte element
 //! into its wrapping difference from the previous element, then stores the
 //! bytes as `stride` planes (byte `k` of every element together). Decoding
-//! inflates, un-planes and prefix-sums.
+//! decompresses, un-planes and prefix-sums lazily into destination arrays.
 //!
 //! The manifest names payloads by section index. Vertex formats:
 //! positions `f32x3` or `unorm16x3` (with `min`/`max`), normals `f32x3` or
@@ -78,6 +80,11 @@
 //! # Ok::<(), String>(())
 //! ```
 //!
+//! # Format licence
+//!
+//! `.d3m` is proprietary to Dream. Other applications may adapt or
+//! reimplement it only in open-source software that is not run for profit.
+//!
 //! The `d3m_convert` binary converts glTF/GLB files from the command line.
 
 mod container;
@@ -94,8 +101,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const MAX_TEXTURES: usize = 65_536;
 const MAX_MESHES: usize = 65_536;
+const MAX_MATERIALS: usize = 65_536;
 const MAX_NODES: usize = 1 << 20;
+const MAX_SKINS: usize = 65_536;
+const MAX_CLIPS: usize = 65_536;
+const MAX_CHANNELS: usize = 1 << 20;
 const MAX_VERTICES: usize = 1 << 26;
+/// Upper bound on the decoded payload, transient decode buffers and manifest
+/// structures a single file may ask for. This stops tiny compressed files
+/// from demanding unbounded memory.
+const MAX_DECODED_BYTES: u64 = 2 << 30;
 
 /// How [`Model::to_d3m`] stores textures.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -129,7 +144,8 @@ pub struct WriteOptions {
     pub uv_tolerance: f32,
     /// Reorder triangles and vertices for the GPU (drops unused vertices).
     pub optimize: bool,
-    /// DEFLATE sections where it saves at least 5%.
+    /// Compress sections (Zstandard, after an optional delta filter) where
+    /// that saves at least 5%.
     pub compress: bool,
 }
 

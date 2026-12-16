@@ -20,7 +20,7 @@ use crate::gfx::{DrawCtx, ScenePass};
 use crate::texture::{self, GpuTexture, TextureFormat, TextureOptions};
 use ash::vk;
 use glam::Mat4;
-pub(crate) use material::{PbrFallbacks, pack_transform, pbr_vertex_buffer};
+pub(crate) use material::{PbrFallbacks, PbrTextureCache, pack_transform, pbr_vertex_buffer};
 use pipeline::{create_model_pipeline, create_model_shadow_pipeline};
 use std::sync::Arc;
 
@@ -152,6 +152,7 @@ enum Fade {
 pub struct MeshGpu {
     vertices: crate::gfx::GpuBuffer,
     indices: crate::gfx::GpuBuffer,
+    index_type: vk::IndexType,
     index_count: u32,
     material: usize,
     skinned: bool,
@@ -186,6 +187,7 @@ impl Drop for PbrMaterialGpu {
 /// GPU-side resources for one [`Model`]: buffers uploaded once, textures
 /// created lazily on first draw.
 pub struct ModelGpu {
+    ctx: Arc<GpuContext>,
     meshes: Vec<MeshGpu>,
     textures: Vec<Option<Arc<GpuTexture>>>,
     /// PBR material resources, built lazily on first `draw_pbr`.
@@ -212,20 +214,43 @@ impl ModelGpu {
                 let vertices = static_vertices(mesh);
                 ctx.create_vertex_buffer(&label, bytemuck::cast_slice(&vertices))
             };
-            #[cfg(target_endian = "little")]
-            let index_buffer = ctx.create_index_buffer(
-                &format!("model indices {}", mesh.name),
-                bytemuck::cast_slice(&mesh.indices),
-            );
-            #[cfg(not(target_endian = "little"))]
-            let index_buffer = {
-                let index_bytes: Vec<u8> = mesh
-                    .indices
-                    .iter()
-                    .flat_map(|index| index.to_le_bytes())
-                    .collect();
-                ctx.create_index_buffer(&format!("model indices {}", mesh.name), &index_bytes)
+            // Halve index bandwidth and memory whenever every index fits in
+            // 16 bits. Large meshes stay on 32-bit indices.
+            let use_u16 = mesh.indices.iter().copied().max().unwrap_or(0) <= u16::MAX as u32;
+            let index_type = if use_u16 {
+                vk::IndexType::UINT16
+            } else {
+                vk::IndexType::UINT32
             };
+            #[cfg(target_endian = "little")]
+            let index_data: std::borrow::Cow<'_, [u8]> = if use_u16 {
+                std::borrow::Cow::Owned(
+                    mesh.indices
+                        .iter()
+                        .flat_map(|&index| (index as u16).to_le_bytes())
+                        .collect(),
+                )
+            } else {
+                std::borrow::Cow::Borrowed(bytemuck::cast_slice(&mesh.indices))
+            };
+            #[cfg(not(target_endian = "little"))]
+            let index_data: std::borrow::Cow<'_, [u8]> = if use_u16 {
+                std::borrow::Cow::Owned(
+                    mesh.indices
+                        .iter()
+                        .flat_map(|&index| (index as u16).to_le_bytes())
+                        .collect(),
+                )
+            } else {
+                std::borrow::Cow::Owned(
+                    mesh.indices
+                        .iter()
+                        .flat_map(|index| index.to_le_bytes())
+                        .collect(),
+                )
+            };
+            let index_buffer =
+                ctx.create_index_buffer(&format!("model indices {}", mesh.name), &index_data);
             let node_transform = mesh
                 .node
                 .and_then(|node| rest_globals.get(node).copied())
@@ -233,6 +258,7 @@ impl ModelGpu {
             meshes.push(MeshGpu {
                 vertices: vertex_buffer,
                 indices: index_buffer,
+                index_type,
                 index_count: mesh.indices.len() as u32,
                 material: mesh.material,
                 skinned,
@@ -243,6 +269,7 @@ impl ModelGpu {
         let textures = (0..model.materials.len()).map(|_| None).collect();
         let pbr_materials = (0..model.materials.len()).map(|_| None).collect();
         Self {
+            ctx: Arc::clone(ctx),
             meshes,
             textures,
             pbr_materials,
@@ -296,6 +323,21 @@ impl ModelGpu {
                     ],
                     metallic: material.metallic_factor,
                 };
+                // BLAS geometry currently expects 32-bit indices. Meshes
+                // drawn through the compact 16-bit index buffer build a
+                // temporary 32-bit copy here, only when ray tracing is used.
+                let rt_u32_indices = (mesh.index_type == vk::IndexType::UINT16).then(|| {
+                    let bytes: Vec<u8> = cpu_mesh
+                        .indices
+                        .iter()
+                        .flat_map(|index| index.to_le_bytes())
+                        .collect();
+                    self.ctx.create_index_buffer("rt mesh indices", &bytes)
+                });
+                let indices = match &rt_u32_indices {
+                    Some(buffer) => buffer,
+                    None => &mesh.indices,
+                };
                 // Supply the CPU normals/indices when the mesh has them,
                 // so secondary ray hits shade with interpolated normals.
                 if cpu_mesh.normals.len() as u32 == vertex_count
@@ -305,7 +347,7 @@ impl ModelGpu {
                         &mesh.vertices,
                         std::mem::size_of::<ModelVertex>() as u32,
                         vertex_count,
-                        &mesh.indices,
+                        indices,
                         mesh.index_count,
                         mat,
                         &cpu_mesh.normals,
@@ -316,7 +358,7 @@ impl ModelGpu {
                         &mesh.vertices,
                         std::mem::size_of::<ModelVertex>() as u32,
                         vertex_count,
-                        &mesh.indices,
+                        indices,
                         mesh.index_count,
                         mat,
                     )
@@ -471,6 +513,10 @@ struct PbrState {
     layout: vk::PipelineLayout,
     dsl_material: vk::DescriptorSetLayout,
     fallbacks: PbrFallbacks,
+    /// Weak cache of GPU textures by prepared source, format and sampler.
+    /// Materials in different models that share the same prepared texture
+    /// reuse one image; dead entries are pruned on lookup.
+    textures: PbrTextureCache,
 }
 
 /// A frame slot's descriptor pools: chunks of 64 draws, grown on demand.
@@ -884,7 +930,7 @@ impl ModelRenderer {
                     cmd,
                     model.meshes[mesh_index].indices.buffer,
                     0,
-                    vk::IndexType::UINT32,
+                    model.meshes[mesh_index].index_type,
                 );
                 device.cmd_draw_indexed(cmd, model.meshes[mesh_index].index_count, 1, 0, 0, 0);
             }
@@ -1269,13 +1315,15 @@ impl ModelRenderer {
             ));
         }
         if model.pbr_materials[material_index].is_none() {
-            let pbr = self.pbr.as_ref().expect("PBR state built above");
+            let pbr = self.pbr.as_mut().expect("PBR state built above");
             let dsl_material = pbr.dsl_material;
+            let material = &model.model().materials[material_index];
             model.pbr_materials[material_index] = Some(Arc::new(PbrMaterialGpu::new(
                 &self.ctx,
                 dsl_material,
-                &model.model().materials[material_index],
+                material,
                 Some(&pbr.fallbacks),
+                &mut pbr.textures,
             )));
         }
         let material_gpu = model.pbr_materials[material_index].clone().unwrap();
@@ -1303,6 +1351,7 @@ impl ModelRenderer {
             .unwrap()
             .buffer;
         let index_buffer = model.meshes[mesh_index].indices.buffer;
+        let index_type = model.meshes[mesh_index].index_type;
         let index_count = model.meshes[mesh_index].index_count;
         let (device, cmd) = ctx.raw();
         unsafe {
@@ -1323,7 +1372,7 @@ impl ModelRenderer {
                 push,
             );
             device.cmd_bind_vertex_buffers(cmd, 0, &[vertex_buffer], &[0]);
-            device.cmd_bind_index_buffer(cmd, index_buffer, 0, vk::IndexType::UINT32);
+            device.cmd_bind_index_buffer(cmd, index_buffer, 0, index_type);
             device.cmd_draw_indexed(cmd, index_count, instances, 0, 0, 0);
         }
         self.calls += 1;

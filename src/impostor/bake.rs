@@ -17,7 +17,7 @@ use crate::gfx::GpuBuffer;
 #[cfg(test)]
 use crate::gfx::GpuImage;
 use crate::gfx::vulkan::GpuContext;
-use crate::model::render::{PbrFallbacks, PbrMaterialGpu, PbrVertex};
+use crate::model::render::{PbrFallbacks, PbrMaterialGpu, PbrTextureCache, PbrVertex};
 use crate::model::{Material, Model};
 #[cfg(test)]
 use crate::model::{TexelFilter, Wrap};
@@ -25,7 +25,7 @@ use ash::vk;
 use glam::Mat4;
 #[cfg(test)]
 use glam::{Vec2, Vec3};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 mod capture;
 mod geometry;
@@ -216,6 +216,7 @@ pub struct ImpostorBaker {
     base_dsl: vk::DescriptorSetLayout,
     post: PostPipes,
     pbr_fallbacks: PbrFallbacks,
+    pbr_textures: Mutex<PbrTextureCache>,
 }
 
 /// Destroys the capture and post-bake pipelines and their layouts. Without

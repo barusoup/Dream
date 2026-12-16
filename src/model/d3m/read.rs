@@ -1,17 +1,22 @@
 //! `.d3m` loading: validate the container and the manifest, then decode
 //! textures and meshes in parallel straight into [`Model`].
 
-use super::container::Container;
+use super::container::{Container, Section};
 use super::manifest::{
     MAttr, MChannel, MClip, MMaterial, MMesh, MNode, MTexRef, MTexture, Manifest,
 };
 use super::quantize::{oct_decode, unorm16_decode};
-use super::{MAX_MESHES, MAX_NODES, MAX_TEXTURES, MAX_VERTICES, par_map};
+use super::{
+    MAX_CHANNELS, MAX_CLIPS, MAX_DECODED_BYTES, MAX_MATERIALS, MAX_MESHES, MAX_NODES, MAX_SKINS,
+    MAX_TEXTURES, MAX_VERTICES, par_map,
+};
 use crate::model::anim::{AnimClip, Channel, Interpolation, Key, Target};
 use crate::model::{
     AlphaMode, Material, Mesh, Model, Node, Skin, TexelFilter, TextureRef, UvTransform, Wrap,
 };
-use crate::texture::{DecodedTexture, PrepareOptions, PreparedFormat, PreparedTexture};
+use crate::texture::{
+    DecodedTexture, PrepareOptions, PreparedFormat, PreparedTexture, mip_levels_for,
+};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,9 +28,13 @@ pub(super) fn load(bytes: &[u8]) -> Result<Model, String> {
     if manifest.textures.len() > MAX_TEXTURES
         || manifest.meshes.len() > MAX_MESHES
         || manifest.nodes.len() > MAX_NODES
+        || manifest.materials.len() > MAX_MATERIALS
+        || manifest.skins.len() > MAX_SKINS
+        || manifest.clips.len() > MAX_CLIPS
     {
-        return Err("d3m: too many textures, meshes or nodes".into());
+        return Err("d3m: too many textures, meshes, materials, nodes, skins or clips".into());
     }
+    check_budget(&container, &manifest)?;
 
     let mut model = Model {
         nodes: read_nodes(&manifest)?,
@@ -97,6 +106,130 @@ pub(super) fn load(bytes: &[u8]) -> Result<Model, String> {
     Ok(model)
 }
 
+/// Reject a manifest whose decoded payload would exceed the memory budget
+/// before any large allocation or decompression starts.
+fn check_budget(container: &Container, manifest: &Manifest) -> Result<(), String> {
+    // Count the parsed manifest structures and the model strings cloned from
+    // them as well as the decoded payload.
+    let mut total = 0u64;
+    fn add(total: &mut u64, bytes: u64) -> Result<(), String> {
+        *total = total.saturating_add(bytes);
+        if *total > MAX_DECODED_BYTES {
+            return Err(format!(
+                "d3m: model payload exceeds the {} MiB decoded-size limit",
+                MAX_DECODED_BYTES >> 20
+            ));
+        }
+        Ok(())
+    }
+    add(
+        &mut total,
+        (container.manifest.len() as u64).saturating_mul(2),
+    )?;
+    for texture in &manifest.textures {
+        match texture_kind(texture, container)? {
+            TextureKind::Prepared { expected, .. } => add(&mut total, expected as u64)?,
+            TextureKind::Encoded { .. } => {
+                let pixels = u64::from(texture.width) * u64::from(texture.height) * 4;
+                let chain: u64 = (0..mip_levels_for(texture.width, texture.height))
+                    .map(|level| {
+                        u64::from((texture.width >> level).max(1))
+                            * u64::from((texture.height >> level).max(1))
+                            * 4
+                    })
+                    .sum();
+                // Decoded section buffer, image decode working set and the
+                // prepared chain can coexist in one texture task.
+                let section = container
+                    .entry(texture.section as usize)
+                    .map_or(0, |entry| entry.raw);
+                add(
+                    &mut total,
+                    section
+                        .saturating_add(pixels.saturating_mul(2))
+                        .saturating_add(chain),
+                )?;
+            }
+        }
+    }
+    for (index, mesh) in manifest.meshes.iter().enumerate() {
+        let n = mesh.vertices;
+        if n == 0 || n > MAX_VERTICES {
+            return Err(format!("d3m: mesh {index} has {n} vertices"));
+        }
+        if mesh.indices == 0 || !mesh.indices.is_multiple_of(3) || mesh.indices > MAX_VERTICES * 6 {
+            return Err(format!("d3m: mesh {index} has {} indices", mesh.indices));
+        }
+        let vertices = n as u64;
+        let mut bytes = vertices * (12 + 4) + mesh.indices as u64 * 4;
+        if mesh.normal.is_some() {
+            bytes += vertices * 12;
+        }
+        if mesh.tangent.is_some() {
+            bytes += vertices * 16;
+        }
+        if mesh.uv0.is_some() {
+            bytes += vertices * 8;
+        }
+        if mesh.uv1.is_some() {
+            bytes += vertices * 8;
+        }
+        if mesh.joints.is_some() {
+            bytes += vertices * 8;
+        }
+        if mesh.weights.is_some() {
+            bytes += vertices * 16;
+        }
+        // Attributes decode one section at a time; allow the largest decoded
+        // section buffer beside the final arrays.
+        let raw_of = |attr: &MAttr| {
+            container
+                .entry(attr.section as usize)
+                .map_or(0, |entry| entry.raw)
+        };
+        let mut max_section = raw_of(&mesh.index);
+        for attr in [
+            Some(&mesh.position),
+            mesh.normal.as_ref(),
+            mesh.tangent.as_ref(),
+            mesh.uv0.as_ref(),
+            mesh.uv1.as_ref(),
+            mesh.joints.as_ref(),
+            mesh.weights.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            max_section = max_section.max(raw_of(attr));
+        }
+        add(&mut total, bytes.saturating_add(max_section))?;
+    }
+    for skin in &manifest.skins {
+        // Joint indices plus one 4x4 matrix per joint (identity when the
+        // section is absent), and a temporary decoded inverse-bind section.
+        add(&mut total, skin.joints.len() as u64 * 132)?;
+    }
+    let mut channels = 0usize;
+    let key_bytes = std::mem::size_of::<Key>() as u64;
+    for (index, clip) in manifest.clips.iter().enumerate() {
+        channels = channels.saturating_add(clip.channels.len());
+        if channels > MAX_CHANNELS {
+            return Err("d3m: too many animation channels".into());
+        }
+        for channel in &clip.channels {
+            if channel.keys == 0 || channel.keys > MAX_VERTICES {
+                return Err(format!(
+                    "d3m: clip {index} has a channel with no keys or too many"
+                ));
+            }
+            // Keys persist; the largest channel also holds its decoded value
+            // section and a shared times vector while reading.
+            add(&mut total, channel.keys as u64 * (key_bytes + 52))?;
+        }
+    }
+    Ok(())
+}
+
 fn finite<const N: usize>(values: &[f32; N]) -> bool {
     values.iter().all(|v| v.is_finite())
 }
@@ -109,10 +242,12 @@ fn read_nodes(manifest: &Manifest) -> Result<Vec<Node>, String> {
         .enumerate()
         .map(|(index, node): (usize, &MNode)| {
             let rotation = Quat::from_array(node.rotation);
+            let length_squared = rotation.length_squared();
             if !finite(&node.translation)
                 || !finite(&node.scale)
                 || !rotation.is_finite()
-                || rotation.length_squared() < 1e-12
+                || !length_squared.is_finite()
+                || length_squared < 1e-12
             {
                 return Err(format!("d3m: node {index} has an invalid transform"));
             }
@@ -139,7 +274,7 @@ fn read_nodes(manifest: &Manifest) -> Result<Vec<Node>, String> {
 
 /// Roots are nodes nobody names as a child; every node must be reached from
 /// one exactly once (a forest: no shared children, no cycles).
-fn roots(nodes: &[Node]) -> Result<Vec<usize>, String> {
+pub(super) fn roots(nodes: &[Node]) -> Result<Vec<usize>, String> {
     let mut has_parent = vec![false; nodes.len()];
     for node in nodes {
         for &child in &node.children {
@@ -163,8 +298,21 @@ fn roots(nodes: &[Node]) -> Result<Vec<usize>, String> {
     Ok(roots)
 }
 
-fn read_texture(container: &Container, texture: &MTexture) -> Result<DecodedTexture, String> {
-    let section = texture.section as usize;
+/// How a texture manifest entry is stored. `expected` is the exact byte
+/// length of a prepared chain; encoded images are bounded by the declared
+/// dimensions before decoding.
+enum TextureKind {
+    Prepared {
+        format: PreparedFormat,
+        expected: usize,
+    },
+    Encoded {
+        srgb: bool,
+        normal_map: bool,
+    },
+}
+
+fn texture_kind(texture: &MTexture, container: &Container) -> Result<TextureKind, String> {
     let (srgb, normal_map) = match texture.usage.as_str() {
         "color" => (true, false),
         "normal" => (false, true),
@@ -183,46 +331,112 @@ fn read_texture(container: &Container, texture: &MTexture) -> Result<DecodedText
                 || texture.width > 16384
                 || texture.height > 16384
                 || texture.levels == 0
-                || texture.levels > crate::texture::mip_levels_for(texture.width, texture.height)
+                || texture.levels > mip_levels_for(texture.width, texture.height)
             {
                 return Err(format!(
                     "d3m: texture {}x{} with {} levels is invalid",
                     texture.width, texture.height, texture.levels
                 ));
             }
-            let expected: usize = (0..texture.levels)
-                .map(|l| {
-                    format.level_bytes((texture.width >> l).max(1), (texture.height >> l).max(1))
-                })
-                .sum();
-            let data = container.section(section, expected)?.into_owned();
+            let mut expected = 0usize;
+            for level in 0..texture.levels {
+                let width = (texture.width >> level).max(1);
+                let height = (texture.height >> level).max(1);
+                expected = expected
+                    .checked_add(format.level_bytes(width, height))
+                    .ok_or("d3m: texture chain is too large")?;
+            }
+            let section = texture.section as usize;
+            let entry = container
+                .entry(section)
+                .ok_or_else(|| format!("d3m: section {section} does not exist"))?;
+            if entry.lane != 0 || entry.stride != 0 {
+                return Err(format!("d3m: texture section {section} cannot be filtered"));
+            }
+            if entry.raw != expected as u64 {
+                return Err(format!(
+                    "d3m: section {section} holds {} bytes, expected {expected}",
+                    entry.raw
+                ));
+            }
+            Ok(TextureKind::Prepared { format, expected })
+        }
+        "png" | "jpeg" => {
+            if texture.width == 0
+                || texture.height == 0
+                || texture.width > 16384
+                || texture.height > 16384
+                || texture.levels != 1
+            {
+                return Err(format!(
+                    "d3m: texture {}x{} with {} levels is invalid",
+                    texture.width, texture.height, texture.levels
+                ));
+            }
+            let section = texture.section as usize;
+            let entry = container
+                .entry(section)
+                .ok_or_else(|| format!("d3m: section {section} does not exist"))?;
+            if entry.lane != 0 || entry.stride != 0 {
+                return Err(format!("d3m: texture section {section} cannot be filtered"));
+            }
+            let limit = u64::from(texture.width) * u64::from(texture.height) * 8 + (1 << 16);
+            if entry.raw > limit {
+                return Err(format!("d3m: texture section {section} is too large"));
+            }
+            Ok(TextureKind::Encoded { srgb, normal_map })
+        }
+        other => Err(format!("d3m: unknown texture format '{other}'")),
+    }
+}
+
+fn read_texture(container: &Container, texture: &MTexture) -> Result<DecodedTexture, String> {
+    let section_index = texture.section as usize;
+    match texture_kind(texture, container)? {
+        TextureKind::Prepared { format, expected } => {
+            let data = container
+                .decode(section_index, expected)?
+                .into_data()
+                .into_owned();
             let prepared =
                 PreparedTexture::new(format, texture.width, texture.height, texture.levels, data)
                     .map_err(|error| format!("d3m: {error}"))?;
             Ok(DecodedTexture::from_prepared(Arc::new(prepared)))
         }
-        "png" | "jpeg" => {
+        TextureKind::Encoded { srgb, normal_map } => {
             let entry = container
-                .entry(section)
-                .ok_or_else(|| format!("d3m: section {section} does not exist"))?;
-            let limit = u64::from(texture.width) * u64::from(texture.height) * 8 + (1 << 16);
-            if texture.width > 16384 || texture.height > 16384 || entry.raw > limit {
-                return Err(format!("d3m: texture section {section} is too large"));
-            }
-            let bytes = container.section(section, entry.raw as usize)?;
-            let decoded = crate::texture::decode_rgba8(&bytes)
-                .map_err(|error| format!("d3m: texture section {section}: {error}"))?;
-            if (decoded.width, decoded.height) != (texture.width, texture.height)
-                || texture.levels != 1
-            {
-                return Err(format!("d3m: texture section {section} has the wrong size"));
+                .entry(section_index)
+                .ok_or_else(|| format!("d3m: section {section_index} does not exist"))?;
+            let section = container.decode(section_index, entry.raw as usize)?;
+            let bytes = section.into_data();
+            let image_format = if texture.format == "png" {
+                image::ImageFormat::Png
+            } else {
+                image::ImageFormat::Jpeg
+            };
+            let mut reader =
+                image::ImageReader::with_format(std::io::Cursor::new(&bytes[..]), image_format);
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(texture.width);
+            limits.max_image_height = Some(texture.height);
+            limits.max_alloc =
+                Some(u64::from(texture.width) * u64::from(texture.height) * 8 + (1 << 20));
+            reader.limits(limits);
+            let decoded = reader
+                .decode()
+                .map_err(|error| format!("d3m: texture section {section_index}: {error}"))?
+                .into_rgba8();
+            if (decoded.width(), decoded.height()) != (texture.width, texture.height) {
+                return Err(format!(
+                    "d3m: texture section {section_index} has the wrong size"
+                ));
             }
             // Build the chain here, once, so every material shares it and
             // the upload needs no GPU mip generation.
             let prepared = PreparedTexture::from_rgba8(
-                &decoded.pixels,
-                decoded.width,
-                decoded.height,
+                decoded.as_raw(),
+                decoded.width(),
+                decoded.height(),
                 PrepareOptions {
                     format: PreparedFormat::Rgba8,
                     srgb,
@@ -232,11 +446,10 @@ fn read_texture(container: &Container, texture: &MTexture) -> Result<DecodedText
             );
             Ok(DecodedTexture::from_prepared(Arc::new(prepared)))
         }
-        other => Err(format!("d3m: unknown texture format '{other}'")),
     }
 }
 
-/// Element size in bytes of an attribute format, with its component count.
+/// Element size in bytes of an attribute format.
 fn attr_size(format: &str) -> Option<usize> {
     Some(match format {
         "f32x4" => 16,
@@ -256,12 +469,17 @@ fn stream<'a>(
     count: usize,
     what: &str,
     allowed: &[&str],
-) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+) -> Result<Section<'a>, String> {
     if !allowed.contains(&attr.format.as_str()) {
         return Err(format!("d3m: {what} cannot use format '{}'", attr.format));
     }
     let size = attr_size(&attr.format).expect("allowed formats have sizes");
-    container.section(attr.section as usize, count * size)
+    let expected = count
+        .checked_mul(size)
+        .ok_or_else(|| format!("d3m: {what} is too large"))?;
+    container
+        .decode(attr.section as usize, expected)
+        .map_err(|error| format!("{error} ({what})"))
 }
 
 fn range<const N: usize>(attr: &MAttr, what: &str) -> Result<([f32; N], [f32; N]), String> {
@@ -278,32 +496,18 @@ fn range<const N: usize>(attr: &MAttr, what: &str) -> Result<([f32; N], [f32; N]
         .ok_or_else(bad)?
         .try_into()
         .map_err(|_| bad())?;
-    if !finite(&lo) || !finite(&hi) {
+    if !finite(&lo) || !finite(&hi) || (0..N).any(|c| lo[c] > hi[c]) {
         return Err(bad());
     }
     Ok((lo, hi))
 }
 
-fn f32s<const N: usize>(bytes: &[u8]) -> Vec<[f32; N]> {
-    bytes
-        .chunks_exact(N * 4)
-        .map(|c| {
-            std::array::from_fn(|i| {
-                f32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().expect("f32"))
-            })
-        })
-        .collect()
+fn rd_u16(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
-fn f32_values(bytes: &[u8]) -> Vec<f32> {
-    let (words, _) = bytes.as_chunks::<4>();
-    words.iter().map(|&w| f32::from_le_bytes(w)).collect()
-}
-
-fn u16s<const N: usize>(bytes: &[u8]) -> impl Iterator<Item = [u16; N]> + '_ {
-    bytes
-        .chunks_exact(N * 2)
-        .map(|c| std::array::from_fn(|i| u16::from_le_bytes([c[i * 2], c[i * 2 + 1]])))
+fn rd_f32(bytes: &[u8], at: usize) -> f32 {
+    f32::from_le_bytes(bytes[at..at + 4].try_into().expect("f32"))
 }
 
 fn read_vec3(
@@ -312,20 +516,29 @@ fn read_vec3(
     n: usize,
     what: &str,
 ) -> Result<Vec<[f32; 3]>, String> {
-    let bytes = stream(container, attr, n, what, &["f32x3", "unorm16x3", "oct16"])?;
-    let values: Vec<[f32; 3]> = match attr.format.as_str() {
-        "f32x3" => f32s::<3>(&bytes),
-        "oct16" => u16s::<2>(&bytes)
-            .map(|q| oct_decode([q[0] as i16, q[1] as i16]))
-            .collect(),
+    let section = stream(container, attr, n, what, &["f32x3", "unorm16x3", "oct16"])?;
+    let mut values = Vec::with_capacity(n);
+    let mut bad = false;
+    match attr.format.as_str() {
+        "f32x3" => section.for_each_chunk(12, |c| {
+            let v = [rd_f32(c, 0), rd_f32(c, 4), rd_f32(c, 8)];
+            bad |= !finite(&v);
+            values.push(v);
+        }),
+        "oct16" => section.for_each_chunk(4, |c| {
+            values.push(oct_decode([rd_u16(c, 0) as i16, rd_u16(c, 2) as i16]));
+        }),
         _ => {
             let (lo, hi) = range::<3>(attr, what)?;
-            u16s::<3>(&bytes)
-                .map(|q| unorm16_decode(&q, &lo, &hi))
-                .collect()
+            section.for_each_chunk(6, |c| {
+                let q = [rd_u16(c, 0), rd_u16(c, 2), rd_u16(c, 4)];
+                let v = unorm16_decode(&q, &lo, &hi);
+                bad |= !finite(&v);
+                values.push(v);
+            });
         }
-    };
-    if values.iter().any(|v| !finite(v)) {
+    }
+    if bad {
         return Err(format!("d3m: {what} has a non-finite value"));
     }
     Ok(values)
@@ -337,16 +550,25 @@ fn read_uv(
     n: usize,
     what: &str,
 ) -> Result<Vec<[f32; 2]>, String> {
-    let bytes = stream(container, attr, n, what, &["f32x2", "unorm16x2"])?;
-    let values: Vec<[f32; 2]> = if attr.format == "f32x2" {
-        f32s::<2>(&bytes)
+    let section = stream(container, attr, n, what, &["f32x2", "unorm16x2"])?;
+    let mut values = Vec::with_capacity(n);
+    let mut bad = false;
+    if attr.format == "f32x2" {
+        section.for_each_chunk(8, |c| {
+            let v = [rd_f32(c, 0), rd_f32(c, 4)];
+            bad |= !finite(&v);
+            values.push(v);
+        });
     } else {
         let (lo, hi) = range::<2>(attr, what)?;
-        u16s::<2>(&bytes)
-            .map(|q| unorm16_decode(&q, &lo, &hi))
-            .collect()
-    };
-    if values.iter().any(|v| !finite(v)) {
+        section.for_each_chunk(4, |c| {
+            let q = [rd_u16(c, 0), rd_u16(c, 2)];
+            let v = unorm16_decode(&q, &lo, &hi);
+            bad |= !finite(&v);
+            values.push(v);
+        });
+    }
+    if bad {
         return Err(format!("d3m: {what} has a non-finite value"));
     }
     Ok(values)
@@ -370,31 +592,38 @@ fn read_mesh(
         return Err(format!("d3m: mesh {index} names a missing node"));
     }
     let what = |attr: &str| format!("mesh {index} {attr}");
-    let positions = read_vec3(container, &mesh.position, n, &what("positions"))?;
     if mesh.position.format == "oct16" {
         return Err(format!("d3m: mesh {index} positions cannot be octahedral"));
     }
+    let positions = read_vec3(container, &mesh.position, n, &what("positions"))?;
     let normals = match &mesh.normal {
-        Some(attr) if attr.format != "unorm16x3" => {
+        Some(attr) => {
+            if attr.format == "unorm16x3" {
+                return Err(format!("d3m: mesh {index} normals cannot be unorm16"));
+            }
             read_vec3(container, attr, n, &what("normals"))?
         }
-        Some(_) => return Err(format!("d3m: mesh {index} normals cannot be unorm16")),
         None => Vec::new(),
     };
     let tangents = match &mesh.tangent {
         Some(attr) => {
-            let bytes = stream(container, attr, n, &what("tangents"), &["f32x4", "oct16s"])?;
-            let values: Vec<[f32; 4]> = if attr.format == "f32x4" {
-                f32s::<4>(&bytes)
+            let section = stream(container, attr, n, &what("tangents"), &["f32x4", "oct16s"])?;
+            let mut values = Vec::with_capacity(n);
+            let mut bad = false;
+            if attr.format == "f32x4" {
+                section.for_each_chunk(16, |c| {
+                    let v = [rd_f32(c, 0), rd_f32(c, 4), rd_f32(c, 8), rd_f32(c, 12)];
+                    bad |= !finite(&v);
+                    values.push(v);
+                });
             } else {
-                u16s::<3>(&bytes)
-                    .map(|q| {
-                        let t = oct_decode([q[0] as i16, q[1] as i16]);
-                        [t[0], t[1], t[2], if (q[2] as i16) < 0 { -1.0 } else { 1.0 }]
-                    })
-                    .collect()
-            };
-            if values.iter().any(|v| !finite(v)) {
+                section.for_each_chunk(6, |c| {
+                    let t = oct_decode([rd_u16(c, 0) as i16, rd_u16(c, 2) as i16]);
+                    let sign = if (rd_u16(c, 4) as i16) < 0 { -1.0 } else { 1.0 };
+                    values.push([t[0], t[1], t[2], sign]);
+                });
+            }
+            if bad {
                 return Err(format!("d3m: mesh {index} tangents are not finite"));
             }
             values
@@ -411,14 +640,28 @@ fn read_mesh(
     };
     let joints: Vec<[u16; 4]> = match &mesh.joints {
         Some(attr) => {
-            let bytes = stream(container, attr, n, &what("joints"), &["u8x4", "u16x4"])?;
-            let joints: Vec<[u16; 4]> = if attr.format == "u8x4" {
-                let (quads, _) = bytes.as_chunks::<4>();
-                quads.iter().map(|q| q.map(u16::from)).collect()
+            let section = stream(container, attr, n, &what("joints"), &["u8x4", "u16x4"])?;
+            let mut joints = Vec::with_capacity(n);
+            let mut bad = false;
+            if attr.format == "u8x4" {
+                section.for_each_chunk(4, |c| {
+                    let j = [
+                        u16::from(c[0]),
+                        u16::from(c[1]),
+                        u16::from(c[2]),
+                        u16::from(c[3]),
+                    ];
+                    bad |= j.iter().any(|&v| v as usize >= max_joints);
+                    joints.push(j);
+                });
             } else {
-                u16s::<4>(&bytes).collect()
-            };
-            if joints.iter().flatten().any(|&j| j as usize >= max_joints) {
+                section.for_each_chunk(8, |c| {
+                    let j = [rd_u16(c, 0), rd_u16(c, 2), rd_u16(c, 4), rd_u16(c, 6)];
+                    bad |= j.iter().any(|&v| v as usize >= max_joints);
+                    joints.push(j);
+                });
+            }
+            if bad {
                 return Err(format!("d3m: mesh {index} names a joint no skin has"));
             }
             joints
@@ -427,27 +670,39 @@ fn read_mesh(
     };
     let weights: Vec<[f32; 4]> = match &mesh.weights {
         Some(attr) => {
-            let bytes = stream(
+            let section = stream(
                 container,
                 attr,
                 n,
                 &what("weights"),
                 &["f32x4", "unorm16x4", "unorm8x4"],
             )?;
-            let weights: Vec<[f32; 4]> = match attr.format.as_str() {
-                "f32x4" => f32s::<4>(&bytes),
-                "unorm16x4" => u16s::<4>(&bytes)
-                    .map(|q| q.map(|v| f32::from(v) / 65535.0))
-                    .collect(),
-                _ => {
-                    let (quads, _) = bytes.as_chunks::<4>();
-                    quads
-                        .iter()
-                        .map(|q| q.map(|v| f32::from(v) / 255.0))
-                        .collect()
-                }
-            };
-            if weights.iter().any(|w| !finite(w)) {
+            let mut weights = Vec::with_capacity(n);
+            let mut bad = false;
+            match attr.format.as_str() {
+                "f32x4" => section.for_each_chunk(16, |c| {
+                    let w = [rd_f32(c, 0), rd_f32(c, 4), rd_f32(c, 8), rd_f32(c, 12)];
+                    bad |= !finite(&w);
+                    weights.push(w);
+                }),
+                "unorm16x4" => section.for_each_chunk(8, |c| {
+                    weights.push([
+                        f32::from(rd_u16(c, 0)) / 65535.0,
+                        f32::from(rd_u16(c, 2)) / 65535.0,
+                        f32::from(rd_u16(c, 4)) / 65535.0,
+                        f32::from(rd_u16(c, 6)) / 65535.0,
+                    ]);
+                }),
+                _ => section.for_each_chunk(4, |c| {
+                    weights.push([
+                        f32::from(c[0]) / 255.0,
+                        f32::from(c[1]) / 255.0,
+                        f32::from(c[2]) / 255.0,
+                        f32::from(c[3]) / 255.0,
+                    ]);
+                }),
+            }
+            if bad {
                 return Err(format!("d3m: mesh {index} weights are not finite"));
             }
             weights
@@ -457,24 +712,33 @@ fn read_mesh(
     if joints.is_empty() != weights.is_empty() {
         return Err(format!("d3m: mesh {index} needs both joints and weights"));
     }
-    let index_bytes = stream(
+    let index_section = stream(
         container,
         &mesh.index,
         mesh.indices,
         &what("indices"),
         &["u16", "u32"],
     )?;
-    let indices: Vec<u32> = if mesh.index.format == "u16" {
-        let (pairs, _) = index_bytes.as_chunks::<2>();
-        pairs
-            .iter()
-            .map(|&c| u32::from(u16::from_le_bytes(c)))
-            .collect()
+    let mut indices = Vec::with_capacity(mesh.indices);
+    let mut bad_index = None;
+    if mesh.index.format == "u16" {
+        index_section.for_each_chunk(2, |c| {
+            let value = u32::from(u16::from_le_bytes([c[0], c[1]]));
+            if bad_index.is_none() && value as usize >= n {
+                bad_index = Some(value);
+            }
+            indices.push(value);
+        });
     } else {
-        let (quads, _) = index_bytes.as_chunks::<4>();
-        quads.iter().map(|&c| u32::from_le_bytes(c)).collect()
-    };
-    if let Some(bad) = indices.iter().find(|&&i| i as usize >= n) {
+        index_section.for_each_chunk(4, |c| {
+            let value = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            if bad_index.is_none() && value as usize >= n {
+                bad_index = Some(value);
+            }
+            indices.push(value);
+        });
+    }
+    if let Some(bad) = bad_index {
         return Err(format!(
             "d3m: mesh {index} index {bad} is outside {n} vertices"
         ));
@@ -618,13 +882,29 @@ fn read_skins(
                 return Err(format!("d3m: skin {index} names a missing joint node"));
             }
             let inverse_binds = match skin.inverse_binds {
-                Some(section) => {
-                    let bytes = container.section(section as usize, skin.joints.len() * 64)?;
-                    let matrices = f32s::<16>(&bytes);
-                    if matrices.iter().any(|m| !finite(m)) {
+                Some(section_index) => {
+                    let expected = skin
+                        .joints
+                        .len()
+                        .checked_mul(64)
+                        .ok_or_else(|| format!("d3m: skin {index} is too large"))?;
+                    let section = container
+                        .decode(section_index as usize, expected)
+                        .map_err(|error| format!("{error} (skin {index})"))?;
+                    let mut matrices = Vec::with_capacity(skin.joints.len());
+                    let mut bad = false;
+                    section.for_each_chunk(64, |c| {
+                        let mut floats = [0f32; 16];
+                        for (i, value) in floats.iter_mut().enumerate() {
+                            *value = rd_f32(c, i * 4);
+                        }
+                        bad |= !finite(&floats);
+                        matrices.push(Mat4::from_cols_array(&floats));
+                    });
+                    if bad {
                         return Err(format!("d3m: skin {index} has a non-finite matrix"));
                     }
-                    matrices.iter().map(Mat4::from_cols_array).collect()
+                    matrices
                 }
                 None => vec![Mat4::IDENTITY; skin.joints.len()],
             };
@@ -692,8 +972,17 @@ fn read_channel(
     let times = match times_cache.entry(channel.times) {
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::hash_map::Entry::Vacant(entry) => {
-            let bytes = container.section(channel.times as usize, n * 4)?;
-            entry.insert(f32_values(&bytes))
+            let expected = n
+                .checked_mul(4)
+                .ok_or_else(|| bad("has too many key times"))?;
+            let section = container
+                .decode(channel.times as usize, expected)
+                .map_err(|error| format!("{error} (clip '{}' times)", clip.name))?;
+            let mut times = Vec::with_capacity(n);
+            section.for_each_chunk(4, |c| {
+                times.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            });
+            entry.insert(times)
         }
     };
     if times.len() != n {
@@ -711,36 +1000,50 @@ fn read_channel(
     } else {
         1
     };
-    let bytes = container.section(channel.values as usize, n * per_key * comps * 4)?;
-    let floats = f32_values(&bytes);
-    if floats.iter().any(|v| !v.is_finite()) {
+    let floats_per_key = per_key * comps;
+    let key_bytes = floats_per_key * 4;
+    let expected = n
+        .checked_mul(key_bytes)
+        .ok_or_else(|| bad("has too many key values"))?;
+    let section = container
+        .decode(channel.values as usize, expected)
+        .map_err(|error| format!("{error} (clip '{}' values)", clip.name))?;
+    let mut keys = Vec::with_capacity(n);
+    let mut key_index = 0usize;
+    let mut bad_value = false;
+    section.for_each_chunk(key_bytes, |c| {
+        let mut floats = [0f32; 12];
+        for (i, value) in floats.iter_mut().enumerate().take(floats_per_key) {
+            let v = rd_f32(c, i * 4);
+            bad_value |= !v.is_finite();
+            *value = v;
+        }
+        let vec4 = |at: usize| -> [f32; 4] {
+            let mut v = [0.0; 4];
+            v[..comps].copy_from_slice(&floats[at..at + comps]);
+            v
+        };
+        let time = times[key_index];
+        keys.push(if per_key == 3 {
+            Key {
+                time,
+                in_tangent: vec4(0),
+                value: vec4(comps),
+                out_tangent: vec4(2 * comps),
+            }
+        } else {
+            Key {
+                time,
+                value: vec4(0),
+                in_tangent: [0.0; 4],
+                out_tangent: [0.0; 4],
+            }
+        });
+        key_index += 1;
+    });
+    if bad_value {
         return Err(bad("has a non-finite value"));
     }
-    let vec4 = |at: usize| -> [f32; 4] {
-        let mut v = [0.0; 4];
-        v[..comps].copy_from_slice(&floats[at..at + comps]);
-        v
-    };
-    let keys = (0..n)
-        .map(|k| {
-            let base = k * per_key * comps;
-            if per_key == 3 {
-                Key {
-                    time: times[k],
-                    in_tangent: vec4(base),
-                    value: vec4(base + comps),
-                    out_tangent: vec4(base + 2 * comps),
-                }
-            } else {
-                Key {
-                    time: times[k],
-                    value: vec4(base),
-                    in_tangent: [0.0; 4],
-                    out_tangent: [0.0; 4],
-                }
-            }
-        })
-        .collect();
     Ok(Channel {
         node: channel.node,
         target,
