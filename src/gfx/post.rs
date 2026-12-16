@@ -262,6 +262,7 @@ impl PostPass {
         (dsl, create_pipeline_layout(ctx, label, &[dsl], &[]))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         ctx: &Arc<GpuContext>,
         label: &str,

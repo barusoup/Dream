@@ -3,6 +3,8 @@
 //! indirect and reflection chains, ending with FSR or TAA. It finishes by
 //! producing the blit source on the record.
 
+use super::super::drr::DrrInputs;
+use super::super::dsr::DsrInputs;
 use super::super::indirect::{IndirectFrameSetup, IndirectInputs, IndirectParams};
 use super::super::linear_depth::{DepthParams, DepthViews};
 use super::super::path_trace::{PtFrameSetup, PtInputs, PtParams, PtSkyBinds};
@@ -277,11 +279,24 @@ impl Renderer {
 
             // --- Screen-space AO/GI and reflections (read by frame N+1) ---
             if let (Some(views), Some(chain)) = (depth_views, self.indirect.as_mut()) {
+                let lights_buf = if self.local_lights.is_empty() {
+                    None
+                } else {
+                    self.local_light_gpu
+                        .as_ref()
+                        .map(|gpu| gpu.lights_buffer(frame))
+                };
+                let light_count = if lights_buf.is_some() {
+                    self.local_lights.len() as f32
+                } else {
+                    0.0
+                };
                 let mut inputs = IndirectInputs {
                     colour: self.targets.color.view,
                     surface: self.targets.surface.view,
                     velocity: self.targets.velocity.view,
                     rt: None,
+                    lights: lights_buf,
                 };
                 let quality = self.render_settings.indirect_quality;
                 let setup = IndirectFrameSetup {
@@ -325,6 +340,7 @@ impl Renderer {
                     params.ao[0] = params.ao[0].min(limit);
                     params.gi[0] = params.gi[0].min(limit);
                 }
+                params.env_valid[1] = light_count;
                 inputs.rt = rt_binds;
                 chain.record(cmd, frame, &inputs, views, &params, quality.denoise);
             }
@@ -338,11 +354,24 @@ impl Renderer {
                 self.reflection.as_mut(),
                 self.render_settings.reflections,
             ) {
+                let lights_buf = if self.local_lights.is_empty() {
+                    None
+                } else {
+                    self.local_light_gpu
+                        .as_ref()
+                        .map(|gpu| gpu.lights_buffer(frame))
+                };
+                let light_count = if lights_buf.is_some() {
+                    self.local_lights.len() as f32
+                } else {
+                    0.0
+                };
                 let mut inputs = ReflectionInputs {
                     colour: self.targets.color.view,
                     surface: self.targets.surface.view,
                     velocity: self.targets.velocity.view,
                     rt: None,
+                    lights: lights_buf,
                 };
                 let setup = ReflectionFrameSetup {
                     view: camera.view(),
@@ -382,6 +411,7 @@ impl Renderer {
                         150.0
                     };
                 }
+                params.env_valid[1] = light_count;
                 inputs.rt = rt_binds;
                 chain.record(cmd, frame, &inputs, views, &params, settings.denoise);
             }
@@ -433,12 +463,13 @@ impl Renderer {
                         let inputs = PtInputs {
                             surface: self.targets.surface.view,
                             velocity: self.targets.velocity.view,
+                            colour: self.targets.color.view,
                             depth: depth_views.map(|views| views.now),
                             rt: rt_binds,
                             lights,
                             sky_lut,
                         };
-                        let setup = PtFrameSetup {
+                        let mut setup = PtFrameSetup {
                             view: camera.view(),
                             near,
                             far,
@@ -466,6 +497,19 @@ impl Renderer {
                                 0
                             },
                         };
+                        // DRR reconstructs from the traced estimates, so extra
+                        // samples per pixel in the trace buy a big drop in
+                        // residual noise for little cost at working resolution:
+                        // two at Quality, three at the lower presets. Reference
+                        // and plain real-time PT keep the configured count.
+                        if self.aa_mode == crate::settings::AaMode::Drr
+                            && !chain.is_reference()
+                            && setup.settings.mode == crate::render::PathTracingMode::RealTime
+                        {
+                            let min_spp = if self.fsr_render_scale > 0.6 { 2 } else { 3 };
+                            setup.settings.samples_per_pixel =
+                                setup.settings.samples_per_pixel.max(min_spp);
+                        }
                         let params = PtParams::new(&setup, working, depth_size);
                         if chain.is_reference() && inputs.depth.is_some() {
                             let (max_samples, spp) = match pt_settings.mode {
@@ -487,14 +531,31 @@ impl Renderer {
                                 spp,
                             );
                         } else if let Some(views) = depth_views {
-                            chain.record_realtime(
-                                cmd,
-                                frame,
-                                &inputs,
-                                views,
-                                &params,
-                                pt_settings.spatial_passes.min(5),
-                            );
+                            if self.aa_mode == crate::settings::AaMode::Drr && self.drr.is_some() {
+                                // Dream Ray Reconstruction: trace only, then
+                                // DRR temporal, filter and guided upsample.
+                                let (raw_d, raw_s, _) =
+                                    chain.record_trace(cmd, frame, &inputs, views, &params);
+                                let dinputs = DrrInputs {
+                                    raw_diffuse: raw_d,
+                                    raw_specular: raw_s,
+                                    depth: views,
+                                    velocity: self.targets.velocity.view,
+                                    surface: self.targets.surface.view,
+                                };
+                                if let Some(drr) = self.drr.as_mut() {
+                                    drr.record(cmd, frame, &dinputs, &params, reset);
+                                }
+                            } else {
+                                chain.record_realtime(
+                                    cmd,
+                                    frame,
+                                    &inputs,
+                                    views,
+                                    &params,
+                                    pt_settings.spatial_passes.min(5),
+                                );
+                            }
                         }
                     }
                 }
@@ -504,11 +565,37 @@ impl Renderer {
                 .mark(&device, cmd, frame, "temporal upscale");
 
             // --- FSR 3.1 temporal upscale ---
-            if self.temporal
+            if self.fsr_enabled
                 && !self.pt_reference_active()
                 && let Some(fsr) = self.fsr.as_mut()
             {
                 fsr.record(cmd, !reset, frame);
+            }
+
+            // --- Dream Super Resolution (DSR mode and DRR's final output) ---
+            if matches!(
+                self.aa_mode,
+                crate::settings::AaMode::Dsr | crate::settings::AaMode::Drr
+            ) && !self.pt_reference_active()
+                && let Some(dsr) = self.dsr.as_mut()
+            {
+                let inputs = DsrInputs {
+                    color: self.targets.color.view,
+                    depth: self.targets.depth.view,
+                    velocity: self.targets.velocity.view,
+                    surface: self.targets.surface.view,
+                };
+                dsr.record(
+                    cmd,
+                    frame,
+                    &inputs,
+                    jp,
+                    near,
+                    far,
+                    self.sharpness,
+                    reset,
+                    self.aa_mode == crate::settings::AaMode::Drr,
+                );
             }
 
             self.pass_timer.mark(&device, cmd, frame, "TAA");

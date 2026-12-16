@@ -3,6 +3,15 @@
 //! unchanged in the shadow passes. The passes are recorded ahead of the main
 //! scene pass; the matrices they render with are published to the lighting
 //! block (see [`super::Renderer::lighting_frame`]).
+//!
+//! Cascades are cached per layer: a layer re-renders only when its fit, the
+//! sun direction or the scene content hash changed (and the stagger schedule
+//! allows it). When nothing changed, no pass is recorded and no barrier is
+//! emitted, so a still scene with static lighting skips all shadow work.
+//! Layers that do re-render get per-layer layout barriers; the untouched
+//! layers stay readable. `World` supplies the scene content hash (and `None`
+//! while instances animate); an absent hash disables the cache for the frame,
+//! keeping direct draw callbacks correct.
 
 use super::pipeline::{depth_attachment_in, make_viewport, uniform_write, write_sets};
 use super::vulkan::{GpuBuffer, GpuContext, GpuImage};
@@ -16,6 +25,15 @@ use std::sync::Arc;
 
 /// Most cascades a shadow map holds.
 const MAX_CASCADES: usize = 4;
+
+/// Cache key of one cascade layer: the fitted light matrix, the sun direction
+/// bits and the scene's content hash.
+#[derive(Clone, Copy, PartialEq)]
+struct CascadeKey {
+    fit: CascadeFit,
+    sun: [u32; 3],
+    scene: u64,
+}
 
 /// The GPU side of the sun shadow map. Built on the first scene frame that
 /// needs it and dropped when the settings that size it change.
@@ -37,6 +55,8 @@ pub(super) struct ShadowMap {
     /// cascades keep theirs between updates, so the lighting block always
     /// matches the map.
     fits: Vec<Option<CascadeFit>>,
+    /// Cache key of each layer's contents; `None` before first render.
+    keys: Vec<Option<CascadeKey>>,
 }
 
 impl ShadowMap {
@@ -63,6 +83,7 @@ impl ShadowMap {
                 device,
                 cmd,
                 image.image,
+                0,
                 cascades,
                 vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -145,6 +166,7 @@ impl ShadowMap {
             scene_sets,
             uniforms,
             fits: vec![None; cascades as usize],
+            keys: vec![None; cascades as usize],
         }
     }
 }
@@ -162,13 +184,16 @@ impl Drop for ShadowMap {
     }
 }
 
-/// Image barrier over every layer of a shadow map. The shared barrier helpers
-/// only cover layer 0, which would leave the other cascades untransitioned.
+/// Image barrier over `layers` layers of a shadow map starting at
+/// `first_layer`. The shared barrier helpers only cover layer 0, which would
+/// leave the other cascades untransitioned; per-layer calls also keep the
+/// untouched layers readable while another cascade renders.
 #[allow(clippy::too_many_arguments)]
 unsafe fn map_barrier(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
     image: vk::Image,
+    first_layer: u32,
     layers: u32,
     old_layout: vk::ImageLayout,
     new_layout: vk::ImageLayout,
@@ -187,7 +212,7 @@ unsafe fn map_barrier(
             aspect_mask: vk::ImageAspectFlags::DEPTH,
             base_mip_level: 0,
             level_count: 1,
-            base_array_layer: 0,
+            base_array_layer: first_layer,
             layer_count: layers,
         })
         .src_access_mask(src_access)
@@ -227,6 +252,24 @@ impl Renderer {
             .ray_tracing
             .and_then(|rt| rt.shadows)
             .filter(|s| s.active())
+    }
+
+    /// Direct-light shadow settings for the forward pass. Explicit ray-traced
+    /// shadows win; when real-time path tracing runs with local lights and no
+    /// explicit shadow settings, local lights are still ray-traced so direct
+    /// light cannot pass through walls in the forward shading pass.
+    pub(super) fn effective_rt_shadow_settings(&self) -> Option<crate::render::RtShadowSettings> {
+        if let Some(settings) = self.rt_shadow_settings() {
+            return Some(settings);
+        }
+        if self.pt_active() && !self.pt_reference_active() && !self.local_lights.is_empty() {
+            let mut settings = crate::render::RtShadowSettings::medium();
+            settings.sun = false;
+            settings.local_lights = true;
+            settings.soft_samples = 1;
+            return Some(settings);
+        }
+        None
     }
 
     /// Whether this frame must render the sun cascades. They are skipped
@@ -290,10 +333,26 @@ impl Renderer {
         self.shadow_all_dirty = true;
     }
 
+    /// Force every sun-shadow cascade to render on the next scene frame.
+    /// [`crate::world::World`] invalidates automatically when its instances
+    /// change; call this when custom shadow-casting geometry drawn through
+    /// `World::render_with`'s `extra` callback moves or changes shape.
+    pub fn invalidate_shadows(&mut self) {
+        self.shadow_all_dirty = true;
+    }
+
+    /// Scene content hash for the cascade cache (`None`: unknown, render all
+    /// cascades every frame). Called by `World` before `render_scene`; the
+    /// next scene frame's pre-scene pass consumes it.
+    pub(crate) fn set_shadow_scene_hash(&mut self, hash: Option<u64>) {
+        self.shadow_scene = hash;
+    }
+
     /// Record this frame's shadow passes into `cmd`, ahead of the main pass.
     /// The game's `draw` runs once per cascade that updates, with
     /// [`ScenePass::Shadow`]. Updated cascades store their fit for
-    /// [`Self::lighting_frame`].
+    /// [`Self::lighting_frame`]. `scene_hash` is the scene content hash from
+    /// `World`; `None` disables the cache and renders every scheduled cascade.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_shadow_passes(
         &mut self,
@@ -303,6 +362,7 @@ impl Renderer {
         camera: &Camera,
         env: &LightingEnv,
         settings: &ShadowSettings,
+        scene_hash: Option<u64>,
         draw: &mut dyn FnMut(&mut DrawCtx<'_>) -> usize,
     ) {
         let sun = glam::Vec3::new(
@@ -336,27 +396,71 @@ impl Renderer {
             height: res,
         };
         let image = map.image.image;
-        let layers = map.cascades;
-        // Last frame's shadow reads must finish before this frame writes the map.
-        unsafe {
-            map_barrier(
-                device,
-                cmd,
-                image,
-                layers,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                vk::AccessFlags::SHADER_READ,
-                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            );
+        // Per-cascade cache decision: render a scheduled cascade only when its
+        // fit, the sun direction or the scene content changed. Without a
+        // scene hash (direct render_scene callers) every scheduled cascade
+        // renders, which keeps custom draw callbacks correct.
+        let sun_bits = [
+            env.sun_direction[0].to_bits(),
+            env.sun_direction[1].to_bits(),
+            env.sun_direction[2].to_bits(),
+        ];
+        let mut render_cascade = [false; MAX_CASCADES];
+        let mut next_keys: [Option<CascadeKey>; MAX_CASCADES] = [None; MAX_CASCADES];
+        let mut any = false;
+        for (c, fit) in fits.iter().enumerate().take(map.cascades as usize) {
+            if !cascade_updated(c, frame_id, settings.stagger_far_cascades, all) {
+                continue;
+            }
+            let key = scene_hash.map(|scene| CascadeKey {
+                fit: *fit,
+                sun: sun_bits,
+                scene,
+            });
+            if all || key.is_none() || map.keys[c] != key {
+                render_cascade[c] = true;
+                next_keys[c] = key;
+                any = true;
+            }
+        }
+        if !any {
+            if all {
+                self.shadow_all_dirty = false;
+            }
+            return;
+        }
+        // Only the layers that render leave SHADER_READ_ONLY; the others stay
+        // readable by this frame's main pass.
+        for (c, &render) in render_cascade
+            .iter()
+            .enumerate()
+            .take(map.cascades as usize)
+        {
+            if !render {
+                continue;
+            }
+            unsafe {
+                map_barrier(
+                    device,
+                    cmd,
+                    image,
+                    c as u32,
+                    1,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                );
+            }
         }
 
         for (c, fit) in fits.iter().enumerate().take(map.cascades as usize) {
-            if !cascade_updated(c, frame_id, settings.stagger_far_cascades, all) {
+            if !render_cascade[c] {
                 continue;
             }
             // This slot's fence has recycled, so its camera buffer is free to write.
@@ -410,23 +514,35 @@ impl Renderer {
             draw(&mut ctx);
             unsafe { device.cmd_end_rendering(cmd) };
             map.fits[c] = Some(*fit);
+            map.keys[c] = next_keys[c];
         }
 
-        // The map becomes readable by the fog and main passes.
-        unsafe {
-            map_barrier(
-                device,
-                cmd,
-                image,
-                layers,
-                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                vk::AccessFlags::SHADER_READ,
-            );
+        // The updated layers become readable by the fog and main passes.
+        for (c, &render) in render_cascade
+            .iter()
+            .enumerate()
+            .take(map.cascades as usize)
+        {
+            if !render {
+                continue;
+            }
+            unsafe {
+                map_barrier(
+                    device,
+                    cmd,
+                    image,
+                    c as u32,
+                    1,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                );
+            }
         }
         if all {
             self.shadow_all_dirty = false;
@@ -571,11 +687,15 @@ impl Renderer {
         // (rt_bias.z tells the forward shader so, see `lighting_eval`)
         // and its specular estimate replaces the sky reflection. Ambient
         // occlusion comes from the paths, so the AO strength stays zero.
-        let pt_ready = self.history_valid
-            && self
-                .path_trace
+        let pt_outputs = self
+            .path_trace
+            .as_ref()
+            .is_some_and(|pt| !pt.is_reference() && pt.output_diffuse().is_some())
+            || self
+                .drr
                 .as_ref()
-                .is_some_and(|pt| !pt.is_reference() && pt.output_diffuse().is_some());
+                .is_some_and(|drr| drr.output_diffuse().is_some());
+        let pt_ready = self.history_valid && pt_outputs;
         if pt_ready {
             frame.features[0] = 0.0;
             frame.features[1] = 1.0;

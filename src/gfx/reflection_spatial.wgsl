@@ -30,7 +30,7 @@ struct ReflectionParams {
 
 const SKY_DEPTH: f32 = 65000.0;
 // Relative depth difference at which a neighbour stops contributing.
-const DEPTH_EDGE: f32 = 0.1;
+const DEPTH_EDGE: f32 = 0.05;
 
 // Unit decoded surface normal in world space. Normal alignment is a dot
 // product, which is invariant under the camera's rotation, so the filter
@@ -109,7 +109,7 @@ fn spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
             let nd4 = nd2 * nd2;
             let nd8 = nd4 * nd4;
             let w_normal = nd8 * nd8;
-            let w_rough = exp(-abs(ss.b - rough) * 12.0);
+            let w_rough = exp(-abs(ss.b - rough) * 4.0);
             let w = w_gauss * w_depth * w_normal * w_rough;
             sum_pm += s.rgb * s.a * w;
             sum_c += s.a * w;

@@ -152,11 +152,11 @@ impl Renderer {
         // the surface: the caller's Arc may drop as soon as `new` returns.
         let ctx = GpuContext::new_owned_with_preference(window.clone(), preference);
 
-        let temporal = matches!(settings.aa, AaMode::Fsr);
+        let temporal = matches!(settings.aa, AaMode::Fsr | AaMode::Dsr | AaMode::Drr);
         // TAA always renders at native resolution; FSR keeps its preset scale,
         // remembered so `set_aa_mode` can return to it.
         let fsr_render_scale = settings.render_scale().clamp(0.1, 1.0);
-        let render_scale = if temporal { fsr_render_scale } else { 1.0 };
+        let render_scale = Self::render_scale_for(settings.aa, fsr_render_scale);
         let present_mode = vulkan::PresentMode::default();
         // `vkCreateSwapchainKHR` spends most of its time waiting inside
         // the driver, so run it on a side thread while this thread builds
@@ -416,8 +416,10 @@ impl Renderer {
             targets_ready: false,
             thumb,
             fsr,
-            fsr_enabled: temporal,
+            fsr_enabled: temporal && settings.aa == AaMode::Fsr,
             aa_mode: settings.aa,
+            dsr: None,
+            drr: None,
             taa: None,
             linear_depth: None,
             indirect: None,
@@ -449,6 +451,7 @@ impl Renderer {
             display_size,
             render_size,
             jitter: JitterSequence::default(),
+            jitter_override: None,
             prev_view_projection: glam::Mat4::IDENTITY,
             history_valid: false,
             temporal,
@@ -463,6 +466,7 @@ impl Renderer {
             shadows: None,
             shadow_generation: 0,
             shadow_all_dirty: true,
+            shadow_scene: None,
             shadow_scene_pipeline: None,
             shadow_pulling_pipeline: shadow_pulling,
             local_lights: Vec::new(),
@@ -748,10 +752,13 @@ impl Renderer {
                 self.targets.depth.view,
             ]);
         }
-        // TAA is sized to the render target, so it is rebuilt; its history
-        // is invalid after a resize anyway.
+        // TAA and the internal upscalers are sized to the render target, so
+        // they are rebuilt; their history is invalid after a resize anyway.
         self.taa = None;
+        self.dsr = None;
+        self.drr = None;
         self.sync_taa();
+        self.sync_upscalers();
         self.drop_screen_space();
         self.sync_screen_space();
         self.history_valid = false;
@@ -1048,19 +1055,36 @@ impl Renderer {
         self.ui.last_prepared_counts()
     }
 
-    /// The anti-aliasing mode in effect: [`AaMode::None`], [`AaMode::Fsr`] or
-    /// [`AaMode::Taa`].
+    /// The anti-aliasing mode in effect: [`AaMode::None`], [`AaMode::Fsr`],
+    /// [`AaMode::Taa`], [`AaMode::Dsr`] or [`AaMode::Drr`].
     pub fn aa_mode(&self) -> AaMode {
         self.aa_mode
     }
 
-    /// Switch between no anti-aliasing, FSR 3.1 and native TAA at runtime.
+    /// Switch the anti-aliasing mode at runtime: none, FSR 3.1, native TAA,
+    /// Dream Super Resolution or Dream Ray Reconstruction (DRR also needs
+    /// path tracing enabled in the render settings).
     ///
     /// The GPU is waited idle, the render size is recomputed (TAA and no AA
-    /// render at native resolution, FSR at its preset scale), the upscaler and
-    /// TAA resources the new mode needs are built or freed, and the temporal
-    /// history is reset. Scene targets are rebuilt only when they exist; they
-    /// are otherwise created on first use.
+    /// render at native resolution, FSR/DSR/DRR at the preset scale), the
+    /// upscaler, DRR and TAA resources the new mode needs are built or freed,
+    /// and the temporal history is reset. Scene targets are rebuilt only when
+    /// they exist; they are otherwise created on first use.
+    /// Scene render scale for one AA mode and upscale preset. DRR renders the
+    /// scene at no lower than half resolution (2x upscale) even at the
+    /// UltraPerformance preset: it reconstructs lighting into the forward
+    /// pass, and a 3x render grid there turns residual noise into chunky
+    /// render-pixel blocks. DSR/FSR keep the configured preset scale.
+    fn render_scale_for(mode: AaMode, preset_scale: f32) -> f32 {
+        if mode == AaMode::Drr {
+            preset_scale.clamp(0.5, 1.0)
+        } else if matches!(mode, AaMode::Fsr | AaMode::Dsr) {
+            preset_scale
+        } else {
+            1.0
+        }
+    }
+
     pub fn set_aa_mode(&mut self, mode: AaMode) {
         if self.aa_mode == mode {
             return;
@@ -1070,12 +1094,8 @@ impl Renderer {
         self.quiesce_gpu();
         self.aa_mode = mode;
         self.fsr_enabled = mode == AaMode::Fsr;
-        self.temporal = mode == AaMode::Fsr;
-        self.render_scale = if mode == AaMode::Fsr {
-            self.fsr_render_scale
-        } else {
-            1.0
-        };
+        self.temporal = matches!(mode, AaMode::Fsr | AaMode::Dsr | AaMode::Drr);
+        self.render_scale = Self::render_scale_for(mode, self.fsr_render_scale);
         self.render_size = scaled_size(self.display_size, self.render_scale);
         self.history_valid = false;
         self.jitter.reset();
@@ -1083,6 +1103,8 @@ impl Renderer {
         // the mode that made them.
         self.fsr = None;
         self.taa = None;
+        self.dsr = None;
+        self.drr = None;
         self.drop_screen_space();
         if self.targets_ready {
             self.targets = build_targets(&self.ctx, self.render_size);
@@ -1091,6 +1113,43 @@ impl Renderer {
             }
         }
         self.sync_taa();
+        self.sync_upscalers();
+        self.sync_screen_space();
+        self.write_sets();
+        self.acquire.respawn();
+    }
+
+    /// Change the upscale preset at runtime. Only the temporal modes (FSR,
+    /// DSR, DRR) render below native resolution, so other modes just remember
+    /// the preset for the next time one of them is selected.
+    pub fn set_upscale_preset(&mut self, preset: crate::settings::UpscalePreset) {
+        let scale = preset.scale().recip().clamp(0.1, 1.0);
+        if (self.fsr_render_scale - scale).abs() < 1e-6 {
+            return;
+        }
+        self.fsr_render_scale = scale;
+        if !self.temporal {
+            return;
+        }
+        self.stop_frame_gen_presenter();
+        self.quiesce_gpu();
+        self.render_scale = Self::render_scale_for(self.aa_mode, scale);
+        self.render_size = scaled_size(self.display_size, self.render_scale);
+        self.history_valid = false;
+        self.jitter.reset();
+        self.fsr = None;
+        self.taa = None;
+        self.dsr = None;
+        self.drr = None;
+        self.drop_screen_space();
+        if self.targets_ready {
+            self.targets = build_targets(&self.ctx, self.render_size);
+            if self.fsr_enabled {
+                self.build_fsr();
+            }
+        }
+        self.sync_taa();
+        self.sync_upscalers();
         self.sync_screen_space();
         self.write_sets();
         self.acquire.respawn();
@@ -1128,6 +1187,41 @@ impl Renderer {
         self.screen_generation += 1;
     }
 
+    /// Working resolution of the path tracer: `resolution_scale` of the render
+    /// target for real-time tracing (DSR/DRR/FSR all render the scene at the
+    /// upscale preset's render size), and full render resolution for the
+    /// reference estimator.
+    fn pt_working_size(&self) -> Option<(u32, u32)> {
+        let pt = self.render_settings.path_tracing?;
+        if pt.is_reference() {
+            return Some(self.render_size);
+        }
+        let mut scale = pt.resolution_scale.clamp(0.25, 1.0);
+        if self.aa_mode == AaMode::Drr {
+            // DRR reconstructs reflections and feeds the forward pass. Trace
+            // near 600x338 for a 1280x720 display at every preset (and at
+            // native DRR, whose render size is the full display): 1.3x at
+            // Quality, 1.875x at Performance/UltraPerformance (UltraPerformance
+            // itself renders at 2x), and 1x at native. That keeps reflections
+            // sharp and post under a millisecond.
+            let ratio = self.display_size.0 as f32 / self.render_size.0.max(1) as f32;
+            let boost = if ratio >= 2.5 {
+                3.0
+            } else if ratio >= 1.8 {
+                1.875
+            } else if ratio >= 1.3 {
+                1.30
+            } else {
+                1.0
+            };
+            scale = (scale * boost).min(1.5);
+        }
+        Some((
+            ((self.render_size.0 as f32 * scale).ceil() as u32).max(1),
+            ((self.render_size.1 as f32 * scale).ceil() as u32).max(1),
+        ))
+    }
+
     /// Whether path tracing should allocate resources: enabled in settings
     /// on a device with the ray-tracing feature set. On unsupported devices
     /// the configured screen-space chains run unchanged instead.
@@ -1161,17 +1255,7 @@ impl Renderer {
         let pt_active = self.pt_active();
         let pt_reference = pt_active && settings.path_tracing.is_some_and(|pt| pt.is_reference());
         let pt_realtime = pt_active && !pt_reference;
-        let pt_working = settings.path_tracing.map(|pt| {
-            if pt.is_reference() {
-                self.render_size
-            } else {
-                let scale = pt.resolution_scale.clamp(0.25, 1.0);
-                (
-                    (self.render_size.0 as f32 * scale).ceil() as u32,
-                    (self.render_size.1 as f32 * scale).ceil() as u32,
-                )
-            }
-        });
+        let pt_working = self.pt_working_size();
         let want_pt = self.targets_ready && pt_active;
         let want_indirect =
             self.targets_ready && !pt_active && (settings.ao.is_some() || settings.gi.is_some());
@@ -1191,7 +1275,9 @@ impl Renderer {
                 && working.1 * 2 <= self.render_size.1.max(1) + 1
         });
         // The depth is built at the finer resolution of the passes that run.
-        let depth_half = !want_clouds
+        // DRR's guided upsample needs full-resolution linear depth.
+        let depth_half = self.aa_mode != AaMode::Drr
+            && !want_clouds
             && !want_god_rays
             && (!want_indirect || indirect_half)
             && (!want_reflection || reflection_half)
@@ -1316,6 +1402,58 @@ impl Renderer {
         if changed {
             self.screen_generation += 1;
         }
+        self.sync_upscalers();
+    }
+
+    /// Build or free the internal upscalers (DSR and DRR) so they exist
+    /// exactly when the active mode needs them and the scene targets are
+    /// allocated.
+    fn sync_upscalers(&mut self) {
+        self.sync_dsr();
+        self.sync_drr();
+    }
+
+    /// Build or free DSR, which produces the final display image for both DSR
+    /// and DRR modes.
+    fn sync_dsr(&mut self) {
+        let want_dsr = self.targets_ready && matches!(self.aa_mode, AaMode::Dsr | AaMode::Drr);
+        if want_dsr && self.dsr.is_none() {
+            self.dsr = Some(super::dsr::Dsr::new(
+                &self.ctx,
+                self.render_size,
+                self.display_size,
+            ));
+        } else if !want_dsr {
+            self.dsr = None;
+        }
+    }
+
+    /// Build or free DRR's denoiser, which denoises real-time path tracing at
+    /// its working resolution and upsamples the result to render resolution
+    /// for the forward feedback.
+    fn sync_drr(&mut self) {
+        let pt_working = self.render_settings.path_tracing.and_then(|pt| {
+            if pt.is_reference() {
+                None
+            } else {
+                self.pt_working_size()
+            }
+        });
+        let want_drr = self.targets_ready
+            && self.aa_mode == AaMode::Drr
+            && self.pt_active()
+            && pt_working.is_some();
+        let drr_matches = self.drr.as_ref().is_some_and(|drr| {
+            pt_working == Some(drr.working_size()) && drr.render_size() == self.render_size
+        });
+        if want_drr && !drr_matches {
+            let working = pt_working.expect("DRR working size");
+            self.drr = Some(super::drr::Drr::new(&self.ctx, self.render_size, working));
+            self.screen_generation += 1;
+        } else if !want_drr && self.drr.is_some() {
+            self.drr = None;
+            self.screen_generation += 1;
+        }
     }
 
     /// Build or free the TAA passes so they exist exactly when the mode is TAA
@@ -1401,6 +1539,12 @@ impl Renderer {
     /// Invalidate the temporal history (teleport, cut, level change). The
     /// next frame renders as a restart and clears the upscaler's persistent
     /// accumulation state, so no stale image smears across the discontinuity.
+    /// Override the per-frame sub-pixel jitter (in render pixels), for
+    /// supersampled test references. Pass `None` to use the normal sequence.
+    pub fn set_jitter_override(&mut self, jitter: Option<[f32; 2]>) {
+        self.jitter_override = jitter;
+    }
+
     pub fn reset_history(&mut self) {
         self.history_valid = false;
         self.jitter.reset();
@@ -1408,6 +1552,12 @@ impl Renderer {
         self.drop_occlusion_history();
         if let Some(pt) = self.path_trace.as_mut() {
             pt.invalidate_history();
+        }
+        if let Some(dsr) = self.dsr.as_mut() {
+            dsr.invalidate_history();
+        }
+        if let Some(drr) = self.drr.as_mut() {
+            drr.invalidate_history();
         }
     }
 
@@ -1504,9 +1654,13 @@ impl Renderer {
         };
     }
 
-    /// Whether the temporal upscaler exists (built with `aa = "fsr"`).
+    /// Whether a temporal upscaler exists (FSR, DSR or DRR).
     pub fn has_temporal(&self) -> bool {
-        self.fsr_enabled || self.fsr.is_some()
+        self.fsr_enabled
+            || self.fsr.is_some()
+            || matches!(self.aa_mode, AaMode::Dsr | AaMode::Drr)
+            || self.dsr.is_some()
+            || self.drr.is_some()
     }
 
     pub(super) fn ensure_scene_targets(&mut self) {
@@ -1519,6 +1673,7 @@ impl Renderer {
             self.build_fsr();
         }
         self.sync_taa();
+        self.sync_upscalers();
         self.sync_screen_space();
         self.write_sets();
     }
@@ -1553,6 +1708,8 @@ impl Renderer {
         // Fsr3's and Taa's Drop destroy their own resources.
         self.fsr = None;
         self.taa = None;
+        self.dsr = None;
+        self.drr = None;
         self.atmosphere = None;
         self.fog = None;
         self.clouds = None;

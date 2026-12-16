@@ -1,9 +1,10 @@
 // Screen-space reflections, pass 2: temporal accumulation. The previous
 // accumulated result is reprojected with the surface velocity and the working
 // texel centre's motion, rejected where the stored depth disagrees with the
-// current surface, clamped to the current 3x3 neighbourhood (widened by 25%)
-// and blended with the current trace premultiplied by confidence. Fast motion
-// raises the current-frame weight so trails stay short.
+// current surface, clamped to the local mean plus or minus 1.5 sigma of the
+// confident samples in the current 3x3 neighbourhood (floor 0.02) and blended
+// with the current trace premultiplied by confidence. Fast motion raises the
+// current-frame weight so trails stay short.
 //
 // Mirror of `ReflectionParams`; see reflection_trace.wgsl.
 
@@ -86,13 +87,18 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hist = textureSampleLevel(history, history_sampler, prev_uv, 0.0);
     var hist_rgb = hist.rgb;
     var hist_a = hist.a;
-    // A pixel with no current confidence keeps only the temporal fade and uses
-    // no neighbourhood clamp, so it skips the 3x3 reads entirely.
+    // A pixel with no current confidence keeps only the temporal fade.
+    var mn = cur.rgb;
+    var mx = cur.rgb;
+    var mn_a = cur.a;
+    var mx_a = cur.a;
+    var sum = cur.rgb;
+    var sum2 = cur.rgb * cur.rgb;
+    var count = select(0.0, 1.0, cur.a > 0.01);
     if cur.a > 0.01 {
-        var mn = cur.rgb;
-        var mx = cur.rgb;
-        var mn_a = cur.a;
-        var mx_a = cur.a;
+        // Variance clipping of the history against the confident samples of the
+        // current 3x3 neighbourhood (SVGF-style: keep history within 1.5 sigma
+        // of the local mean, floor 0.02). The centre was loaded above.
         for (var dy = -1; dy <= 1; dy++) {
             for (var dx = -1; dx <= 1; dx++) {
                 if dx == 0 && dy == 0 {
@@ -104,12 +110,16 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                     mx = max(mx, s.rgb);
                     mn_a = min(mn_a, s.a);
                     mx_a = max(mx_a, s.a);
+                    sum += s.rgb;
+                    sum2 += s.rgb * s.rgb;
+                    count += 1.0;
                 }
             }
         }
-        let centre = 0.5 * (mn + mx);
-        let half_range = 0.5 * (mx - mn) * 1.25 + vec3<f32>(1e-3);
-        hist_rgb = clamp(hist_rgb, centre - half_range, centre + half_range);
+        let mean = sum / count;
+        let sigma = sqrt(max(sum2 / count - mean * mean, vec3<f32>(0.0)));
+        let half_range = max(sigma * 1.5, vec3<f32>(0.02));
+        hist_rgb = clamp(hist_rgb, mean - half_range, mean + half_range);
         hist_a = clamp(hist_a, mn_a * 0.5, max(mx_a * 1.25, 0.05));
     }
     let pm = mix(hist_rgb * hist_a, cur.rgb * cur.a, weight);

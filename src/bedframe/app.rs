@@ -1111,11 +1111,9 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
             // The drag ending is the OS saying the last file has been dropped,
             // so the whole drop can be forwarded now rather than waiting for
             // the next frame to coalesce it.
-            WindowEvent::HoveredFileCancelled => {
-                if !self.drops.is_empty() {
-                    let paths = std::mem::take(&mut self.drops);
-                    self.with_app(|app, _ui, cx| app.files_dropped(paths, cx));
-                }
+            WindowEvent::HoveredFileCancelled if !self.drops.is_empty() => {
+                let paths = std::mem::take(&mut self.drops);
+                self.with_app(|app, _ui, cx| app.files_dropped(paths, cx));
             }
             _ => {}
         }

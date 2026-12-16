@@ -11,7 +11,10 @@
 //! moving a cell). The 3D noise volumes only carve detail inside the coverage
 //! the weather gives. Each layer blends height profiles by its effective cloud
 //! type (stratus to cumulonimbus): flat bases, billowy cumulus tops, thin
-//! streaky cirrus, and a cumulonimbus anvil shelf.
+//! streaky cirrus, and a cumulonimbus anvil shelf. The density noise frame is
+//! rotated off the world axes, and fine detail fades out with the ray step
+//! size (using base-volume Worley channels as a free billow stand-in beyond
+//! the fine band), so distant samples stay stable and cheaper.
 //!
 //! The view clouds are ray-marched per pixel at quarter resolution and
 //! reprojected between frames. They composite the layers in ray order, so the
@@ -103,7 +106,8 @@ pub enum CloudType {
     CumulusCongestus,
     /// Storm cloud with an anvil (type `1.0`).
     Cumulonimbus,
-    /// Thin streaky high sheet (type `0.15`; streaks come from `stretch`).
+    /// Thin streaky high sheet (type `0.15`). Based at 4.5 km or higher, a
+    /// sheet renders as ice cloud: soft bands of fibres along the wind.
     Cirrus,
 }
 
@@ -151,7 +155,9 @@ pub struct CloudLayer {
     /// Change of the shapes in place (noise scroll and weather evolution), per second.
     pub evolution: f32,
     /// Noise stretch in x and z (`[0.2, 5]`): a value below 1 lengthens the
-    /// features along that axis (cirrus streaks along the wind).
+    /// features along that axis (cirrus streaks along the wind). Ice sheets
+    /// (4.5 km and higher) lay their fibres along `wind` instead and only
+    /// lengthen their bands by half the smaller stretch.
     pub stretch: [f32; 2],
     /// Albedo tint multiplier per channel, `0..=4` (grey-blue darkens a deck).
     pub tint: [f32; 3],
@@ -195,27 +201,33 @@ impl CloudLayer {
         }
     }
 
-    /// Scattered fair-weather cumulus: flat base, billowy top.
+    /// Scattered fair-weather cumulus: flat base, billowy top. Coverage is
+    /// kept low and the weather map gets a fine enough scale to leave broad
+    /// clearings and clustered towers instead of a uniform popcorn field.
     pub fn cumulus() -> Self {
         Self {
-            coverage: 0.34,
+            coverage: 0.2,
             density: 1.35,
             base_altitude: 1500.0,
             thickness: 2500.0,
+            scale: 9000.0,
             detail: 0.55,
             cloud_type: CloudType::Cumulus.value(),
-            weather_amount: 0.7,
+            weather_scale: 50_000.0,
+            weather_amount: 0.8,
+            curl: 0.3,
             ..Self::off()
         }
     }
 
-    /// A thin flat sheet with a flat top and little weather variation.
+    /// A low flat deck with a flat top and little weather variation, thick
+    /// enough (1.6 km) to be marched, so its underside mottles.
     pub fn stratus() -> Self {
         Self {
             coverage: 0.95,
             density: 0.85,
             base_altitude: 800.0,
-            thickness: 1200.0,
+            thickness: 1600.0,
             scale: 12_000.0,
             detail: 0.3,
             cloud_type: CloudType::Stratus.value(),
@@ -261,7 +273,8 @@ impl CloudLayer {
         }
     }
 
-    /// A thin streaky high sheet stretched along wind x.
+    /// A thin streaky high sheet stretched along wind x; at its 6.5 km base it
+    /// renders as ice cloud, fibres drawn out along the wind.
     pub fn cirrus() -> Self {
         Self {
             coverage: 0.35,
@@ -524,16 +537,17 @@ pub struct CloudSettings {
 /// thickness divided by about 1.1 times the view steps (clamped to 16 to 96 m,
 /// then scaled up with distance along the ray), with coarser steps through
 /// empty space. Thin layers (cirrus, altostratus) march with a few fixed
-/// samples instead of the full budget. The panorama used for reflections does
-/// not change with the level.
+/// samples instead of the full budget. Light steps march a widening cone toward
+/// the sun and every level adds one long-range sample past the cone. The
+/// panorama used for reflections does not change with the level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CloudQuality {
-    /// 32 view steps and 3 light steps per sample.
+    /// 32 view steps and 3 light cone steps per sample.
     Low,
-    /// 48 view steps and 4 light steps per sample (the default).
+    /// 48 view steps and 4 light cone steps per sample (the default).
     #[default]
     Medium,
-    /// 64 view steps and 4 light steps per sample.
+    /// 64 view steps and 6 light cone steps per sample.
     High,
 }
 
@@ -542,7 +556,7 @@ pub(crate) fn quality_params(quality: CloudQuality) -> (u32, u32) {
     match quality {
         CloudQuality::Low => (32, 3),
         CloudQuality::Medium => (48, 4),
-        CloudQuality::High => (64, 4),
+        CloudQuality::High => (64, 6),
     }
 }
 
@@ -607,8 +621,8 @@ impl CloudSettings {
         let mut settings = base_settings();
         settings.layers[0] = CloudLayer::cumulus();
         settings.layers[2] = CloudLayer {
-            coverage: 0.12,
-            density: 0.18,
+            coverage: 0.085,
+            density: 0.16,
             ..CloudLayer::cirrus()
         };
         settings
@@ -643,7 +657,7 @@ impl CloudSettings {
             coverage: 0.88,
             density: 1.2,
             base_altitude: 1100.0,
-            thickness: 1400.0,
+            thickness: 1600.0,
             scale: 7000.0,
             detail: 0.45,
             cloud_type: CloudType::Stratocumulus.value(),
@@ -1028,14 +1042,15 @@ pub(crate) fn profile(h: f32, top: f32, ty: f32) -> f32 {
 }
 
 #[cfg(test)]
-/// CPU port of `cloud_coverage_shape`: the base shape with a soft threshold filling
-/// `coverage` of the noise range.
+/// CPU port of `cloud_coverage_remap` in `cloud_common.wgsl`: the part of the
+/// base shape above `1 - coverage`, stretched back to `0..=1` and thinned at low
+/// coverage.
 pub(crate) fn coverage_shape(shape: f32, coverage: f32) -> f32 {
     if coverage <= 0.0 {
         return 0.0;
     }
-    let thr = (1.0 - coverage) * 0.8;
-    smoothstep(thr, (thr + 0.25).min(1.0), shape)
+    let t = ((shape - (1.0 - coverage)) / coverage.max(1e-6)).clamp(0.0, 1.0);
+    t * (0.5 + 0.5 * coverage)
 }
 
 #[cfg(test)]
@@ -1252,5 +1267,34 @@ mod tests {
         assert!(profile(0.85, 1.0, 1.0) > 0.7);
         assert!(profile(0.6, 1.0, 1.0) > profile(0.6, 1.0, 0.5));
         assert_eq!(coverage_shape(0.9, 0.0), 0.0);
+    }
+
+    #[test]
+    fn clouds_coverage_grows_from_cores() {
+        // Below the threshold is empty, the densest core is full.
+        assert_eq!(coverage_shape(0.5, 0.3), 0.0);
+        assert_eq!(coverage_shape(1.0, 1.0), 1.0);
+        // More coverage never removes cloud: density rises with coverage at
+        // every base value, so clouds grow outward instead of moving.
+        for i in 0..=20 {
+            let shape = i as f32 / 20.0;
+            let mut last = 0.0;
+            for c in 1..=20 {
+                let d = coverage_shape(shape, c as f32 / 20.0);
+                assert!((0.0..=1.0).contains(&d));
+                assert!(d >= last - 1e-6, "shape {shape} coverage {c}");
+                last = d;
+            }
+        }
+        // The base volume is equalised to uniform, so the filled fraction
+        // follows the coverage.
+        for c in [0.2f32, 0.5, 0.8] {
+            let n = 1000;
+            let filled = (0..n)
+                .filter(|&i| coverage_shape((i as f32 + 0.5) / n as f32, c) > 0.0)
+                .count() as f32
+                / n as f32;
+            assert!((filled - c).abs() < 0.01, "coverage {c} fills {filled}");
+        }
     }
 }

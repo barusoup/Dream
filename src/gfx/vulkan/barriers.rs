@@ -110,6 +110,10 @@ pub unsafe fn image_barrier_full(
 }
 
 /// Whole-buffer memory barrier.
+///
+/// # Safety
+/// `device`, `cmd` and `buffer` must be valid Vulkan handles, and `cmd` must
+/// not be in the recording state with an incompatible current render pass.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn buffer_barrier(
     device: &ash::Device,
@@ -141,6 +145,12 @@ pub unsafe fn buffer_barrier(
     }
 }
 
+/// Image layout and/or access barrier.
+///
+/// # Safety
+/// `device`, `cmd` and `image` must be valid Vulkan handles, and the image
+/// must have been created with the formats/aspects the barrier describes.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn image_barrier(
     device: &ash::Device,
     cmd: vk::CommandBuffer,

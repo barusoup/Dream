@@ -1,5 +1,6 @@
-// Reference (progressive) path tracing: primary rays from the unjittered
-// camera, one estimator per sample. The same path core as pt_trace.wgsl
+// Reference (progressive) path tracing: primary rays carry a low-discrepancy
+// sub-pixel jitter per sample, so the converged accumulation integrates over
+// the pixel footprint and has antialiased geometry. The same path core as pt_trace.wgsl
 // (next-event estimation at every hit including the primary, emissive
 // hits, lobe choice, Russian roulette) estimates the outgoing radiance
 // along the primary ray directly, because throughput starts at 1 on the
@@ -108,6 +109,17 @@ fn pcg(state: ptr<function, u32>) -> f32 {
     word = (word ^ (word >> 22u)) * 59713137u;
     word = word ^ (word >> 22u);
     return f32(word) / 4294967296.0;
+}
+fn radical_inverse(index: u32, base: u32) -> f32 {
+    var i = index;
+    var f = 1.0;
+    var r = 0.0;
+    while i > 0u {
+        f = f / f32(base);
+        r = r + f * f32(i % base);
+        i = i / base;
+    }
+    return r;
 }
 fn hash_seed(pixel: vec2<u32>, a: u32, b: u32) -> u32 {
     var h = pixel.x * 1973u + pixel.y * 9277u + a * 26699u + b * 18397u + 1u;
@@ -392,11 +404,13 @@ fn trace_reference(@builtin(global_invocation_id) gid: vec3<u32>) {
     if any(q >= vec2<i32>(P.size.xy)) {
         return;
     }
-    // Unjittered primary ray: P.size is the reference size (the render
-    // size), P.proj carries tan(fov_y / 2) and the aspect.
-    let ndc = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / P.size.xy * 2.0 - vec2<f32>(1.0);
-    let dir_view = vec3<f32>(ndc.x * P.proj.z * P.proj.w, ndc.y * P.proj.z, -1.0);
-    let dir = normalize((P.world_from_view * vec4<f32>(dir_view, 0.0)).xyz);
+    // P.size is the reference size (the render size), P.proj carries
+    // tan(fov_y / 2) and the aspect. Each sample jitters the primary ray
+    // inside the pixel with a Halton(2,3) offset, so the running mean is an
+    // antialiased, area-integrated reference.
+    let ndc0 = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / P.size.xy * 2.0 - vec2<f32>(1.0);
+    let dir_view0 = vec3<f32>(ndc0.x * P.proj.z * P.proj.w, ndc0.y * P.proj.z, -1.0);
+    let dir0 = normalize((P.world_from_view * vec4<f32>(dir_view0, 0.0)).xyz);
     let spp = clamp(u32(P.trace.y + 0.5), 1u, 8u);
     // misc.z is the accumulation batch index, so successive frames draw
     // fresh sequences for the same pixel.
@@ -417,13 +431,18 @@ fn trace_reference(@builtin(global_invocation_id) gid: vec3<u32>) {
         let surf = textureLoad(surface_tex, sp, 0);
         if d < SKY_DEPTH && surf.a > 0.1 {
             let forward = normalize((P.world_from_view * vec4<f32>(0.0, 0.0, -1.0, 0.0)).xyz);
-            primary_depth = d / max(dot(dir, forward), 1e-4);
+            primary_depth = d / max(dot(dir0, forward), 1e-4);
             primary_normal = decode_normal(surf);
             use_primary_normal = true;
         }
     }
     var sum = vec3<f32>(0.0);
     for (var s = 0u; s < spp; s++) {
+        let sample_index = batch * spp + s + 1u;
+        let jitter = vec2<f32>(radical_inverse(sample_index, 2u), radical_inverse(sample_index, 3u)) - vec2<f32>(0.5);
+        let ndc = (vec2<f32>(gid.xy) + vec2<f32>(0.5) + jitter) / P.size.xy * 2.0 - vec2<f32>(1.0);
+        let dir_view = vec3<f32>(ndc.x * P.proj.z * P.proj.w, ndc.y * P.proj.z, -1.0);
+        let dir = normalize((P.world_from_view * vec4<f32>(dir_view, 0.0)).xyz);
         var rng = hash_seed(gid.xy, batch * 131u + s * 17u + 1u, 7u);
         sum += clamp_firefly(trace_path(P.cam_pos.xyz, dir, primary_normal, primary_depth, use_primary_normal, &rng));
     }

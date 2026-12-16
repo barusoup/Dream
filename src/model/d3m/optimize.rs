@@ -2,7 +2,7 @@
 //! vertex cache (Forsyth's linear-speed algorithm), then vertices renumbered
 //! in first-use order so vertex fetch walks memory forward. Both orders also
 //! make neighbouring indices and vertices similar, which is what the
-//! container's delta filter and DEFLATE exploit.
+//! container's delta filter and compressor exploit.
 
 const CACHE_SIZE: usize = 32;
 
@@ -59,7 +59,11 @@ pub(super) fn vertex_cache(indices: &[u32], vertex_count: usize) -> Vec<u32> {
         .map(|tri| tri.iter().map(|&v| vscore[v as usize]).sum())
         .collect();
     let mut added = vec![false; tri_count];
+    // Reused cache buffers: the old code allocated two Vecs for every
+    // triangle, which dominated optimisation time on large meshes.
     let mut cache: Vec<u32> = Vec::with_capacity(CACHE_SIZE + 3);
+    let mut next: Vec<u32> = Vec::with_capacity(CACHE_SIZE + 3);
+    let mut evicted: Vec<u32> = Vec::with_capacity(3);
     let mut out = Vec::with_capacity(indices.len());
     let mut best = (0..tri_count).max_by(|&a, &b| tscore[a].total_cmp(&tscore[b]));
     let mut scan = 0usize;
@@ -82,13 +86,17 @@ pub(super) fn vertex_cache(indices: &[u32], vertex_count: usize) -> Vec<u32> {
             live[v as usize] -= 1;
         }
         // New cache: this triangle's vertices first, then the old order.
-        let mut next: Vec<u32> = tri.to_vec();
+        next.clear();
+        next.extend_from_slice(&tri);
         for &v in &cache {
             if !tri.contains(&v) {
                 next.push(v);
             }
         }
-        let evicted: Vec<u32> = next.split_off(next.len().min(CACHE_SIZE));
+        evicted.clear();
+        if next.len() > CACHE_SIZE {
+            evicted.extend(next.drain(CACHE_SIZE..));
+        }
         for &v in &evicted {
             cache_pos[v as usize] = -1;
             vscore[v as usize] = vertex_score(-1, live[v as usize]);
@@ -117,7 +125,7 @@ pub(super) fn vertex_cache(indices: &[u32], vertex_count: usize) -> Vec<u32> {
                 }
             }
         }
-        cache = next;
+        std::mem::swap(&mut cache, &mut next);
     }
     out
 }

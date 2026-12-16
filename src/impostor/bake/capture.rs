@@ -14,7 +14,7 @@ use crate::gfx::vulkan::GpuContext;
 use crate::impostor::atlas::ImpostorAsset;
 use crate::impostor::atlas::ImpostorAssetLimits;
 use crate::impostor::{AXIS_COUNT, FallbackReason, VIEW_COUNT, VIEWS, projected_extent};
-use crate::model::render::{PbrFallbacks, PbrMaterialGpu, PbrVertex};
+use crate::model::render::{PbrFallbacks, PbrMaterialGpu, PbrTextureCache, PbrVertex};
 use crate::model::{AlphaMode, Material};
 use ash::vk;
 use glam::{Mat4, Vec3};
@@ -93,6 +93,7 @@ impl ImpostorBaker {
             base_dsl,
             post,
             pbr_fallbacks,
+            pbr_textures: std::sync::Mutex::new(PbrTextureCache::default()),
         }
     }
 
@@ -217,7 +218,7 @@ impl ImpostorBaker {
             for f in 0..VIEW_COUNT {
                 let alb = &tiles[0][f];
                 let mut covered = 0usize;
-                for px in alb.chunks_exact(4) {
+                for px in alb.as_chunks::<4>().0 {
                     if px[3] > 0 {
                         covered += 1;
                     } else if px[0] > 0 || px[1] > 0 || px[2] > 0 {
@@ -240,8 +241,10 @@ impl ImpostorBaker {
                 depth: dep_tiles
                     .iter()
                     .map(|t| {
-                        t.chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        t.as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_le_bytes(*c))
                             .collect()
                     })
                     .collect(),
@@ -277,8 +280,10 @@ impl ImpostorBaker {
         let dep_u16: Vec<Vec<u16>> = dep_tiles
             .iter()
             .map(|t| {
-                t.chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                t.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect()
             })
             .collect();
@@ -317,11 +322,13 @@ impl ImpostorBaker {
 
     /// One material's texture set + base-colour uniform, for capture draws.
     pub(super) fn bake_material(&self, material: &Material) -> BakeMaterial {
+        let mut cache = self.pbr_textures.lock().expect("pbr texture cache");
         let pbr = PbrMaterialGpu::new(
             &self.ctx,
             self.material_dsl,
             material,
             Some(&self.pbr_fallbacks),
+            &mut cache,
         );
         let mut base = self.ctx.create_host_buffer("bake base", 16);
         base.write(0, bytemuck::bytes_of(&material.base_color));
@@ -772,10 +779,14 @@ impl ImpostorBaker {
 
         let half = |bytes: &[u8]| -> Vec<f32> {
             bytes
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .flat_map(|px| {
-                    px.chunks_exact(2)
-                        .map(|h| f16_to_f32(u16::from_le_bytes([h[0], h[1]])))
+                    px.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|h| f16_to_f32(u16::from_le_bytes(*h)))
                         .collect::<Vec<f32>>()
                 })
                 .collect()
@@ -791,8 +802,10 @@ impl ImpostorBaker {
             mr: half(&read(&buffers[2])?),
             emissive: half(&read(&buffers[3])?),
             depth: read(&buffers[4])?
-                .chunks_exact(2)
-                .map(|h| f16_to_f32(u16::from_le_bytes([h[0], h[1]])))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|h| f16_to_f32(u16::from_le_bytes(*h)))
                 .collect(),
         })
     }

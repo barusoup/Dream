@@ -312,8 +312,8 @@ fn d3m_default_encoding_stays_within_tolerances() {
         optimize: false,
         ..WriteOptions::default()
     };
-    // Vertex and index bytes as stored, before DEFLATE (a regular grid
-    // deflates to almost nothing either way).
+    // Vertex and index bytes as stored, before compression (a regular grid
+    // compresses to almost nothing either way).
     let geometry = without_textures(&model);
     let mesh_bytes = |options: WriteOptions| -> u64 {
         let bytes = geometry.to_d3m(&options).expect("write");
@@ -510,7 +510,7 @@ fn handmade(manifest: &str, sections: Vec<Vec<u8>>) -> Vec<u8> {
     for section in sections {
         writer.add(section, Packing::PLAIN);
     }
-    writer.finish(manifest.as_bytes())
+    writer.finish(manifest.as_bytes()).expect("finish")
 }
 
 const TRIANGLE: &str = r#"{"materials":[{}],"nodes":[{"mesh":0}],"meshes":[{"material":0,"node":0,
@@ -595,6 +595,146 @@ fn d3m_writer_rejects_inconsistent_meshes() {
     assert!(model.to_d3m(&WriteOptions::default()).is_err());
 }
 
+#[test]
+fn d3m_zstd_sections_round_trip_and_reject_bad_frames() {
+    let raw: Vec<u8> = (0..2048u32)
+        .flat_map(|i| ((i as u16).wrapping_mul(37)).to_le_bytes())
+        .collect();
+    let mut writer = Writer::default();
+    writer.add(raw.clone(), Packing::filtered(2, 2, true));
+    let file = writer.finish(b"{}").expect("finish");
+    let container = container::Container::parse(&file).expect("parse");
+    let entry = *container.entry(0).expect("entry");
+    assert_eq!(entry.codec, container::CODEC_ZSTD);
+    assert_eq!((entry.lane, entry.stride), (2, 2));
+    assert_eq!(container.section(0, raw.len()).unwrap().as_ref(), raw);
+    // The streaming/lazy element path yields the same bytes.
+    let section = container.decode(0, raw.len()).expect("decode");
+    let mut streamed = Vec::new();
+    section.for_each_chunk(2, |chunk| streamed.extend_from_slice(chunk));
+    assert_eq!(streamed, raw);
+
+    // A hostile stride that does not match the requested chunk size streams
+    // through the bounded chunk accumulator without losing or reordering bytes.
+    let mut wide = vec![0u8; 4096];
+    for e in 0..1024usize {
+        wide[e * 4..e * 4 + 4].copy_from_slice(&(e as u32).to_le_bytes());
+    }
+    let mut writer = Writer::default();
+    writer.add(wide.clone(), Packing::filtered(4, 4, true));
+    let wide_file = writer.finish(b"{}").expect("finish");
+    let wide_container = container::Container::parse(&wide_file).expect("parse");
+    let wide_entry = *wide_container.entry(0).expect("entry");
+    assert_eq!(wide_entry.codec, container::CODEC_ZSTD);
+    assert_eq!((wide_entry.lane, wide_entry.stride), (4, 4));
+    let section = wide_container.decode(0, wide.len()).expect("decode");
+    let mut streamed = Vec::new();
+    section.for_each_chunk(2, |chunk| streamed.extend_from_slice(chunk));
+    assert_eq!(streamed, wide);
+
+    // A valid CRC around a corrupt Zstandard frame still fails cleanly.
+    let offset = entry.offset as usize;
+    let mut corrupt = file.clone();
+    corrupt[offset] ^= 0xff;
+    let crc = crc32fast::hash(&corrupt[offset..offset + entry.stored as usize]);
+    corrupt[32 + 4..32 + 8].copy_from_slice(&crc.to_le_bytes());
+    let container = container::Container::parse(&corrupt).expect("parse");
+    let error = container.section(0, raw.len()).unwrap_err();
+    assert!(
+        error.contains("zstd") || error.contains("decompress"),
+        "{error}"
+    );
+
+    // A lying decoded length is rejected before allocating.
+    let mut liar = file.clone();
+    liar[32 + 24..32 + 32].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    let error = match container::Container::parse(&liar) {
+        Ok(_) => panic!("oversized section claim parsed"),
+        Err(error) => error,
+    };
+    assert!(error.contains("invalid length"), "{error}");
+
+    // Codec 1 (legacy DEFLATE) is not part of this single-version format.
+    let mut deflate = file.clone();
+    deflate[32] = 1;
+    let error = match container::Container::parse(&deflate) {
+        Ok(_) => panic!("unknown codec parsed"),
+        Err(error) => error,
+    };
+    assert!(error.contains("unknown codec"), "{error}");
+}
+
+#[test]
+fn d3m_rejects_filtered_texture_sections() {
+    let manifest = r#"{"textures":[{"width":4,"height":4,"levels":1,
+        "format":"rgba8","usage":"color","section":0}],
+        "materials":[{"base_color_texture":{"texture":0}}]}"#;
+    let mut writer = Writer::default();
+    writer.add(vec![0; 64], Packing::filtered(4, 4, true));
+    let file = writer.finish(manifest.as_bytes()).expect("finish");
+    let container = container::Container::parse(&file).expect("parse");
+    let entry = *container.entry(0).expect("entry");
+    assert_eq!((entry.lane, entry.stride), (4, 4));
+    let error = Model::load_d3m(&file).unwrap_err();
+    assert!(error.contains("filtered"), "{error}");
+}
+
+#[test]
+fn d3m_texture_dedup_is_exact_and_role_sensitive() {
+    let model = sample_model();
+    let bytes = model.to_d3m(&WriteOptions::default()).expect("write");
+    let container = container::Container::parse(&bytes).expect("parse");
+    let manifest: manifest::Manifest = serde_json::from_slice(container.manifest).expect("json");
+    // Base colour and emissive share one image; the normal map is separate.
+    assert_eq!(manifest.textures.len(), 2);
+
+    let mut altered = model.clone();
+    let mut changed = altered.materials[0].base_color_map.clone().unwrap();
+    changed.texture.pixels[0] ^= 1;
+    altered.materials[0].emissive_texture = Some(changed);
+    let bytes = altered.to_d3m(&WriteOptions::default()).expect("write");
+    let container = container::Container::parse(&bytes).expect("parse");
+    let manifest: manifest::Manifest = serde_json::from_slice(container.manifest).expect("json");
+    assert_eq!(manifest.textures.len(), 3, "one changed byte is distinct");
+
+    let mut data_role = model.clone();
+    let base = data_role.materials[0].base_color_map.clone().unwrap();
+    data_role.materials[0].occlusion_texture = Some(base);
+    let bytes = data_role.to_d3m(&WriteOptions::default()).expect("write");
+    let container = container::Container::parse(&bytes).expect("parse");
+    let manifest: manifest::Manifest = serde_json::from_slice(container.manifest).expect("json");
+    assert_eq!(manifest.textures.len(), 3, "roles use different mip chains");
+}
+
+#[test]
+fn d3m_writer_checks_prepared_textures() {
+    let mut model = sample_model();
+    let reference = model.materials[0].base_color_map.as_mut().unwrap();
+    let prepared =
+        crate::texture::PreparedTexture::new(PreparedFormat::Rgba8, 2, 2, 1, vec![0; 16])
+            .expect("prepared");
+    reference.texture.prepared = Some(std::sync::Arc::new(prepared));
+    reference.texture.pixels.clear();
+    reference.texture.width = 1;
+    let error = model.to_d3m(&WriteOptions::default()).unwrap_err();
+    assert!(error.contains("prepared"), "{error}");
+}
+
+#[test]
+fn d3m_rejects_oversized_model_budget() {
+    let manifest = r#"{"materials":[{}],"meshes":[{"material":0,"vertices":67108864,
+        "indices":6,"index":{"section":0,"format":"u16"},
+        "position":{"section":0,"format":"f32x3"},
+        "normal":{"section":0,"format":"f32x3"},
+        "tangent":{"section":0,"format":"f32x4"},
+        "uv0":{"section":0,"format":"f32x2"},
+        "uv1":{"section":0,"format":"f32x2"},
+        "joints":{"section":0,"format":"u16x4"},
+        "weights":{"section":0,"format":"f32x4"}}]}"#;
+    let error = Model::load_d3m(&handmade(manifest, vec![vec![0; 4]])).unwrap_err();
+    assert!(error.contains("decoded-size limit"), "{error}");
+}
+
 /// Lying manifests with valid checksums: every number in the manifest is
 /// in turn replaced by edge values. Loading must fail cleanly or succeed,
 /// never panic.
@@ -605,7 +745,7 @@ fn d3m_survives_lying_manifests() {
     let container = container::Container::parse(&bytes).expect("parse");
     let sections: Vec<Vec<u8>> = (0..)
         .map_while(|i| container.entry(i).map(|e| (i, e.raw as usize)))
-        .map(|(i, raw)| container.section(i, raw).expect("section").into_owned())
+        .map(|(i, raw)| container.section(i, raw).expect("section"))
         .collect();
     let manifest: serde_json::Value = serde_json::from_slice(container.manifest).expect("json");
 

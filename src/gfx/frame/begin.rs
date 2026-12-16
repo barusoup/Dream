@@ -132,7 +132,9 @@ impl Renderer {
         let display_size = self.display_size;
         let swapchain_extent = (self.swapchain.extent.width, self.swapchain.extent.height);
         // Both FSR and TAA integrate jittered samples, so both draw with jitter.
-        let jp = if scene_enabled && (self.temporal || self.taa_active()) {
+        let jp = if let Some(jitter) = self.jitter_override {
+            jitter
+        } else if scene_enabled && (self.temporal || self.taa_active()) {
             self.jitter.next(render_size.0, display_size.0)
         } else {
             [0.0, 0.0]
@@ -145,7 +147,7 @@ impl Renderer {
         if scene_enabled {
             self.sync_sky(true);
             self.write_uniforms(camera, jp);
-            if self.temporal
+            if self.fsr_enabled
                 && let Some(fsr) = self.fsr.as_mut()
             {
                 fsr.update(camera, jp, dt, reset, frame);

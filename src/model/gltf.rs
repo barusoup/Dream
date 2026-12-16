@@ -180,10 +180,10 @@ impl Model {
                 .map(|mesh| mesh.primitives().count())
                 .unwrap_or(0);
             for flattened in flattened..flattened + primitives {
-                if let Some(mesh) = model.meshes.get_mut(flattened) {
-                    if mesh.node.is_none() {
-                        mesh.node = Some(node.index());
-                    }
+                if let Some(mesh) = model.meshes.get_mut(flattened)
+                    && mesh.node.is_none()
+                {
+                    mesh.node = Some(node.index());
                 }
             }
         }

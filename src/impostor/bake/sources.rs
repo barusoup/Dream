@@ -87,8 +87,10 @@ pub(super) fn prepare_sources<'a>(
             {
                 let params = imp_material_params(material);
                 if !bytemuck::bytes_of(&params)
-                    .chunks_exact(4)
-                    .all(|c| f32::from_le_bytes(c.try_into().unwrap()).is_finite())
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|c| f32::from_le_bytes(*c).is_finite())
                 {
                     return Err(FallbackReason::InvalidSettings(format!(
                         "material {} has non-finite parameters",

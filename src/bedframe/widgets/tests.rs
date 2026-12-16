@@ -3242,8 +3242,10 @@ fn direct_cache_and_raw_atlas_resets_rebake_icons() {
 #[test]
 fn spring_anim_chases_and_retargets() {
     let mut u = ui();
-    let mut input = UiInput::default();
-    input.dt = 1.0 / 60.0;
+    let input = UiInput {
+        dt: 1.0 / 60.0,
+        ..UiInput::default()
+    };
     let mut value = 0.0;
     for _ in 0..10 {
         u.begin(input.clone(), (400.0, 300.0));

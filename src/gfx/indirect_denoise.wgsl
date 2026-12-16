@@ -22,7 +22,7 @@ struct IndirectParams {
 @group(0) @binding(4) var surface_tex: texture_2d<f32>;
 
 const SKY_DEPTH: f32 = 65000.0;
-const DEPTH_EDGE: f32 = 0.08;
+const DEPTH_EDGE: f32 = 0.04;
 // Separable Gaussian exp(-dx^2 / 4.5) steps 1 and 2; the spatial weight is
 // wx * wy, so the 5x5 kernel needs no exp per neighbour.
 const GAUSS_1: f32 = 0.8007374029;
@@ -79,7 +79,7 @@ fn denoise(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     let facing = normalize(-pv);
     let nc = normal_at(q, scale, full_max, facing);
-    let plane_tol = 0.03 * dc + 0.015;
+    let plane_tol = 0.012 * dc + 0.008;
     let plane_k = 1.0 / (2.0 * plane_tol * plane_tol);
     let inv_dc = 1.0 / max(dc, 1e-3);
     let inv_edge = 1.0 / DEPTH_EDGE;
@@ -112,16 +112,17 @@ fn denoise(@builtin(global_invocation_id) gid: vec3<u32>) {
             );
             let plane = abs(dot(sv - pv, nc));
             let plane_arg = plane * plane * plane_k;
-            // exp(-16) ~ 1e-7: skip the normal and colour loads entirely.
-            if plane_arg > 16.0 {
+            // exp(-4.6) ~ 0.01: skip the normal and colour loads entirely.
+            if plane_arg > 4.6 {
                 continue;
             }
             let ns = normal_at(sq, scale, full_max, nc);
-            let n_dot = max(dot(nc, ns), 0.0);
-            let n2 = n_dot * n_dot;
-            let n4 = n2 * n2;
-            let n8 = n4 * n4;
-            let nw = n8 * n8;
+            // dot^16 by four squarings (pow is ~20 instructions on some GPUs).
+            let nd = max(dot(nc, ns), 0.0);
+            let nd2 = nd * nd;
+            let nd4 = nd2 * nd2;
+            let nd8 = nd4 * nd4;
+            let nw = nd8 * nd8;
             let adx = abs(dx);
             let wx = select(select(1.0, GAUSS_1, adx == 1), GAUSS_2, adx == 2);
             let dw = 1.0 - rel * inv_edge;

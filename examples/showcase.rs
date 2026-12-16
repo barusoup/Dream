@@ -67,14 +67,12 @@ fn pbr(rgb: [f32; 3], metallic: f32, roughness: f32) -> Material {
 /// A colonnade around a reflecting pool, metallic spheres for the reflection
 /// chain, a bronze statue, and a ring of distant trees for depth.
 fn build_scene(ctx: &Arc<GpuContext>) -> Vec<Object> {
-    let mut objects = Vec::new();
-
     // Ground and plaza.
-    objects.push(object(
+    let mut objects = vec![object(
         ctx,
         shapes::plane(160.0, pbr([0.16, 0.19, 0.14], 0.0, 0.95)),
         Mat4::IDENTITY,
-    ));
+    )];
     objects.push(object(
         ctx,
         shapes::plane_rect(30.0, 30.0, pbr([0.52, 0.50, 0.45], 0.0, 0.8)),

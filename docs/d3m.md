@@ -11,6 +11,9 @@ glTF/GLB files, and `d3m_check` renders `.d3m` against the source on the GPU.
 meshes, materials, textures, the node tree, skins and animation clips. It is
 open source with Dream, and any Dream project can use it.
 
+`.d3m` is proprietary to Dream. Other applications may adapt or reimplement
+the format only in open-source software that is not run for profit.
+
 ## Goals
 
 glTF is an interchange format. A glTF file needs JSON accessor resolution,
@@ -22,15 +25,22 @@ in memory. `.d3m` stores what the engine uploads:
 | Textures | PNG/JPEG, decoded at load, mips built on the GPU | BC7 mip chains, copied to the GPU as stored |
 | Texture memory | 4 bytes per texel, no mips | 1 byte per texel, with mips |
 | Vertex data | `f32` | quantised within a stated error, decoded to `f32` |
-| Mesh order | as authored | vertex-cache and vertex-fetch optimised |
-| Integrity | none | CRC-32 per section, full validation |
+| Mesh order | as authored | vertex-cache and vertex-fetch optimised; 16-bit GPU indices when they fit |
+| Compression | none | delta filter plus parallel Zstandard |
+| Integrity | none | CRC-32 per section, strict validation and memory budget |
 
 Measured with `d3m_convert --bench` (release build, median of several loads):
 
 | Model | Source | Load | CPU memory | `.d3m` | Load | CPU memory |
 | --- | --- | --- | --- | --- | --- | --- |
-| DamagedHelmet (5 x 2048² maps) | GLB 3.6 MiB | 334 ms | 96.6 MiB | 13.1 MiB | 28 ms | 27.3 MiB |
+| DamagedHelmet (5 maps, four 2048²) | GLB 3.6 MiB | 163–360 ms | 96.6 MiB | 12.1 MiB | 15–19 ms | 27.3 MiB |
 | Lucid map (44 meshes, 39 maps) | old `.d3m` 32.3 MiB | 247 ms | 356 MiB | 16.1 MiB | 22 ms | 39.6 MiB |
+
+Host timings vary with CPU load; ratios are more stable than absolute
+milliseconds. On the helmet the `.d3m` load is 11–21 times faster than the GLB
+load. Textures and meshes decode in parallel across all cores, largest job
+first; skins and animation channels decode in order, and section packing also
+runs in parallel.
 
 A BC7 file is larger on disk than a GLB of JPEGs, because JPEG has no GPU
 equivalent: the GLB pays for its size with decode time and four times the
@@ -63,7 +73,7 @@ header (32 bytes)
   20  manifest crc     u32      CRC-32 (IEEE) of the manifest bytes
   24  file length      u64      the whole file
 section table (count * 32 bytes)
-  0   codec            u8       0 stored, 1 DEFLATE (raw, no zlib header)
+  0   codec            u8       0 stored, 2 Zstandard (write); other values are rejected
   1   lane             u8       delta filter lane: 0 (none), 1, 2 or 4
   2   stride           u16      element size the filter walks (0 if none)
   4   crc              u32      CRC-32 of the stored bytes
@@ -77,6 +87,11 @@ payloads           in table order, each 16-byte aligned, zero padding between
 Sections are stored in table order and never overlap. A stored section has
 equal stored and raw lengths. A raw length must be whole `stride` elements.
 
+**Compression.** Codec 0 stores raw bytes. Codec 2 is one Zstandard frame;
+the writer uses level 12, with a maximum accepted window of 64 MiB. The
+writer tries the section compressed and keeps it only when that saves at
+least 5%.
+
 **Filter.** Before compression, a section may be delta-filtered. The writer
 picks the lane and stride from the data type, for example `2` and `6` for
 `unorm16x3` positions. Each `lane`-byte little-endian integer of every
@@ -84,9 +99,10 @@ picks the lane and stride from the data type, for example `2` and `6` for
 lane of the previous element. The bytes are then written as `stride` planes:
 byte 0 of every element, then byte 1, and so on. Neighbouring vertices, keys
 and indices are similar, so the planes hold long runs of small values that
-DEFLATE packs well. To decode: inflate, rebuild the elements from the planes,
-then take the prefix sum per lane. The writer keeps DEFLATE only when it
-saves at least 5%.
+the compressor packs well. To decode: decompress, rebuild the elements from
+the planes, then take the prefix sum per lane. Mesh, skin and animation
+sections apply the filter straight into their destination arrays, so the
+whole unfiltered section is never materialised a second time.
 
 ## Manifest
 
@@ -153,7 +169,12 @@ average in linear light), `normal` (mips renormalise) or `data`
 slot, as in glTF. Metallic-roughness packs roughness in G and metallic in B.
 
 The reader shares one chain between every material that names the texture.
-Devices without BC sampling get the chain decoded to RGBA8 on the CPU at upload.
+The writer stores identical images once per usage role (`color`, `normal`,
+`data`): a hash bucket only narrows candidates and an exact byte comparison
+decides, so a hash collision cannot substitute another image. Prepared chains
+from a loaded `.d3m` are copied, not re-encoded. Texture sections must be
+unfiltered. Devices without BC sampling get the chain decoded to RGBA8 on the
+CPU at upload.
 
 ### Materials
 
@@ -211,11 +232,14 @@ compresses:
 | `position_tolerance` | 0.0002 | largest position error (model units); a mesh too large for unorm16 stays `f32` |
 | `uv_tolerance` | 1/32768 | largest UV error |
 | `optimize` | on | Forsyth vertex-cache triangle order, then first-use vertex order (unused vertices dropped) |
-| `compress` | on | delta filter plus DEFLATE where it saves at least 5% |
+| `compress` | on | delta filter plus Zstandard where it saves at least 5% |
 
 `WriteOptions::lossless()` stores `f32` attributes and RGBA8 chains in the
 original order. Textures already prepared (a loaded `.d3m`) are copied, not
-re-encoded. Identical images in the same role are stored once.
+re-encoded. Identical images in the same role are stored once. The writer
+validates the whole model before encoding: counts, references, finite values,
+inverse-bind lengths, prepared texture dimensions, skinned meshes without
+skins, and key-time order.
 
 ```text
 cargo run --release --bin d3m_convert -- model.glb model.d3m [--textures bc7|rgba8|png]
@@ -224,8 +248,9 @@ cargo run --release --bin d3m_convert -- model.glb model.d3m [--textures bc7|rgb
 ```
 
 The BC7 encoder searches modes 6, 1 (64 partitions, best four by estimate), 4
-and 5 (all rotations), with least-squares endpoint refinement. It runs on all
-cores: about 2 s per 2048² texture with its mips.
+and 5 (all rotations), with least-squares endpoint refinement. Blocks encode
+in parallel across all cores; sections are then delta-filtered and compressed
+in parallel, largest first.
 
 ## Validation and limits
 
@@ -234,16 +259,31 @@ random bytes, truncate files and replace every manifest number with edge
 values.
 
 - The header, table, alignment, ordering and lengths are checked before any
-  payload is read. A DEFLATE section may not claim more than 1040 times its
-  stored size, which bounds allocation before inflating.
+  payload is read. A Zstandard section may not claim more than 40000 times
+  its stored size plus 256 bytes. That bound caps the output buffer before
+  decompression starts; codec values other than 0 and 2 are rejected.
+- Before any large allocation or decompression, the loader sums the manifest,
+  decoded payloads and transient decode buffers. A file over the 2 GiB
+  decoded-size budget is rejected.
 - Each section's CRC is checked when it is read. Its raw length must equal
-  what the manifest implies.
+  what the manifest implies. Zstandard output is written into a buffer of the
+  exact expected size and must match it byte for byte; the accepted window is
+  at most 64 MiB.
+- PNG/JPEG sections are bounded by their declared dimensions: the stored
+  section may be at most `width * height * 8 + 64 KiB`, and the image decoder
+  gets the same dimension and allocation limits.
+- Mesh, skin and animation filters decode elements lazily into the final
+  arrays through one element buffer and a bounded chunk accumulator, so no
+  whole-section temporary is allocated even for a hostile stride. Texture
+  sections with a filter are rejected before decoding.
 - Indices are checked against the vertex count, and joints against the
   skins. Positions, normals, UVs, weights, transforms, factors, matrices and
   keys must be finite. Key times must be ordered. Every reference must be in
   range.
-- Limits: 2^20 sections, 64 MiB manifest, 2^26 vertices per mesh, 65,536
-  meshes and textures, 2^20 nodes, 16384² textures.
+- Limits: 2^20 sections, 64 MiB manifest, 4 GiB per decoded section, 2^26
+  vertices and 6× that many indices per mesh, 65,536 meshes, materials,
+  textures, skins and clips, 2^20 nodes and animation channels, 16384²
+  textures.
 
 ## Not in version 1
 

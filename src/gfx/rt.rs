@@ -68,7 +68,7 @@ impl RtMaterial {
         out[8] = self.roughness;
         out[9] = self.metallic;
         let mut bytes = [0u8; MATERIAL_BYTES];
-        for (chunk, value) in bytes.chunks_exact_mut(4).zip(out) {
+        for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(out) {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
         bytes
