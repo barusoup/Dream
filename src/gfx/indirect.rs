@@ -52,7 +52,7 @@ const TARGET_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// Weight of the current frame in the temporal blend when history is valid.
 const TEMPORAL_WEIGHT: f32 = 0.1;
 /// Relative depth difference beyond which reprojected history is rejected.
-const TEMPORAL_DEPTH_TOLERANCE: f32 = 0.15;
+const TEMPORAL_DEPTH_TOLERANCE: f32 = 0.05;
 
 /// CPU mirror of `IndirectParams` in the three `indirect_*.wgsl` files (176 bytes).
 #[repr(C)]
@@ -156,6 +156,8 @@ pub(crate) struct IndirectInputs<'a> {
     pub surface: vk::ImageView,
     pub velocity: vk::ImageView,
     pub rt: Option<RtFrameBinds<'a>>,
+    /// Local light records for secondary-hit shading; `None` binds zeros.
+    pub lights: Option<&'a GpuBuffer>,
 }
 
 /// Indirect chain resources for one working size.
@@ -172,6 +174,8 @@ pub(crate) struct Indirect {
     /// Accumulated result, ping-ponged: the current frame writes `history[write]`.
     history: [GpuImage; 2],
     sampler: vk::Sampler,
+    /// Zeroed stand-in for the local light records when no lights are set.
+    dummy_lights: GpuBuffer,
     params: Vec<GpuBuffer>,
     working: (u32, u32),
     half_res: bool,
@@ -250,6 +254,11 @@ impl Indirect {
                 create_general_image(ctx, "indirect history 1", working, TARGET_FORMAT),
             ],
             sampler: ctx.create_sampler("indirect history sampler"),
+            dummy_lights: {
+                let mut buffer = ctx.create_host_storage_buffer("indirect lights dummy", 64);
+                buffer.write(0, &[0u8; 64]);
+                buffer
+            },
             params: host_uniform_slots(
                 ctx,
                 "indirect params",
@@ -330,6 +339,7 @@ impl Indirect {
                     BindKind::StorageBuffer,
                     BindKind::Sampled,
                     BindKind::Sampler,
+                    BindKind::StorageBuffer,
                 ];
                 self.rt_horizon = Some(PostPass::new(
                     &self.ctx,
@@ -348,6 +358,7 @@ impl Indirect {
             pass.bind_storage_buffer(slot, 5, rt.materials);
             pass.bind_sampled(slot, 6, rt.env_view);
             pass.bind_sampler(slot, 7, rt.env_sampler);
+            pass.bind_storage_buffer(slot, 8, inputs.lights.unwrap_or(&self.dummy_lights));
             pass.dispatch(cmd, slot, ww, wh);
         } else {
             self.horizon.bind_uniform(slot, 0, block, size);

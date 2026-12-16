@@ -72,8 +72,10 @@ fn spatial_pt(@builtin(global_invocation_id) gid: vec3<u32>) {
             if ss.a <= 0.1 { continue; }
             let ns = decode_normal(ss);
             let w_dist = exp(-f32(dx * dx + dy * dy) * 0.5);
-            let w_depth = exp(-abs(ds - dc) / (0.08 * dc + 0.02));
-            let w_normal = pow(clamp(dot(nc, ns), 0.0, 1.0), normal_pow);
+            let w_depth = exp(-abs(ds - dc) / (0.05 * dc + 0.015));
+            let nd = max(dot(nc, ns), 0.0);
+            let w_normal = pow(nd, normal_pow);
+            if w_normal < 1e-4 { continue; }
             let w_rough = exp(-abs(ss.b - rough_c) * 3.0);
             let w = w_dist * w_depth * w_normal * w_rough;
             sum_d += textureLoad(diffuse_in, sq, 0) * w;

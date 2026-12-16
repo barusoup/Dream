@@ -81,10 +81,12 @@ mod tests {
 
     #[test]
     fn frame_warp_settings_sanitise_clamps_and_replaces_nan() {
-        let mut s = FrameWarpSettings::default();
-        s.iterations = 99;
-        s.tolerance_px = f32::NAN;
-        s.history_fill = 3.0;
+        let s = FrameWarpSettings {
+            iterations: 99,
+            tolerance_px: f32::NAN,
+            history_fill: 3.0,
+            ..Default::default()
+        };
         let c = s.sanitised();
         assert_eq!(c.iterations, 16);
         assert_eq!(c.tolerance_px, FrameWarpSettings::default().tolerance_px);

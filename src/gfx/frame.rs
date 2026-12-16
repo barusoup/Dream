@@ -124,14 +124,21 @@ impl Renderer {
             return (None, 0);
         };
         // While path tracing is active its outputs take the feedback
-        // bindings (the superseded chains hold no output).
+        // bindings (the superseded chains hold no output). DRR's denoised,
+        // full-resolution outputs take precedence when it runs.
         let pt = self.path_trace.as_ref().filter(|pt| !pt.is_reference());
+        let drr = self
+            .drr
+            .as_ref()
+            .filter(|_| self.aa_mode == crate::settings::AaMode::Drr);
         let views = ScreenSpaceViews {
-            gi: pt
-                .and_then(|pt| pt.output_diffuse())
+            gi: drr
+                .and_then(|drr| drr.output_diffuse())
+                .or_else(|| pt.and_then(|pt| pt.output_diffuse()))
                 .or_else(|| self.indirect.as_ref().and_then(|chain| chain.output())),
-            reflection: pt
-                .and_then(|pt| pt.output_specular())
+            reflection: drr
+                .and_then(|drr| drr.output_specular())
+                .or_else(|| pt.and_then(|pt| pt.output_specular()))
                 .or_else(|| self.reflection.as_ref().and_then(|chain| chain.output())),
             depth,
         };
@@ -484,6 +491,15 @@ impl Renderer {
             .filter(|_| self.taa_active() && self.targets_ready)
         {
             return taa.blit_source();
+        }
+        if self.targets_ready
+            && matches!(
+                self.aa_mode,
+                crate::settings::AaMode::Dsr | crate::settings::AaMode::Drr
+            )
+            && let Some(dsr) = self.dsr.as_ref()
+        {
+            return dsr.blit_source();
         }
         match self
             .fsr

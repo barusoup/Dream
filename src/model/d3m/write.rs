@@ -336,14 +336,13 @@ fn validate_texture_ref(reference: Option<&TextureRef>, what: &str) -> Result<()
     if reference.tex_coord > 1 {
         return Err(format!("d3m: {what} uses a UV set other than 0 or 1"));
     }
-    if let Some(transform) = reference.transform {
-        if !finite(&transform.offset)
+    if let Some(transform) = reference.transform
+        && (!finite(&transform.offset)
             || !transform.rotation.is_finite()
             || !finite(&transform.scale)
-            || transform.tex_coord.is_some_and(|uv| uv > 1)
-        {
-            return Err(format!("d3m: {what} has an invalid UV transform"));
-        }
+            || transform.tex_coord.is_some_and(|uv| uv > 1))
+    {
+        return Err(format!("d3m: {what} has an invalid UV transform"));
     }
     Ok(())
 }

@@ -76,7 +76,7 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var dx = -1; dx <= 1; dx++) {
             let nq = clamp(q + vec2<i32>(dx, dy), vec2<i32>(0), max_q);
             let ds = depth_at(nq);
-            if ds < SKY_DEPTH * 0.5 && abs(ds - dc) <= 0.2 * dc + 0.05 {
+            if ds < SKY_DEPTH * 0.5 && abs(ds - dc) <= 0.08 * dc + 0.03 {
                 let s = textureLoad(current, nq, 0);
                 mn = min(mn, s);
                 mx = max(mx, s);
@@ -84,7 +84,7 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let centre = 0.5 * (mn + mx);
-    let half_range = max(0.5 * (mx - mn) * 1.4, vec4<f32>(0.025, 0.025, 0.025, 0.04));
+    let half_range = max(0.5 * (mx - mn) * 1.25, vec4<f32>(0.02, 0.02, 0.02, 0.03));
     let hist = clamp(textureSampleLevel(history, history_sampler, prev_uv, 0.0), centre - half_range, centre + half_range);
     let out = mix(hist, cur, weight);
     textureStore(out_tex, q, out);

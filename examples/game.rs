@@ -4,6 +4,8 @@
 //! cargo run --release --example game
 //! cargo run --release --example game -- --frames 120   (exit after 120 frames)
 //! cargo run --release --example game -- --rt           (optional hardware rays)
+//! cargo run --release --example game -- --aa dsr --upscale quality
+//! cargo run --release --example game -- --aa drr --upscale quality --pt
 //! ```
 //!
 //! Copy this file to start a game. The pieces:
@@ -20,7 +22,7 @@
 //! Keys: WASD, Space and Ctrl fly, Shift is faster, mouse looks; click captures the cursor, Escape releases it.
 //! `1`..`8` toggle shadows, AO, GI, reflections, atmosphere, fog, clouds and
 //! occlusion. `R` requests hardware ray tracing for enabled AO, GI and reflections
-//! (with screen-space fallback). `P` cycles the presets, `M` the AA mode,
+//! (with screen-space fallback). `P` cycles the presets, `M` cycles the AA mode (none/TAA/FSR/DSR/DRR),
 //! `T` pauses the sun, `F8` toggles frame warp and `F9` toggles 2x frame
 //! generation (both late-latch from raw mouse input, started on first press;
 //! winit mouse motion stops while it runs).
@@ -37,7 +39,7 @@ use dream::model::{Material, Model, TexelFilter, TextureRef, Wrap, shapes};
 use dream::render::{
     CloudSettings, CloudWeatherTransition, FrameGenSettings, FrameWarpSettings, RenderSettings,
 };
-use dream::settings::AaMode;
+use dream::settings::{AaMode, UpscalePreset};
 use dream::texture::DecodedTexture;
 use dream::ui::Color;
 use dream::ui::app::{AppContext, AppOptions, RunError, UiApp, run};
@@ -106,6 +108,8 @@ struct Game {
     max_frames: Option<u32>,
     /// `--capture <png>`: save the last frame there before exiting.
     capture: Option<String>,
+    /// `--upscale quality|performance|ultra`: the upscaler render preset.
+    upscale: Option<UpscalePreset>,
     /// `--pos x,y,z` and `--look yaw,pitch`: the starting camera.
     start_pos: Option<Vec3>,
     start_look: Option<(f32, f32)>,
@@ -167,13 +171,24 @@ impl Game {
                     None => {}
                 }
                 settings.ray_tracing = std::env::args().any(|a| a == "--rt").then(Default::default);
+                if std::env::args().any(|a| a == "--pt") || arg("--aa").as_deref() == Some("drr") {
+                    settings.path_tracing = Some(dream::render::PathTracingSettings::default());
+                }
                 settings
             },
             preset,
             aa: match arg("--aa").as_deref() {
                 Some("none") => AaMode::None,
                 Some("fsr") => AaMode::Fsr,
+                Some("dsr") => AaMode::Dsr,
+                Some("drr") => AaMode::Drr,
                 _ => AaMode::Taa,
+            },
+            upscale: match arg("--upscale").as_deref() {
+                Some("quality") => Some(UpscalePreset::Quality),
+                Some("performance") => Some(UpscalePreset::Performance),
+                Some("ultra") => Some(UpscalePreset::UltraPerformance),
+                _ => None,
             },
             sun_running: sun.is_none(),
             sun_angle: sun.unwrap_or(0.6),
@@ -495,6 +510,9 @@ impl UiApp for Game {
     fn init(&mut self, _ui: &mut Ui, cx: &mut AppContext<'_>) {
         let renderer = cx.renderer();
         renderer.set_aa_mode(self.aa);
+        if let Some(upscale) = self.upscale {
+            renderer.set_upscale_preset(upscale);
+        }
         renderer.set_render_settings(self.settings.clone());
         let mut world = build_world(renderer);
         // `--far-px N` sets the impostor far-path threshold (0 forces the exact path).
@@ -682,6 +700,8 @@ impl UiApp for Game {
             self.aa = match self.aa {
                 AaMode::None => AaMode::Taa,
                 AaMode::Taa => AaMode::Fsr,
+                AaMode::Fsr => AaMode::Dsr,
+                AaMode::Dsr => AaMode::Drr,
                 _ => AaMode::None,
             };
             cx.renderer().set_aa_mode(self.aa);
@@ -794,7 +814,10 @@ impl UiApp for Game {
         if self.max_frames.is_some_and(|max| self.frames >= max) {
             let r = cx.renderer();
             println!(
-                "fps {:.0}  gpu ms: shadow {:.2} scene {:.2} post {:.2}  {:?}",
+                "aa {:?} upscale {:?} path_tracing {} | fps {:.0}  gpu ms: shadow {:.2} scene {:.2} post {:.2}  {:?}",
+                self.aa,
+                self.upscale,
+                self.settings.path_tracing.is_some(),
                 self.fps,
                 r.shadow_gpu_ms(),
                 r.scene_gpu_ms(),

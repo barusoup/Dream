@@ -212,7 +212,7 @@ mod tests {
     /// vertex normals, i.e. front faces point outward.
     fn assert_front_faces_outward(model: &Model) {
         let mesh = &model.meshes[0];
-        for tri in mesh.indices.chunks_exact(3) {
+        for tri in mesh.indices.as_chunks::<3>().0 {
             let p: Vec<Vec3> = tri
                 .iter()
                 .map(|&i| Vec3::from(mesh.positions[i as usize]))
@@ -262,7 +262,7 @@ mod tests {
         assert_indices_in_range(&model);
         assert_unit_normals(&model);
         // Flat shading: each face's four vertices share one axis-aligned normal.
-        for face in mesh.normals.chunks_exact(4) {
+        for face in mesh.normals.as_chunks::<4>().0 {
             assert!(face.iter().all(|n| *n == face[0]));
             let n = Vec3::from(face[0]);
             assert!(n.abs().max_element() > 0.999 && n.abs().min_element() < 1e-6);

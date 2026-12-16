@@ -917,7 +917,7 @@ pub(crate) mod tests {
         let albedo_levels = mip_levels_f32(&albedo, 2, None, true);
         let coverage: Vec<Vec<f32>> = albedo_levels
             .iter()
-            .map(|level| level.chunks_exact(4).map(|px| px[3]).collect())
+            .map(|level| level.as_chunks::<4>().0.iter().map(|px| px[3]).collect())
             .collect();
         let levels = mip_levels_f32(&normal_ao, 2, Some(&coverage), false);
         assert!(
@@ -1143,8 +1143,7 @@ pub(crate) mod tests {
                     env!("CARGO_MANIFEST_DIR"),
                     "/fixtures/DamagedHelmet.glb"
                 ))
-                .expect("helmet")
-                .into(),
+                .expect("helmet"),
                 128,
             ),
         ];
@@ -1254,14 +1253,19 @@ pub(crate) mod tests {
                 deps.push(ds.depth_u16);
             }
             for f in 0..VIEW_COUNT {
-                let mask: Vec<bool> = chans[0][f].chunks_exact(4).map(|px| px[3] > 0.0).collect();
+                let mask: Vec<bool> = chans[0][f]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|px| px[3] > 0.0)
+                    .collect();
                 dilate(&mut chans[0][f], res, 3, &mask);
                 dilate(&mut chans[1][f], res, 4, &mask);
                 dilate(&mut chans[2][f], res, 3, &mask);
                 dilate(&mut chans[3][f], res, 3, &mask);
             }
-            let packers: [fn(&[f32]) -> [u8; 4]; 4] =
-                [rgba_srgb, normal_rgba8, mr_rgba8, rgba_srgb];
+            type Packer = fn(&[f32]) -> [u8; 4];
+            let packers: [Packer; 4] = [rgba_srgb, normal_rgba8, mr_rgba8, rgba_srgb];
             let gpu_images = [
                 &asset.albedo,
                 &asset.normal_ao,
@@ -1272,7 +1276,7 @@ pub(crate) mod tests {
                 let albedo_levels = mip_levels_f32(&chans[0][f], res, None, true);
                 let coverage_levels: Vec<Vec<f32>> = albedo_levels
                     .iter()
-                    .map(|level| level.chunks_exact(4).map(|px| px[3]).collect())
+                    .map(|level| level.as_chunks::<4>().0.iter().map(|px| px[3]).collect())
                     .collect();
                 for ch in 0..4 {
                     let cpu_levels = if ch == 0 {
@@ -1365,7 +1369,7 @@ pub(crate) mod tests {
         for mesh in &model.meshes {
             let Some(node) = mesh.node else { continue };
             let g = globals[node];
-            for t in mesh.indices.chunks_exact(3) {
+            for t in mesh.indices.as_chunks::<3>().0 {
                 let a = g.transform_point3(Vec3::from(mesh.positions[t[0] as usize]));
                 let b = g.transform_point3(Vec3::from(mesh.positions[t[1] as usize]));
                 let c = g.transform_point3(Vec3::from(mesh.positions[t[2] as usize]));
@@ -1899,13 +1903,15 @@ pub(crate) mod tests {
     fn material_layer_ignores_legacy_texture() {
         // A legacy `base_color_texture` with no `base_color_map` must bake
         // WHITE — the PBR/capture paths never read the legacy field.
-        let mut mat = Material::default();
-        mat.base_color_texture = Some(crate::texture::DecodedTexture {
-            pixels: vec![200, 50, 50, 255],
-            width: 1,
-            height: 1,
-            prepared: None,
-        });
+        let mut mat = Material {
+            base_color_texture: Some(crate::texture::DecodedTexture {
+                pixels: vec![200, 50, 50, 255],
+                width: 1,
+                height: 1,
+                prepared: None,
+            }),
+            ..Material::default()
+        };
         let layer = material_layer(&mat, 0, 1);
         assert_eq!(layer.pixels, vec![255, 255, 255, 255]);
 
@@ -1922,7 +1928,7 @@ pub(crate) mod tests {
         });
         let layer = material_layer(&mat, 0, 1);
         for (a, b) in layer.pixels.iter().zip([200, 50, 50, 255]) {
-            assert!((*a as i32 - b as i32).abs() <= 1, "{a} vs {b}");
+            assert!((i32::from(*a) - b).abs() <= 1, "{a} vs {b}");
         }
     }
 }

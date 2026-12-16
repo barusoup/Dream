@@ -16,6 +16,8 @@ mod env_map;
 mod frame_gen;
 #[path = "scene_check/frame_warp.rs"]
 mod frame_warp;
+#[path = "scene_check/quality.rs"]
+mod quality;
 #[path = "scene_check/ray_tracing.rs"]
 mod ray_tracing;
 #[path = "scene_check/reference.rs"]
@@ -146,6 +148,13 @@ const TARGET: [f32; 3] = [0.0, 0.7, 0.0];
 const BASE: &str = "base";
 /// Orbit of the `taa_motion` case, degrees per frame about the vertical axis.
 const ORBIT_DEG: f32 = 1.5;
+/// Slow pan: about 2 display pixels per frame, inside 0.5-4 px/frame.
+const SLOW_ORBIT_DEG: f32 = 0.12;
+/// Moving-object disocclusion: gold sphere index and displacement per frame.
+const DISOCC_OBJECT: usize = 2;
+const DISOCC_VELOCITY: [f32; 3] = [0.035, 0.0, 0.06];
+/// Moving sun: azimuth and elevation change per frame, radians.
+const SUN_STEP: [f32; 2] = [0.018, 0.004];
 
 /// Frames of the cloud cases: the panorama refreshes fully at least twice (2 * N * N + 8, N = 4).
 const CLOUD_FRAMES: usize = 2 * 16 + 8;
@@ -1437,6 +1446,206 @@ const CASES: &[Case] = &[
         time_step: 0.0,
     },
     Case {
+        name: "dsr_quality",
+        surface_png: "surface_dsr_quality.png",
+        shadows: medium(),
+        aa: AaMode::Dsr,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "dsr_perf",
+        surface_png: "surface_dsr_perf.png",
+        shadows: medium(),
+        aa: AaMode::Dsr,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "dsr_ultra",
+        surface_png: "surface_dsr_ultra.png",
+        shadows: medium(),
+        aa: AaMode::Dsr,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "drr_ultra",
+        surface_png: "surface_drr_ultra.png",
+        shadows: medium(),
+        aa: AaMode::Drr,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg: 0.0,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "pt_fsr_quality",
+        surface_png: "surface_pt_fsr_quality.png",
+        shadows: medium(),
+        aa: AaMode::Fsr,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg: 0.0,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "dsr_pt_quality",
+        surface_png: "surface_dsr_pt_quality.png",
+        shadows: medium(),
+        aa: AaMode::Dsr,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg: 0.0,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "drr_quality",
+        surface_png: "surface_drr_quality.png",
+        shadows: medium(),
+        aa: AaMode::Drr,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg: 0.0,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "pt_fsr_perf",
+        surface_png: "surface_pt_fsr_perf.png",
+        shadows: medium(),
+        aa: AaMode::Fsr,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg: 0.0,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "drr_perf",
+        surface_png: "surface_drr_perf.png",
+        shadows: medium(),
+        aa: AaMode::Drr,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg: 0.0,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "drr_night_perf",
+        surface_png: "surface_drr_night_perf.png",
+        shadows: None,
+        aa: AaMode::Drr,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg: 0.0,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: None,
+        fog: Some(medium_fog),
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
         name: "pt_reference",
         surface_png: "surface_pt_reference.png",
         shadows: medium(),
@@ -1578,7 +1787,434 @@ const CASES: &[Case] = &[
         sun: Some((SUN.0, 0.16)),
         time_step: 0.0,
     },
+    Case {
+        name: "dsr_motion",
+        surface_png: "surface_dsr_motion.png",
+        shadows: medium(),
+        aa: AaMode::Dsr,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg: ORBIT_DEG,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "drr_motion",
+        surface_png: "surface_drr_motion.png",
+        shadows: medium(),
+        aa: AaMode::Drr,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg: ORBIT_DEG,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "fsr_quality",
+        surface_png: "surface_fsr_quality.png",
+        shadows: medium(),
+        aa: AaMode::Fsr,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "fsr_perf",
+        surface_png: "surface_fsr_perf.png",
+        shadows: medium(),
+        aa: AaMode::Fsr,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "fsr_ultra",
+        surface_png: "surface_fsr_ultra.png",
+        shadows: medium(),
+        aa: AaMode::Fsr,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg: 0.0,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "pt_fsr_ultra",
+        surface_png: "surface_pt_fsr_ultra.png",
+        shadows: medium(),
+        aa: AaMode::Fsr,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg: 0.0,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "fsr_motion",
+        surface_png: "surface_fsr_motion.png",
+        shadows: medium(),
+        aa: AaMode::Fsr,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg: ORBIT_DEG,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "fsr_motion_perf",
+        surface_png: "surface_fsr_motion_perf.png",
+        shadows: medium(),
+        aa: AaMode::Fsr,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg: ORBIT_DEG,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "fsr_motion_ultra",
+        surface_png: "surface_fsr_motion_ultra.png",
+        shadows: medium(),
+        aa: AaMode::Fsr,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg: ORBIT_DEG,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "dsr_motion_perf",
+        surface_png: "surface_dsr_motion_perf.png",
+        shadows: medium(),
+        aa: AaMode::Dsr,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg: ORBIT_DEG,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "dsr_motion_ultra",
+        surface_png: "surface_dsr_motion_ultra.png",
+        shadows: medium(),
+        aa: AaMode::Dsr,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg: ORBIT_DEG,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "drr_motion_perf",
+        surface_png: "surface_drr_motion_perf.png",
+        shadows: medium(),
+        aa: AaMode::Drr,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg: ORBIT_DEG,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    Case {
+        name: "drr_motion_ultra",
+        surface_png: "surface_drr_motion_ultra.png",
+        shadows: medium(),
+        aa: AaMode::Drr,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg: ORBIT_DEG,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    },
+    // Slow pan (about 2 display pixels per frame): inside the 0.5-4 px/frame
+    // range where history must keep accumulating without ghosting or freezing.
+    raster_motion_case(
+        "taa_slow",
+        "surface_taa_slow.png",
+        AaMode::Taa,
+        SLOW_ORBIT_DEG,
+    ),
+    raster_motion_case(
+        "fsr_slow",
+        "surface_fsr_slow.png",
+        AaMode::Fsr,
+        SLOW_ORBIT_DEG,
+    ),
+    raster_motion_case(
+        "fsr_slow_perf",
+        "surface_fsr_slow_perf.png",
+        AaMode::Fsr,
+        SLOW_ORBIT_DEG,
+    ),
+    raster_motion_case(
+        "fsr_slow_ultra",
+        "surface_fsr_slow_ultra.png",
+        AaMode::Fsr,
+        SLOW_ORBIT_DEG,
+    ),
+    raster_motion_case(
+        "dsr_slow",
+        "surface_dsr_slow.png",
+        AaMode::Dsr,
+        SLOW_ORBIT_DEG,
+    ),
+    raster_motion_case(
+        "dsr_slow_perf",
+        "surface_dsr_slow_perf.png",
+        AaMode::Dsr,
+        SLOW_ORBIT_DEG,
+    ),
+    raster_motion_case(
+        "dsr_slow_ultra",
+        "surface_dsr_slow_ultra.png",
+        AaMode::Dsr,
+        SLOW_ORBIT_DEG,
+    ),
+    pt_motion_case(
+        "drr_slow",
+        "surface_drr_slow.png",
+        AaMode::Drr,
+        SLOW_ORBIT_DEG,
+    ),
+    pt_motion_case(
+        "pt_fsr_slow",
+        "surface_pt_fsr_slow.png",
+        AaMode::Fsr,
+        SLOW_ORBIT_DEG,
+    ),
+    // Moving object in front of the sphere row: reveals disoccluded background.
+    raster_motion_case("taa_disocc", "surface_taa_disocc.png", AaMode::Taa, 0.0),
+    raster_motion_case("fsr_disocc", "surface_fsr_disocc.png", AaMode::Fsr, 0.0),
+    raster_motion_case(
+        "fsr_disocc_perf",
+        "surface_fsr_disocc_perf.png",
+        AaMode::Fsr,
+        0.0,
+    ),
+    raster_motion_case(
+        "fsr_disocc_ultra",
+        "surface_fsr_disocc_ultra.png",
+        AaMode::Fsr,
+        0.0,
+    ),
+    raster_motion_case("dsr_disocc", "surface_dsr_disocc.png", AaMode::Dsr, 0.0),
+    raster_motion_case(
+        "dsr_disocc_perf",
+        "surface_dsr_disocc_perf.png",
+        AaMode::Dsr,
+        0.0,
+    ),
+    raster_motion_case(
+        "dsr_disocc_ultra",
+        "surface_dsr_disocc_ultra.png",
+        AaMode::Dsr,
+        0.0,
+    ),
+    pt_motion_case("drr_disocc", "surface_drr_disocc.png", AaMode::Drr, 0.0),
+    pt_motion_case(
+        "pt_fsr_disocc",
+        "surface_pt_fsr_disocc.png",
+        AaMode::Fsr,
+        0.0,
+    ),
+    // Moving sun: shadows and lighting change every frame (no lighting freeze).
+    raster_motion_case("taa_sun", "surface_taa_sun.png", AaMode::Taa, 0.0),
+    raster_motion_case("fsr_sun", "surface_fsr_sun.png", AaMode::Fsr, 0.0),
+    raster_motion_case("fsr_sun_perf", "surface_fsr_sun_perf.png", AaMode::Fsr, 0.0),
+    raster_motion_case(
+        "fsr_sun_ultra",
+        "surface_fsr_sun_ultra.png",
+        AaMode::Fsr,
+        0.0,
+    ),
+    raster_motion_case("dsr_sun", "surface_dsr_sun.png", AaMode::Dsr, 0.0),
+    raster_motion_case("dsr_sun_perf", "surface_dsr_sun_perf.png", AaMode::Dsr, 0.0),
+    raster_motion_case(
+        "dsr_sun_ultra",
+        "surface_dsr_sun_ultra.png",
+        AaMode::Dsr,
+        0.0,
+    ),
+    pt_motion_case("drr_sun", "surface_drr_sun.png", AaMode::Drr, 0.0),
+    pt_motion_case("pt_fsr_sun", "surface_pt_fsr_sun.png", AaMode::Fsr, 0.0),
 ];
+
+const fn raster_motion_case(
+    name: &'static str,
+    surface_png: &'static str,
+    aa: AaMode,
+    orbit_deg: f32,
+) -> Case {
+    Case {
+        name,
+        surface_png,
+        shadows: medium(),
+        aa,
+        taa: taa_default,
+        tonemap: Tonemap::None,
+        frames: TAA_FRAMES,
+        orbit_deg,
+        indirect: NO_INDIRECT,
+        reflections: None,
+        atmosphere: None,
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    }
+}
+
+const fn pt_motion_case(
+    name: &'static str,
+    surface_png: &'static str,
+    aa: AaMode,
+    orbit_deg: f32,
+) -> Case {
+    Case {
+        name,
+        surface_png,
+        shadows: medium(),
+        aa,
+        taa: taa_default,
+        tonemap: Tonemap::Aces,
+        frames: 32,
+        orbit_deg,
+        indirect: AO_GI,
+        reflections: REFL_MEDIUM,
+        atmosphere: Some(earth_sky),
+        fog: None,
+        clouds: None,
+        time_origin: 0.0,
+        look_up_deg: 0.0,
+        eye_altitude: 0.0,
+        sun: None,
+        time_step: 0.0,
+    }
+}
 
 /// Pixel boxes of the reflective floor patches (the small mirror, the glossy
 /// patch and the large mirror floor) and the five gold spheres, which the
@@ -1613,7 +2249,13 @@ fn plane_box(eye: Vec3, item: &SceneItem) -> (u32, u32, u32, u32) {
 fn mean_abs_diff_where(a: &[u8], b: &[u8], keep: impl Fn(u32, u32) -> bool) -> f64 {
     let mut sum = 0u64;
     let mut count = 0u64;
-    for (i, (pa, pb)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+    for (i, (pa, pb)) in a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .enumerate()
+    {
         let (x, y) = (i as u32 % W, i as u32 / W);
         if !keep(x, y) {
             continue;
@@ -1655,7 +2297,9 @@ fn mean_channel_in(dump: &Dump, channel: usize, (x0, y0, x1, y1): (u32, u32, u32
 fn opaque(dump: &Dump) -> Dump {
     let (rgba, w, h) = dump;
     let out = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| [p[0], p[1], p[2], 255])
         .collect();
     (out, *w, *h)
@@ -1665,7 +2309,9 @@ fn opaque(dump: &Dump) -> Dump {
 fn alpha_grey(dump: &Dump) -> Dump {
     let (rgba, w, h) = dump;
     let out = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| [p[3], p[3], p[3], 255])
         .collect();
     (out, *w, *h)
@@ -1687,6 +2333,8 @@ fn save_dump(path: &Path, (rgba, w, h): &Dump) {
 struct Object {
     gpu: ModelGpu,
     instance: ModelInstance,
+    /// Rest-pose transform, restored before each shot applies its own motion.
+    base_transform: Mat4,
     /// Set on the alpha-blended probes, which only their own case draws.
     probe: Option<BlendProbe>,
     /// RT mesh handles registered for the ray-traced shadow cases.
@@ -1763,11 +2411,13 @@ fn object(ctx: &Arc<GpuContext>, model: Model, position: [f32; 3]) -> Object {
     let model = Arc::new(model);
     let gpu = ModelGpu::upload(ctx, &model);
     let mut instance = ModelInstance::new(model);
-    instance.set_transform(Mat4::from_translation(Vec3::from(position)));
+    let base_transform = Mat4::from_translation(Vec3::from(position));
+    instance.set_transform(base_transform);
     instance.update(0.0);
     Object {
         gpu,
         instance,
+        base_transform,
         probe: None,
         rt_handles: None,
     }
@@ -1826,6 +2476,11 @@ fn mirror_shot() -> Shot {
         rt_shadows: None,
         path_tracing: None,
         manual_rt: false,
+        upscale: None,
+        jitter: None,
+        sun_step: None,
+        object_motion: None,
+        object_pin: None,
     }
 }
 
@@ -1846,6 +2501,7 @@ fn build_scene(ctx: &Arc<GpuContext>) -> Vec<Object> {
         .collect()
 }
 /// One render: camera path, lighting and post settings.
+#[derive(Clone)]
 struct Shot {
     /// A one-call preset rendered instead of the per-feature fields below.
     preset: Option<fn() -> RenderSettings>,
@@ -1888,6 +2544,16 @@ struct Shot {
     /// scene does not go through `World`); set for the ray-traced cases
     /// whose settings do not name RT shadows or path tracing.
     manual_rt: bool,
+    /// Upscale preset for the temporal reconstruction cases; `None` is native.
+    upscale: Option<UpscalePreset>,
+    /// Fixed sub-pixel jitter override for supersampled test captures.
+    jitter: Option<[f32; 2]>,
+    /// Sun azimuth/elevation change per frame, radians (moving-light cases).
+    sun_step: Option<[f32; 2]>,
+    /// Object index and displacement per frame (disocclusion cases).
+    object_motion: Option<(usize, [f32; 3])>,
+    /// Object index and fixed displacement used by ground-truth references.
+    object_pin: Option<(usize, [f32; 3])>,
 }
 
 /// An RGBA8 diagnostic image with its size, as `capture_*_rgba8` returns it.
@@ -1925,6 +2591,32 @@ struct Captured {
     sky_env: Option<(Vec<f32>, u32, u32)>,
 }
 
+/// Fixed displacement of an object for a shot frame: a pinned reference
+/// offset, or a per-frame velocity applied to the moving object.
+fn object_offset(shot: &Shot, index: usize, frame: usize) -> Vec3 {
+    if let Some((idx, disp)) = shot.object_pin
+        && idx == index
+    {
+        return Vec3::from(disp);
+    }
+    if let Some((idx, vel)) = shot.object_motion
+        && idx == index
+    {
+        return Vec3::from(vel) * frame as f32;
+    }
+    Vec3::ZERO
+}
+
+/// Place every scene object for `frame` and update its latched previous pose.
+fn place_objects(objects: &mut [Object], shot: &Shot, frame: usize) {
+    for (index, object) in objects.iter_mut().enumerate() {
+        let transform =
+            Mat4::from_translation(object_offset(shot, index, frame)) * object.base_transform;
+        object.instance.set_transform(transform);
+        object.instance.update(0.0);
+    }
+}
+
 /// Camera position for orbit step `frame` (0-based) about `TARGET`.
 fn orbit_eye(eye: [f32; 3], orbit_deg: f32, frame: usize) -> Vec3 {
     let target = Vec3::from(TARGET);
@@ -1942,6 +2634,8 @@ fn render_shot(
     shot: &Shot,
 ) -> Captured {
     renderer.set_aa_mode(shot.aa);
+    renderer.set_upscale_preset(shot.upscale.unwrap_or(UpscalePreset::Native));
+    renderer.set_jitter_override(shot.jitter);
     // Scene time is set per frame from the case, so the noise is deterministic.
     renderer.set_scene_time_scale(0.0);
     let settings = match shot.preset {
@@ -1970,6 +2664,9 @@ fn render_shot(
         }
     };
     renderer.set_render_settings(settings);
+    // Put every object at this shot's starting pose with zero initial motion.
+    place_objects(objects, shot, 0);
+    place_objects(objects, shot, 0);
     // The analytic scene draws through ModelRenderer, not World, so register
     // its meshes with the RT scene by hand for the ray-traced shadow cases
     // (the TLAS is rebuilt per frame from these instances).
@@ -2046,9 +2743,16 @@ fn render_shot(
             forward.y.asin()
         };
         camera.set_look(forward.z.atan2(forward.x), pitch);
+        let (frame_azimuth, frame_elevation) = match shot.sun_step {
+            Some(step) => (
+                azimuth + step[0] * frame_index as f32,
+                elevation + step[1] * frame_index as f32,
+            ),
+            None => (azimuth, elevation),
+        };
         let mut env = LightingEnv {
             cam_pos: eye.extend(0.0).to_array(),
-            ..LightingEnv::with_sun(azimuth, elevation, intensity)
+            ..LightingEnv::with_sun(frame_azimuth, frame_elevation, intensity)
         };
         // A lowered sun intensity is a night shot: scale the gradient sky
         // with it, or the ambient (and the fog's ambient term) stays day-lit.
@@ -2071,10 +2775,35 @@ fn render_shot(
             scene_rect: None,
             ui: None,
         };
-        // Latch each instance's previous transform once per frame, as the frame
-        // loop does: otherwise the motion vectors compare with the identity.
-        for object in objects.iter_mut() {
-            object.instance.update(0.0);
+        // Place each instance for this frame and latch its previous transform,
+        // as the frame loop does, so motion vectors see the real velocity.
+        place_objects(objects, shot, frame_index);
+        if shot.object_motion.is_some()
+            && (shot.rt_shadows.is_some() || shot.path_tracing.is_some() || shot.manual_rt)
+            && renderer.context().ray_tracing_supported()
+        {
+            let mut instances = Vec::new();
+            if let Some(rt_scene) = renderer.ray_tracing_scene_mut() {
+                for object in objects.iter() {
+                    if object.probe.is_some() {
+                        continue;
+                    }
+                    let Some(handles) = object.rt_handles.as_ref() else {
+                        continue;
+                    };
+                    let model = object.gpu.model();
+                    for (mesh_index, handle) in handles.iter().enumerate() {
+                        if let Some(handle) = handle {
+                            instances.push(RtInstance {
+                                mesh: *handle,
+                                transform: object.instance.motion_matrices().0
+                                    * model.mesh_node_transform(mesh_index),
+                            });
+                        }
+                    }
+                }
+                rt_scene.set_instances(&instances);
+            }
         }
         renderer.set_scene_time(shot.time_origin + frame_index as f64 * shot.time_step);
         // An acquire can time out while other GPU work runs; retry like
@@ -2159,7 +2888,12 @@ fn render_shot(
 fn darker_fraction(shadowed: &[u8], base: &[u8]) -> f64 {
     let mut darker = 0u64;
     let mut total = 0u64;
-    for (a, b) in shadowed.chunks_exact(4).zip(base.chunks_exact(4)) {
+    for (a, b) in shadowed
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(base.as_chunks::<4>().0)
+    {
         let lum_a = (u32::from(a[0]) + u32::from(a[1]) + u32::from(a[2])) as f32 / 3.0;
         let lum_b = (u32::from(b[0]) + u32::from(b[1]) + u32::from(b[2])) as f32 / 3.0;
         if lum_a < 0.9 * lum_b {
@@ -2177,7 +2911,12 @@ fn non_darker_mean_diff(shadowed: &[u8], base: &[u8]) -> ([f64; 3], u64) {
     let mut sum_a = [0f64; 3];
     let mut sum_b = [0f64; 3];
     let mut count = 0u64;
-    for (a, b) in shadowed.chunks_exact(4).zip(base.chunks_exact(4)) {
+    for (a, b) in shadowed
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(base.as_chunks::<4>().0)
+    {
         let lum_a = (u32::from(a[0]) + u32::from(a[1]) + u32::from(a[2])) as f32 / 3.0;
         let lum_b = (u32::from(b[0]) + u32::from(b[1]) + u32::from(b[2])) as f32 / 3.0;
         if lum_a < 0.9 * lum_b {
@@ -2204,7 +2943,7 @@ fn non_darker_mean_diff(shadowed: &[u8], base: &[u8]) -> ([f64; 3], u64) {
 fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
     let mut sum = 0u64;
     let mut count = 0u64;
-    for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+    for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
         for c in 0..3 {
             sum += u64::from(pa[c].abs_diff(pb[c]));
             count += 1;
@@ -2218,7 +2957,7 @@ fn stats(rgba: &[u8]) -> ([f64; 3], f64) {
     let mut sum = [0u64; 3];
     let mut counts: HashMap<[u8; 3], u64> = HashMap::new();
     let mut total = 0u64;
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         for (channel, value) in sum.iter_mut().zip(px) {
             *channel += u64::from(*value);
         }
@@ -2299,9 +3038,8 @@ fn save_crop(path: &Path, rgba: &[u8]) {
 /// Local lights of the night cases, by case name (as `preset_for`).
 fn lights_for(name: &str) -> Option<fn() -> Vec<LocalLight>> {
     match name {
-        "local_lights" | "rt_shadows_local" | "fog_volumes_night" | "pt_realtime_night" => {
-            Some(local_lights_case)
-        }
+        "local_lights" | "rt_shadows_local" | "fog_volumes_night" | "pt_realtime_night"
+        | "drr_night_perf" => Some(local_lights_case),
         _ => None,
     }
 }
@@ -2341,7 +3079,7 @@ fn rt_shadows_for(name: &str) -> Option<fn() -> RtShadowSettings> {
 fn sun_intensity_for(name: &str) -> Option<f32> {
     match name {
         "local_lights" | "local_lights_off" | "rt_shadows_local" | "fog_volumes_night"
-        | "pt_realtime_night" => Some(0.05),
+        | "pt_realtime_night" | "drr_night_perf" => Some(0.05),
         _ => None,
     }
 }
@@ -2475,6 +3213,55 @@ fn local_lights_case() -> Vec<LocalLight> {
     lights
 }
 
+fn upscale_for(name: &str) -> Option<UpscalePreset> {
+    match name {
+        "dsr_quality" | "dsr_pt_quality" | "pt_fsr_quality" | "drr_quality" | "dsr_slow"
+        | "dsr_disocc" | "dsr_sun" | "fsr_slow" | "fsr_disocc" | "fsr_sun" | "fsr_quality"
+        | "fsr_motion" => Some(UpscalePreset::Quality),
+        "dsr_perf" | "pt_fsr_perf" | "drr_perf" | "dsr_slow_perf" | "dsr_disocc_perf"
+        | "dsr_sun_perf" | "fsr_slow_perf" | "fsr_disocc_perf" | "fsr_sun_perf"
+        | "drr_night_perf" | "fsr_perf" | "fsr_motion_perf" | "dsr_motion_perf"
+        | "drr_motion_perf" | "drr_slow" | "drr_disocc" | "drr_sun" | "pt_fsr_slow"
+        | "pt_fsr_disocc" | "pt_fsr_sun" => Some(UpscalePreset::Performance),
+        "dsr_ultra" | "drr_ultra" | "fsr_ultra" | "pt_fsr_ultra" | "fsr_motion_ultra"
+        | "dsr_motion_ultra" | "drr_motion_ultra" | "dsr_slow_ultra" | "dsr_disocc_ultra"
+        | "dsr_sun_ultra" | "fsr_slow_ultra" | "fsr_disocc_ultra" | "fsr_sun_ultra" => {
+            Some(UpscalePreset::UltraPerformance)
+        }
+        _ => None,
+    }
+}
+
+fn is_disocclusion_case(name: &str) -> bool {
+    matches!(
+        name,
+        "taa_disocc"
+            | "fsr_disocc"
+            | "fsr_disocc_perf"
+            | "fsr_disocc_ultra"
+            | "dsr_disocc"
+            | "dsr_disocc_perf"
+            | "dsr_disocc_ultra"
+            | "drr_disocc"
+            | "pt_fsr_disocc"
+    )
+}
+
+fn is_moving_sun_case(name: &str) -> bool {
+    matches!(
+        name,
+        "taa_sun"
+            | "fsr_sun"
+            | "fsr_sun_perf"
+            | "fsr_sun_ultra"
+            | "dsr_sun"
+            | "dsr_sun_perf"
+            | "dsr_sun_ultra"
+            | "drr_sun"
+            | "pt_fsr_sun"
+    )
+}
+
 fn shot_of(case: &Case) -> Shot {
     Shot {
         preset: preset_for(case.name),
@@ -2502,6 +3289,11 @@ fn shot_of(case: &Case) -> Shot {
         rt_shadows: rt_shadows_for(case.name),
         path_tracing: path_tracing_for(case.name),
         manual_rt: case.name == "pt_rt",
+        upscale: upscale_for(case.name),
+        jitter: None,
+        sun_step: is_moving_sun_case(case.name).then_some(SUN_STEP),
+        object_motion: is_disocclusion_case(case.name).then_some((DISOCC_OBJECT, DISOCC_VELOCITY)),
+        object_pin: None,
     }
 }
 
@@ -2551,8 +3343,11 @@ fn pt_cost_b5_s10() -> PathTracingSettings {
 /// Path-tracing settings of the `pt_*` cases, by case name (as `preset_for`).
 fn path_tracing_for(name: &str) -> Option<fn() -> PathTracingSettings> {
     match name {
-        "pt_realtime" => Some(pt_realtime),
-        "pt_realtime_night" => Some(pt_realtime_night),
+        "pt_realtime" | "pt_fsr_quality" | "dsr_pt_quality" | "drr_quality" | "pt_fsr_perf"
+        | "drr_perf" | "drr_ultra" | "drr_motion" | "drr_motion_perf" | "drr_motion_ultra"
+        | "pt_fsr_ultra" | "drr_slow" | "pt_fsr_slow" | "drr_disocc" | "pt_fsr_disocc"
+        | "drr_sun" | "pt_fsr_sun" => Some(pt_realtime),
+        "pt_realtime_night" | "drr_night_perf" => Some(pt_realtime_night),
         "pt_reference" => Some(pt_reference),
         _ => None,
     }
@@ -2631,7 +3426,12 @@ fn mean_red_minus_green(rgba: &[u8], (x0, y0, x1, y1): (u32, u32, u32, u32)) -> 
 fn darker_fraction_by(shadowed: &[u8], base: &[u8], by: f32) -> f64 {
     let mut darker = 0u64;
     let mut total = 0u64;
-    for (a, b) in shadowed.chunks_exact(4).zip(base.chunks_exact(4)) {
+    for (a, b) in shadowed
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(base.as_chunks::<4>().0)
+    {
         let lum_a = (u32::from(a[0]) + u32::from(a[1]) + u32::from(a[2])) as f32 / 3.0;
         let lum_b = (u32::from(b[0]) + u32::from(b[1]) + u32::from(b[2])) as f32 / 3.0;
         if lum_a < (1.0 - by) * lum_b {
@@ -2803,7 +3603,7 @@ fn check_ao(scene: &Scene, view: &View, ao: &Dump, out: &Path) -> bool {
     let mut seen_all = Acc::default();
     let mut all = Acc::default();
     let mut reference_img = vec![0u8; (*w * *h * 4) as usize];
-    for px in reference_img.chunks_exact_mut(4) {
+    for px in reference_img.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
     for y in (0..*h).step_by(AO_GRID_STEP as usize) {
@@ -2930,7 +3730,7 @@ fn check_reflections(scene: &Scene, view: &View, refl: &Dump, frame: &[u8], out:
     let size = (*w, *h);
     let mirror = scene.index_of(MIRROR_FLOOR);
     let mut reference_img = vec![40u8; (*w * *h * 4) as usize];
-    for px in reference_img.chunks_exact_mut(4) {
+    for px in reference_img.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
     let (mut hits, mut hits_confident, mut colour_err) = (0u64, 0u64, 0f64);
@@ -3201,6 +4001,7 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
             sharpness: 0.6,
         },
     );
+    renderer.set_present_mode(dream::gfx::PresentMode::Immediate);
     renderer.set_frame_capture(true);
     if only == Some("rt") {
         return ray_tracing::run(&mut renderer, true);
@@ -3233,6 +4034,8 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
     let dir = Path::new(OUT_DIR);
     let mut base_composed: Option<Vec<u8>> = None;
     let mut taa_composed: Option<Vec<u8>> = None;
+    let mut quality_refs: HashMap<&'static str, Vec<u8>> = HashMap::new();
+    let mut quality_results: HashMap<&'static str, quality::Metrics> = HashMap::new();
     let mut ao_composed: Option<Vec<u8>> = None;
     let mut kept: HashMap<&'static str, Captured> = HashMap::new();
     let mut pt_frames: HashMap<&'static str, Vec<u8>> = HashMap::new();
@@ -3276,6 +4079,9 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
         if case.name.starts_with("pt_") {
             println!("{}: pass_gpu_ms={:?}", case.name, renderer.pass_gpu_ms());
             pt_frames.insert(case.name, captured.last.clone());
+        }
+        if case.name.starts_with("drr_") || case.name.starts_with("dsr_") {
+            println!("{}: pass_gpu_ms={:?}", case.name, renderer.pass_gpu_ms());
         }
         if sky_fog::KEPT.contains(&case.name) || clouds::KEPT.contains(&case.name) {
             kept.insert(case.name, captured.clone());
@@ -3345,7 +4151,9 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 &alpha_grey(dump),
             );
         }
-        if save(&dir.join(case.surface_png), &captured.surface).is_none() {
+        if captured.surface.len() == (W * H * 4) as usize
+            && save(&dir.join(case.surface_png), &captured.surface).is_none()
+        {
             passed = false;
         }
 
@@ -3359,11 +4167,69 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
         }
         // Consecutive-frame stability: the static shadow case without AA, the
         // static TAA cases, and the static indirect-light cases.
+        let mut static_diff: Option<f64> = None;
         if matches!(
             case.name,
-            "shadows_medium" | "taa" | "taa_sharp0" | "fsr_native" | "ao" | "ao_only_noaa" | "gi"
+            "shadows_medium"
+                | "taa"
+                | "taa_sharp0"
+                | "fsr_native"
+                | "ao"
+                | "ao_only_noaa"
+                | "gi"
+                | "dsr_quality"
+                | "dsr_perf"
+                | "pt_fsr_quality"
+                | "dsr_pt_quality"
+                | "drr_quality"
+                | "pt_fsr_perf"
+                | "drr_perf"
+                | "drr_night_perf"
+                | "dsr_ultra"
+                | "drr_ultra"
+                | "dsr_motion"
+                | "drr_motion"
+                | "fsr_quality"
+                | "fsr_perf"
+                | "fsr_ultra"
+                | "fsr_motion"
+                | "fsr_motion_perf"
+                | "fsr_motion_ultra"
+                | "dsr_motion_perf"
+                | "dsr_motion_ultra"
+                | "drr_motion_perf"
+                | "drr_motion_ultra"
+                | "pt_fsr_ultra"
+                | "taa_slow"
+                | "fsr_slow"
+                | "fsr_slow_perf"
+                | "fsr_slow_ultra"
+                | "dsr_slow"
+                | "dsr_slow_perf"
+                | "dsr_slow_ultra"
+                | "drr_slow"
+                | "pt_fsr_slow"
+                | "taa_disocc"
+                | "fsr_disocc"
+                | "fsr_disocc_perf"
+                | "fsr_disocc_ultra"
+                | "dsr_disocc"
+                | "dsr_disocc_perf"
+                | "dsr_disocc_ultra"
+                | "drr_disocc"
+                | "pt_fsr_disocc"
+                | "taa_sun"
+                | "fsr_sun"
+                | "fsr_sun_perf"
+                | "fsr_sun_ultra"
+                | "dsr_sun"
+                | "dsr_sun_perf"
+                | "dsr_sun_ultra"
+                | "drr_sun"
+                | "pt_fsr_sun"
         ) {
             let diff = mean_abs_diff(&captured.last, &captured.previous);
+            static_diff = Some(diff);
             println!("{}: consecutive-frame diff={diff:.3}/255", case.name);
             if case.name == "taa" && diff > MAX_TAA_STATIC_DIFF {
                 eprintln!("case taa: static-frame diff {diff:.3} above {MAX_TAA_STATIC_DIFF}");
@@ -3377,6 +4243,67 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 );
                 passed = false;
             }
+        }
+        if let Some((key, pt, motion)) = quality::group(case.name) {
+            if !quality_refs.contains_key(key) {
+                let eye = motion.then(|| captured.eye.to_array());
+                let reference = if pt {
+                    quality::render_pt(
+                        &mut renderer,
+                        &mut models,
+                        &lighting,
+                        &mut objects,
+                        &shot,
+                        eye,
+                    )
+                } else {
+                    quality::render_supersampled(
+                        &mut renderer,
+                        &mut models,
+                        &lighting,
+                        &mut objects,
+                        &shot,
+                        eye,
+                    )
+                };
+                save(&dir.join(format!("{key}.png")), &reference);
+                quality_refs.insert(key, reference);
+            }
+            let (edge_mae, edge_psnr, full_mae, grain) =
+                quality::measure(composed, &quality_refs[key]);
+            let temporal = if motion { None } else { static_diff };
+            let ghost = if motion {
+                Some(quality::ghost_error(
+                    &captured.previous,
+                    composed,
+                    &quality_refs[key],
+                ))
+            } else {
+                None
+            };
+            println!(
+                "{}: quality ref={key} edge_mae={edge_mae:.3} edge_psnr={edge_psnr:.2}dB full_mae={full_mae:.3} smooth_grain={grain:.3} temporal={} ghost={}",
+                case.name,
+                temporal.map_or_else(|| "n/a".to_string(), |d| format!("{d:.3}")),
+                ghost.map_or_else(
+                    || "n/a".to_string(),
+                    |(err, prev, adapt, pixels)| {
+                        format!("{err:.3} prev={prev:.3} adapt={adapt:.3} ({pixels}px)")
+                    }
+                ),
+            );
+            quality_results.insert(
+                case.name,
+                quality::Metrics {
+                    edge_mae,
+                    edge_psnr,
+                    full_mae,
+                    grain,
+                    temporal,
+                    motion_diff: if motion { static_diff } else { None },
+                    ghost,
+                },
+            );
         }
         if case.name == "ao"
             && let Some(taa) = taa_composed.as_deref()
@@ -3519,6 +4446,11 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 rt_shadows: shot.rt_shadows,
                 path_tracing: shot.path_tracing,
                 manual_rt: shot.manual_rt,
+                upscale: shot.upscale,
+                jitter: None,
+                sun_step: None,
+                object_motion: None,
+                object_pin: None,
             };
             let ref_captured = render_shot(
                 &mut renderer,
@@ -3569,6 +4501,11 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 rt_shadows: shot.rt_shadows,
                 path_tracing: shot.path_tracing,
                 manual_rt: shot.manual_rt,
+                upscale: shot.upscale,
+                jitter: None,
+                sun_step: None,
+                object_motion: None,
+                object_pin: None,
             };
             let ref_captured = render_shot(
                 &mut renderer,
@@ -3624,6 +4561,11 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 rt_shadows: shot.rt_shadows,
                 path_tracing: shot.path_tracing,
                 manual_rt: shot.manual_rt,
+                upscale: shot.upscale,
+                jitter: None,
+                sun_step: None,
+                object_motion: None,
+                object_pin: None,
             };
             let ref_captured = render_shot(
                 &mut renderer,
@@ -3670,6 +4612,11 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
                 rt_shadows: shot.rt_shadows,
                 path_tracing: shot.path_tracing,
                 manual_rt: shot.manual_rt,
+                upscale: shot.upscale,
+                jitter: None,
+                sun_step: None,
+                object_motion: None,
+                object_pin: None,
             };
             let ref_captured = render_shot(
                 &mut renderer,
@@ -3784,7 +4731,8 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
             .iter()
             .find(|case| case.name == "pt_realtime")
             .expect("pt_realtime case");
-        let grid: [(&str, fn() -> PathTracingSettings); 6] = [
+        type CostGrid = [(&'static str, fn() -> PathTracingSettings); 6];
+        let grid: CostGrid = [
             ("bounces=1 scale=0.5", pt_cost_b1_s05),
             ("bounces=3 scale=0.5", pt_cost_b3_s05),
             ("bounces=5 scale=0.5", pt_cost_b5_s05),
@@ -3810,9 +4758,355 @@ fn run(event_loop: &ActiveEventLoop, only: Option<&str>) -> bool {
         }
         return passed;
     }
-    if pt_frames.contains_key("pt_reference") && !furnace_check(&mut renderer, &dir) {
+    if pt_frames.contains_key("pt_reference") && !furnace_check(&mut renderer, dir) {
         eprintln!("pt_furnace: white-furnace error above 10%");
         passed = false;
+    }
+    // Quality comparisons against the supersampled / PT references. Run when
+    // both cases were rendered in this invocation. Every DSR case must beat
+    // FSR 3.1's edge error and PSNR and stay within a preset margin of native
+    // TAA's edge error against the same supersampled reference.
+    const PAIRS: [(&str, &str, &str, &str, f64); 15] = [
+        ("dsr_quality", "fsr_quality", "taa", "Quality", 1.40),
+        ("dsr_perf", "fsr_perf", "taa", "Performance", 1.60),
+        ("dsr_ultra", "fsr_ultra", "taa", "UltraPerformance", 2.00),
+        (
+            "dsr_motion",
+            "fsr_motion",
+            "taa_motion",
+            "Motion Quality",
+            1.40,
+        ),
+        (
+            "dsr_motion_perf",
+            "fsr_motion_perf",
+            "taa_motion",
+            "Motion Performance",
+            1.60,
+        ),
+        (
+            "dsr_motion_ultra",
+            "fsr_motion_ultra",
+            "taa_motion",
+            "Motion UltraPerformance",
+            2.00,
+        ),
+        ("dsr_slow", "fsr_slow", "taa_slow", "Slow pan Quality", 1.40),
+        (
+            "dsr_slow_perf",
+            "fsr_slow_perf",
+            "taa_slow",
+            "Slow pan Performance",
+            1.60,
+        ),
+        (
+            "dsr_slow_ultra",
+            "fsr_slow_ultra",
+            "taa_slow",
+            "Slow pan UltraPerformance",
+            2.00,
+        ),
+        (
+            "dsr_disocc",
+            "fsr_disocc",
+            "taa_disocc",
+            "Disocclusion Quality",
+            1.40,
+        ),
+        (
+            "dsr_disocc_perf",
+            "fsr_disocc_perf",
+            "taa_disocc",
+            "Disocclusion Performance",
+            1.60,
+        ),
+        (
+            "dsr_disocc_ultra",
+            "fsr_disocc_ultra",
+            "taa_disocc",
+            "Disocclusion UltraPerformance",
+            2.00,
+        ),
+        (
+            "dsr_sun",
+            "fsr_sun",
+            "taa_sun",
+            "Moving light Quality",
+            1.40,
+        ),
+        (
+            "dsr_sun_perf",
+            "fsr_sun_perf",
+            "taa_sun",
+            "Moving light Performance",
+            1.60,
+        ),
+        (
+            "dsr_sun_ultra",
+            "fsr_sun_ultra",
+            "taa_sun",
+            "Moving light UltraPerformance",
+            2.00,
+        ),
+    ];
+    for (dsr_name, fsr_name, taa_name, preset, margin) in PAIRS {
+        if let (Some(dsr), Some(fsr), Some(taa)) = (
+            quality_results.get(dsr_name),
+            quality_results.get(fsr_name),
+            quality_results.get(taa_name),
+        ) {
+            println!(
+                "quality: {preset} DSR edge {:.3} vs FSR {:.3} vs TAA {:.3} (limit {:.3}) | unstable {:.3} vs {:.3}",
+                dsr.edge_mae,
+                fsr.edge_mae,
+                taa.edge_mae,
+                taa.edge_mae * margin,
+                dsr.temporal.unwrap_or(0.0),
+                fsr.temporal.unwrap_or(0.0)
+            );
+            if dsr.edge_mae >= fsr.edge_mae || dsr.edge_psnr <= fsr.edge_psnr {
+                eprintln!(
+                    "quality: {preset} DSR edge error is not lower than FSR 3.1 ({:.3} vs {:.3}, {:.2} vs {:.2} dB)",
+                    dsr.edge_mae, fsr.edge_mae, dsr.edge_psnr, fsr.edge_psnr
+                );
+                passed = false;
+            }
+            if dsr.edge_mae > taa.edge_mae * margin {
+                eprintln!(
+                    "quality: {preset} DSR edge error {:.3} exceeds {margin}x native TAA reference error {:.3}",
+                    dsr.edge_mae, taa.edge_mae
+                );
+                passed = false;
+            }
+            if let (Some(dt), Some(ft)) = (dsr.temporal, fsr.temporal)
+                && dt >= ft
+            {
+                eprintln!(
+                    "quality: {preset} DSR temporal instability {dt:.3} is not below FSR 3.1 {ft:.3}"
+                );
+                passed = false;
+            }
+            if let Some((err, prev, _adapt, pixels)) = dsr.ghost {
+                if pixels < 500 {
+                    eprintln!("quality: {preset} ghosting mask too small ({pixels}px)");
+                    passed = false;
+                }
+                // Fast camera motion leaves a much larger changed-region
+                // mask, so allow 2.1x native TAA there; pans, disocclusions
+                // and lighting changes keep the tighter 1.85x bound.
+                let ghost_limit = if preset.starts_with("Motion") {
+                    2.10
+                } else {
+                    1.85
+                };
+                if let Some(taa_ghost) = taa.ghost
+                    && err > taa_ghost.0 * ghost_limit
+                {
+                    eprintln!(
+                        "quality: {preset} DSR ghosting error {err:.3} above {ghost_limit}x native TAA {:.3} (trails)",
+                        taa_ghost.0
+                    );
+                    passed = false;
+                }
+                if err > prev * 1.02 {
+                    eprintln!(
+                        "quality: {preset} DSR ghosting error {err:.3} not closer to ground truth than previous frame {prev:.3}"
+                    );
+                    passed = false;
+                }
+            }
+        }
+    }
+    // Slow-pan / disocclusion / moving-light freeze checks: the frame must
+    // still respond to motion and lighting changes (a history-weight
+    // regression freezes these differences toward zero).
+    for (dsr_name, taa_name, label) in [
+        ("dsr_slow", "taa_slow", "slow pan"),
+        ("dsr_slow_perf", "taa_slow", "slow pan"),
+        ("dsr_slow_ultra", "taa_slow", "slow pan"),
+        ("dsr_disocc", "taa_disocc", "disocclusion"),
+        ("dsr_disocc_perf", "taa_disocc", "disocclusion"),
+        ("dsr_disocc_ultra", "taa_disocc", "disocclusion"),
+        ("dsr_sun", "taa_sun", "moving light"),
+        ("dsr_sun_perf", "taa_sun", "moving light"),
+        ("dsr_sun_ultra", "taa_sun", "moving light"),
+    ] {
+        if let (Some(dsr), Some(taa)) =
+            (quality_results.get(dsr_name), quality_results.get(taa_name))
+            && let (Some(dd), Some(td)) = (dsr.motion_diff, taa.motion_diff)
+            && dd <= td * 0.35
+        {
+            eprintln!(
+                "quality: {label} {dsr_name} frame-to-frame change {dd:.3} below 0.35x native TAA {td:.3} (freeze/smear)"
+            );
+            passed = false;
+        }
+    }
+    // DRR against the converged PT reference: static edge error and PSNR no
+    // worse than the PT+FSR baseline at every preset, with the recorded
+    // static-stability and fast-motion noise non-regression bounds.
+    const DRR_STATIC_LIMIT: [(&str, f64); 3] = [
+        ("drr_quality", 0.319),
+        ("drr_perf", 0.324),
+        ("drr_ultra", 0.339),
+    ];
+    const DRR_MOTION_GRAIN_LIMIT: [(&str, f64); 3] = [
+        ("drr_motion", 0.195),
+        ("drr_motion_perf", 0.202),
+        ("drr_motion_ultra", 0.194),
+    ];
+    const DRR_MOTION_DIFF_LIMIT: [(&str, f64); 3] = [
+        ("drr_motion", 3.24),
+        ("drr_motion_perf", 3.09),
+        ("drr_motion_ultra", 2.99),
+    ];
+    for (drr_name, pt_name, preset) in [
+        ("drr_quality", "pt_fsr_quality", "Quality"),
+        ("drr_perf", "pt_fsr_perf", "Performance"),
+        ("drr_ultra", "pt_fsr_ultra", "UltraPerformance"),
+    ] {
+        if let (Some(drr), Some(pt)) = (quality_results.get(drr_name), quality_results.get(pt_name))
+        {
+            println!(
+                "quality: {preset} DRR edge {:.3}/PSNR {:.2} vs PT+FSR {:.3}/{:.2} | temporal {}",
+                drr.edge_mae,
+                drr.edge_psnr,
+                pt.edge_mae,
+                pt.edge_psnr,
+                drr.temporal
+                    .map_or_else(|| "n/a".to_string(), |v| format!("{v:.3}"))
+            );
+            if drr.edge_mae > pt.edge_mae || drr.edge_psnr < pt.edge_psnr {
+                eprintln!(
+                    "quality: {preset} DRR edge error/PSNR is worse than the PT+FSR baseline ({:.3}/{:.2} vs {:.3}/{:.2} dB)",
+                    drr.edge_mae, drr.edge_psnr, pt.edge_mae, pt.edge_psnr
+                );
+                passed = false;
+            }
+        }
+    }
+    for name in [
+        "drr_quality",
+        "drr_perf",
+        "drr_ultra",
+        "drr_motion",
+        "drr_motion_perf",
+        "drr_motion_ultra",
+    ] {
+        if let Some(m) = quality_results.get(name) {
+            println!(
+                "quality: {name} edge_mae={:.3} edge_psnr={:.2}dB full_mae={:.3} grain={:.3}",
+                m.edge_mae, m.edge_psnr, m.full_mae, m.grain
+            );
+            if let Some((_, limit)) = DRR_MOTION_GRAIN_LIMIT.iter().find(|(n, _)| *n == name)
+                && m.grain > *limit
+            {
+                eprintln!("quality: {name} motion grain {:.3} above {limit}", m.grain);
+                passed = false;
+            }
+            if let Some((_, limit)) = DRR_MOTION_DIFF_LIMIT.iter().find(|(n, _)| *n == name)
+                && let Some(diff) = m.motion_diff
+                && diff > *limit
+            {
+                eprintln!("quality: {name} motion frame-to-frame diff {diff:.3} above {limit}");
+                passed = false;
+            }
+            if let Some((_, limit)) = DRR_STATIC_LIMIT.iter().find(|(n, _)| *n == name)
+                && let Some(temporal) = m.temporal
+                && temporal > *limit
+            {
+                eprintln!(
+                    "quality: {name} static temporal instability {temporal:.3} above {limit}"
+                );
+                passed = false;
+            }
+        }
+    }
+    if let Some(m) = quality_results.get("drr_motion_ultra") {
+        println!(
+            "quality: Ultra motion full-frame MAE {:.3} (limit 2.611)",
+            m.full_mae
+        );
+        if m.full_mae > 2.611 {
+            eprintln!(
+                "quality: drr_motion_ultra full-frame error {:.3} above 2.611",
+                m.full_mae
+            );
+            passed = false;
+        }
+    }
+    // DRR slow pan, disocclusion and moving-light cases: graded against the
+    // converged PT reference and the matching PT+FSR ghosting response; a
+    // frozen or trailing history blows these checks.
+    for (drr_name, pt_name, taa_name, label) in [
+        ("drr_slow", "pt_fsr_slow", "taa_slow", "slow pan"),
+        ("drr_disocc", "pt_fsr_disocc", "taa_disocc", "disocclusion"),
+        ("drr_sun", "pt_fsr_sun", "taa_sun", "moving light"),
+    ] {
+        if let (Some(drr), Some(pt)) = (quality_results.get(drr_name), quality_results.get(pt_name))
+        {
+            println!(
+                "quality: {label} DRR edge {:.3}/PSNR {:.2}/MAE {:.3} vs PT+FSR {:.3}/{:.2}/{:.3}",
+                drr.edge_mae, drr.edge_psnr, drr.full_mae, pt.edge_mae, pt.edge_psnr, pt.full_mae
+            );
+            if drr.edge_mae > pt.edge_mae * 1.05 || drr.edge_psnr < pt.edge_psnr - 0.25 {
+                eprintln!(
+                    "quality: {label} DRR edge error/PSNR {:.3}/{:.2} above tolerance of PT+FSR {:.3}/{:.2}",
+                    drr.edge_mae, drr.edge_psnr, pt.edge_mae, pt.edge_psnr
+                );
+                passed = false;
+            }
+            if drr.full_mae > pt.full_mae * 1.10 {
+                eprintln!(
+                    "quality: {label} DRR full-frame error {:.3} above 1.10x PT+FSR {:.3}",
+                    drr.full_mae, pt.full_mae
+                );
+                passed = false;
+            }
+            if let (Some((err, prev, adapt, pixels)), Some(pt_ghost)) = (drr.ghost, pt.ghost) {
+                if pixels < 500 {
+                    eprintln!("quality: {label} DRR ghosting mask too small ({pixels}px)");
+                    passed = false;
+                }
+                if err > pt_ghost.0 * 1.5 {
+                    eprintln!(
+                        "quality: {label} DRR ghosting error {err:.3} above 1.5x PT+FSR {:.3} (trails)",
+                        pt_ghost.0
+                    );
+                    passed = false;
+                }
+                if err >= prev {
+                    eprintln!(
+                        "quality: {label} DRR ghosting error {err:.3} not closer to ground truth than previous frame {prev:.3}"
+                    );
+                    passed = false;
+                }
+                if adapt < 0.04 {
+                    eprintln!(
+                        "quality: {label} DRR motion adaptation {adapt:.3} too low (history freeze)"
+                    );
+                    passed = false;
+                }
+            }
+            // Clean DRR has much less frame-to-frame noise than PT+FSR, so its
+            // whole-frame change on these cases is around 2x native TAA's and
+            // well below the noisy PT+FSR baseline. Require the change to stay
+            // above an absolute floor, above 10% of PT+FSR, and at least the
+            // clean native TAA change: frozen history collapses toward zero
+            // and fails this along with the adaptation and ghost checks.
+            let td = quality_results
+                .get(taa_name)
+                .and_then(|t| t.motion_diff)
+                .unwrap_or(0.0);
+            if let (Some(dd), Some(pd)) = (drr.motion_diff, pt.motion_diff)
+                && (dd < 0.08 || dd < pd * 0.10 || dd < td)
+            {
+                eprintln!(
+                    "quality: {label} DRR frame-to-frame change {dd:.3} below freeze floor (TAA {td:.3}, PT+FSR {pd:.3})"
+                );
+                passed = false;
+            }
+        }
     }
     if only.is_some() {
         return passed;

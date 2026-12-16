@@ -16,6 +16,8 @@ mod cloud_shadow;
 mod cloud_view;
 mod clouds;
 mod draw;
+mod drr;
+mod dsr;
 mod fog;
 mod frame;
 mod framegen;
@@ -373,6 +375,11 @@ pub struct Renderer {
     thumb: Option<thumbnail::ThumbnailPass>,
     fsr: Option<Fsr3>,
     fsr_enabled: bool,
+    /// Dream Super Resolution upscaler, present while `aa_mode` needs it.
+    dsr: Option<dsr::Dsr>,
+    /// Dream Ray Reconstruction denoiser, present while `aa_mode` is `Drr` and
+    /// path tracing is active.
+    drr: Option<drr::Drr>,
     /// Anti-aliasing mode the renderer was asked for (see `set_aa_mode`).
     aa_mode: AaMode,
     /// Native-resolution TAA passes, present while `aa_mode` is `Taa` and the
@@ -441,6 +448,8 @@ pub struct Renderer {
     display_size: (u32, u32),
     render_size: (u32, u32),
     jitter: JitterSequence,
+    /// When set, used instead of the jitter sequence for test captures.
+    jitter_override: Option<[f32; 2]>,
     prev_view_projection: glam::Mat4,
     history_valid: bool,
     temporal: bool,

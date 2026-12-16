@@ -254,6 +254,24 @@ impl Renderer {
             .filter(|s| s.active())
     }
 
+    /// Direct-light shadow settings for the forward pass. Explicit ray-traced
+    /// shadows win; when real-time path tracing runs with local lights and no
+    /// explicit shadow settings, local lights are still ray-traced so direct
+    /// light cannot pass through walls in the forward shading pass.
+    pub(super) fn effective_rt_shadow_settings(&self) -> Option<crate::render::RtShadowSettings> {
+        if let Some(settings) = self.rt_shadow_settings() {
+            return Some(settings);
+        }
+        if self.pt_active() && !self.pt_reference_active() && !self.local_lights.is_empty() {
+            let mut settings = crate::render::RtShadowSettings::medium();
+            settings.sun = false;
+            settings.local_lights = true;
+            settings.soft_samples = 1;
+            return Some(settings);
+        }
+        None
+    }
+
     /// Whether this frame must render the sun cascades. They are skipped
     /// only when ray-traced sun shadows trace against a bound TLAS
     /// (`rt_tlas_bound`), the settings allow skipping, and volumetric fog is
@@ -665,11 +683,15 @@ impl Renderer {
         // (rt_bias.z tells the forward shader so, see `lighting_eval`)
         // and its specular estimate replaces the sky reflection. Ambient
         // occlusion comes from the paths, so the AO strength stays zero.
-        let pt_ready = self.history_valid
-            && self
-                .path_trace
+        let pt_outputs = self
+            .path_trace
+            .as_ref()
+            .is_some_and(|pt| !pt.is_reference() && pt.output_diffuse().is_some())
+            || self
+                .drr
                 .as_ref()
-                .is_some_and(|pt| !pt.is_reference() && pt.output_diffuse().is_some());
+                .is_some_and(|drr| drr.output_diffuse().is_some());
+        let pt_ready = self.history_valid && pt_outputs;
         if pt_ready {
             frame.features[0] = 0.0;
             frame.features[1] = 1.0;

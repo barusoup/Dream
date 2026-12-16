@@ -25,7 +25,7 @@ impl Renderer {
         let shadow_scene = self.shadow_scene.take();
         // The slot fence was waited above, so its TLAS and build inputs can be
         // safely rewritten. Mark the build separately in the GPU timings.
-        let rt_shadow_settings = self.rt_shadow_settings();
+        let rt_shadow_settings = self.effective_rt_shadow_settings();
         let rt_active = self.render_settings.ray_tracing.is_some_and(|rt| {
             (rt.reflections && self.render_settings.reflections.is_some())
                 || (rt.ambient

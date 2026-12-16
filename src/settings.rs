@@ -8,6 +8,12 @@ pub enum AaMode {
     Fsr,
     /// Native-resolution temporal anti-aliasing (`crate::render::TaaSettings`).
     Taa,
+    /// Dream Super Resolution: temporal reconstruction and upscaling at the
+    /// render scale of [`UpscalePreset`].
+    Dsr,
+    /// Dream Ray Reconstruction: path-tracing denoise, guided upscale and DSR
+    /// output at the render scale of [`UpscalePreset`].
+    Drr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +80,10 @@ impl Settings {
                     out.aa = AaMode::Fsr;
                 } else if line.contains("taa") {
                     out.aa = AaMode::Taa;
+                } else if line.contains("drr") {
+                    out.aa = AaMode::Drr;
+                } else if line.contains("dsr") {
+                    out.aa = AaMode::Dsr;
                 }
             } else if line.starts_with("upscale") {
                 if line.contains("quality") {

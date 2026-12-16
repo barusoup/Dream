@@ -34,7 +34,7 @@ const TARGET_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// Weight of the current trace in the temporal blend when history is valid.
 const TEMPORAL_WEIGHT: f32 = 0.12;
 /// Relative depth difference beyond which reprojected history is rejected.
-const TEMPORAL_DEPTH_TOLERANCE: f32 = 0.15;
+const TEMPORAL_DEPTH_TOLERANCE: f32 = 0.05;
 
 /// CPU mirror of `ReflectionParams` in the three `reflection_*.wgsl` files
 /// (192 bytes). Every block is a `vec4`, so the layout has no padding.
@@ -145,6 +145,8 @@ pub(crate) struct ReflectionInputs<'a> {
     pub surface: vk::ImageView,
     pub velocity: vk::ImageView,
     pub rt: Option<RtFrameBinds<'a>>,
+    /// Local light records for reflected-hit shading; `None` binds zeros.
+    pub lights: Option<&'a GpuBuffer>,
 }
 
 /// Reflection chain resources for one working size.
@@ -161,6 +163,8 @@ pub(crate) struct Reflection {
     /// Spatially filtered output.
     filtered: GpuImage,
     sampler: vk::Sampler,
+    /// Zeroed stand-in for the local light records when no lights are set.
+    dummy_lights: GpuBuffer,
     params: Vec<GpuBuffer>,
     working: (u32, u32),
     half_res: bool,
@@ -229,6 +233,11 @@ impl Reflection {
             ],
             filtered: create_general_image(ctx, "reflection filtered", working, TARGET_FORMAT),
             sampler: ctx.create_sampler("reflection history sampler"),
+            dummy_lights: {
+                let mut buffer = ctx.create_host_storage_buffer("reflection lights dummy", 64);
+                buffer.write(0, &[0u8; 64]);
+                buffer
+            },
             params: host_uniform_slots(
                 ctx,
                 "reflection params",
@@ -308,6 +317,7 @@ impl Reflection {
                     BindKind::StorageBuffer,
                     BindKind::Sampled,
                     BindKind::Sampler,
+                    BindKind::StorageBuffer,
                 ];
                 self.rt_trace = Some(PostPass::new(
                     &self.ctx,
@@ -327,6 +337,7 @@ impl Reflection {
             trace.bind_storage_buffer(slot, 6, rt.materials);
             trace.bind_sampled(slot, 7, rt.env_view);
             trace.bind_sampler(slot, 8, rt.env_sampler);
+            trace.bind_storage_buffer(slot, 9, inputs.lights.unwrap_or(&self.dummy_lights));
             trace.dispatch(cmd, slot, ww, wh);
         } else {
             self.trace.bind_uniform(slot, 0, block, size);

@@ -490,6 +490,7 @@ impl Fog {
     /// Record the inject, integrate and apply passes for `slot`. `block` is the
     /// frame's parameter block (see [`params`]). The apply pass runs in a
     /// rendering scope of its own over `region` (viewport and scissor).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &mut self,
         device: &ash::Device,

@@ -600,8 +600,10 @@ fn read_archive(
     // Packed voxel layout: dense 3-word cells, ascending packed ref lists,
     // 48-word triangle records.
     let words: Vec<u32> = blobs[10]
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     if voxel_resolution == 0 {
         if words != [0] || triangle_base != 1 || triangle_count != 0 || surface_count != 0 {
@@ -694,7 +696,7 @@ fn read_archive(
     if slab_mask == 0 {
         return Err(invalid("no valid slab axes"));
     }
-    if !blobs[0].chunks_exact(4).any(|p| p[3] != 0) {
+    if !blobs[0].as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
         return Err(invalid("albedo atlas has zero coverage"));
     }
     if voxel_resolution != 0 && (surface_count == 0 || triangle_count == 0) {
@@ -706,8 +708,10 @@ fn read_archive(
     // must match the header flag.
     {
         let table: Vec<f32> = blobs[11]
-            .chunks_exact(4)
-            .map(|c| f32::from_bits(u32::from_le_bytes(c.try_into().unwrap())))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_bits(u32::from_le_bytes(*c)))
             .collect();
         if table.len() != material_count as usize * MATERIAL_WORDS {
             return Err(invalid("material table size mismatch"));
@@ -972,7 +976,7 @@ mod tests {
         for bpp in ATLAS_BPP {
             let mut blob =
                 vec![0xABu8; image_blob_bytes(res, VIEW_COUNT as u64, bpp as u64) as usize];
-            if bpp as usize == ATLAS_BPP[0] {
+            if bpp == ATLAS_BPP[0] {
                 blob[3] = 255; // real albedo coverage
             }
             blobs.push(blob);
@@ -1018,7 +1022,7 @@ mod tests {
         assert_eq!(header.len(), HEADER_LEN);
         let mut out = header;
         for b in &blobs {
-            out.extend_from_slice(&b);
+            out.extend_from_slice(b);
         }
         out
     }
@@ -1111,7 +1115,7 @@ mod tests {
         words.push(1); // ref count
         words.push(1); // ref -> triangle 1
         let triangle_base = words.len() as u32;
-        words.extend(std::iter::repeat(0u32).take(TRIANGLE_WORDS));
+        words.extend(std::iter::repeat_n(0u32, TRIANGLE_WORDS));
         let voxel_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
 
         let build = |voxel: &[u8], mask: u32| -> Vec<u8> {
@@ -1168,7 +1172,7 @@ mod tests {
             }
             let mut out = header;
             for b in &blobs {
-                out.extend_from_slice(&b);
+                out.extend_from_slice(b);
             }
             out
         };
@@ -1230,7 +1234,10 @@ mod tests {
         // records (refs capped at 64 each).
         let triangle_base = words.len() as u32;
         let tricount = 64u32;
-        words.extend(std::iter::repeat(0u32).take(TRIANGLE_WORDS * tricount as usize));
+        words.extend(std::iter::repeat_n(
+            0u32,
+            TRIANGLE_WORDS * tricount as usize,
+        ));
         let voxel_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
 
         let build_with = |voxel: &[u8], tb: u32, tc: u32| -> Vec<u8> {
@@ -1282,7 +1289,7 @@ mod tests {
             }
             let mut out = header;
             for b in &blobs {
-                out.extend_from_slice(&b);
+                out.extend_from_slice(b);
             }
             out
         };
@@ -1306,7 +1313,10 @@ mod tests {
             w41.push(t % 64 + 1);
         }
         let tb41 = w41.len() as u32;
-        w41.extend(std::iter::repeat(0u32).take(TRIANGLE_WORDS * tricount as usize));
+        w41.extend(std::iter::repeat_n(
+            0u32,
+            TRIANGLE_WORDS * tricount as usize,
+        ));
         let v41: Vec<u8> = w41.iter().flat_map(|w| w.to_le_bytes()).collect();
         let bytes41 = build_with(&v41, tb41, tricount);
         decode(&bytes41, &ImpostorAssetLimits::default()).expect("41 refs allowed");
@@ -1373,7 +1383,7 @@ mod tests {
         }
         let mut out = header;
         for b in &blobs {
-            out.extend_from_slice(&b);
+            out.extend_from_slice(b);
         }
         let r = decode(&out, &ImpostorAssetLimits::default());
         assert!(matches!(r, Err(ImpostorAssetError::InvalidData(_))));

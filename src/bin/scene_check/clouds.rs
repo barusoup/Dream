@@ -153,7 +153,7 @@ fn dump_panorama(name: &str, pano: &(Vec<f32>, u32, u32)) {
     let (data, w, h) = pano;
     let mut rgb = Vec::with_capacity(data.len());
     let mut transmittance = Vec::with_capacity(data.len() / 4 * 4);
-    for texel in data.chunks_exact(4) {
+    for texel in data.as_chunks::<4>().0 {
         for &c in &texel[..3] {
             let c = c.max(0.0);
             let v = (c / (1.0 + c)).powf(1.0 / 2.2);

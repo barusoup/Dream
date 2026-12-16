@@ -458,6 +458,50 @@ impl PathTrace {
         inputs.lights.unwrap_or(&self.dummy_lights)
     }
 
+    /// Record only the raw trace pass for `slot`, returning the raw diffuse
+    /// and specular views (PT working resolution). Used by Dream Ray
+    /// Reconstruction, which replaces the built-in temporal and spatial
+    /// passes with its own denoiser.
+    pub(crate) fn record_trace(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        inputs: &PtInputs<'_>,
+        depth: DepthViews,
+        params: &PtParams,
+    ) -> (vk::ImageView, vk::ImageView, (u32, u32)) {
+        let (ww, wh) = self.working;
+        let slots = self.params.len();
+        let size = std::mem::size_of::<PtParams>() as u64;
+        self.params[slot % slots].write(0, bytemuck::bytes_of(params));
+        let raw_d = self.raw_diffuse.as_ref().expect("realtime images");
+        let raw_s = self.raw_specular.as_ref().expect("realtime images");
+        let lights = inputs.lights.unwrap_or(&self.dummy_lights);
+        let block = &self.params[slot % slots];
+        self.trace_pass.bind_uniform(slot, 0, block, size);
+        self.trace_pass.bind_sampled(slot, 1, depth.now);
+        self.trace_pass.bind_sampled(slot, 2, inputs.surface);
+        self.trace_pass
+            .bind_storage(slot, 3, raw_d.view, TARGET_FORMAT);
+        self.trace_pass
+            .bind_storage(slot, 4, raw_s.view, TARGET_FORMAT);
+        self.trace_pass.bind_accel(slot, 5, inputs.rt.tlas);
+        self.trace_pass
+            .bind_storage_buffer(slot, 6, inputs.rt.materials);
+        self.trace_pass.bind_sampled(slot, 7, inputs.rt.env_view);
+        self.trace_pass.bind_sampler(slot, 8, inputs.rt.env_sampler);
+        self.trace_pass.bind_storage_buffer(slot, 9, lights);
+        self.trace_pass
+            .bind_storage_buffer(slot, 10, inputs.rt.normals);
+        self.trace_pass
+            .bind_storage_buffer(slot, 11, inputs.rt.prim_indices);
+        self.trace_pass
+            .bind_storage_buffer(slot, 12, inputs.rt.mesh_prims);
+        self.trace_pass.bind_sampled(slot, 13, inputs.colour);
+        self.trace_pass.dispatch(cmd, slot, ww, wh);
+        (raw_d.view, raw_s.view, (ww, wh))
+    }
+
     /// Record trace, temporal accumulation and a-trous spatial passes for
     /// `slot`. The caller has waited the slot's fence and recorded the
     /// shared linear depth. `spatial_passes` comes from the sanitised

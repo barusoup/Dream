@@ -349,6 +349,9 @@ pub const LAYER_TOOLTIP: i32 = 3000;
 /// Devtools overlay layer (outlines/inspector draw above everything).
 pub const LAYER_DEVTOOLS: i32 = 4000;
 
+/// Measured scroll view state: content top, used height, enclosing measurement.
+pub(crate) type ScrollMeasure = Option<(u64, f32, f32, Option<f32>)>;
+
 pub struct Ui {
     fonts: Fonts,
     cache: GlyphCache,
@@ -405,7 +408,7 @@ pub struct Ui {
     /// One entry per open scroll view, in `scroll_thumbs` order: for a
     /// measured view (`scroll_begin_auto`), its content top, the height it
     /// used this frame and the enclosing measurement to restore.
-    pub(crate) scroll_measures: Vec<Option<(u64, f32, f32, Option<f32>)>>,
+    pub(crate) scroll_measures: Vec<ScrollMeasure>,
     /// Content heights measured by `scroll_begin_auto` views last frame.
     pub(crate) scroll_measured: IdMap<f32>,
     /// Wheel remainder passed from a nested scroll view to its parent

@@ -184,7 +184,7 @@ pub(super) fn voxelize_batches(
     let mut triangles = Vec::<u32>::new();
     let mut triangle_ids = HashMap::<(usize, usize), u32>::new();
     for (material, (vertices, indices)) in batches.iter().enumerate() {
-        for (tri_ordinal, tri_idx) in indices.chunks_exact(3).enumerate() {
+        for (tri_ordinal, tri_idx) in indices.as_chunks::<3>().0.iter().enumerate() {
             let tri = [
                 Vec3::from(vertices[tri_idx[0] as usize].position),
                 Vec3::from(vertices[tri_idx[1] as usize].position),

@@ -216,6 +216,7 @@ impl Ui {
 
     /// Byte offset nearest to the point `(x, y)` inside text wrapped to
     /// `width` — click-to-place for a wrapped editor.
+    #[allow(clippy::too_many_arguments)]
     pub fn wrapped_byte_at(
         &mut self,
         text: &str,
@@ -965,6 +966,7 @@ impl Ui {
     /// apart from `rect` so a scale animation reuses one atlas entry. `stroke`
     /// is the line weight on the grid (Lucide's is 2). With
     /// `fill`, closed subpaths are filled as well as stroked.
+    #[allow(clippy::too_many_arguments)]
     pub fn grid_icon(
         &mut self,
         name: &str,

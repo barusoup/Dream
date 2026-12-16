@@ -9,7 +9,9 @@
 //! [`RenderSettings::high`] and [`RenderSettings::ultra`] are one-call
 //! starting points. Each documents what it enables; edit them field by field.
 //! Pair a preset with [`AaMode::Taa`](crate::settings::AaMode::Taa) for native
-//! rendering, or [`AaMode::Fsr`](crate::settings::AaMode::Fsr) when upscaling.
+//! rendering, [`AaMode::Fsr`](crate::settings::AaMode::Fsr) or
+//! [`AaMode::Dsr`](crate::settings::AaMode::Dsr) when upscaling, or
+//! [`AaMode::Drr`](crate::settings::AaMode::Drr) for path-traced frames.
 //!
 //! # Optional hardware rays
 //!
@@ -252,8 +254,8 @@
 //!    Steps 8-9 are skipped while path tracing is on ([`RenderSettings::path_tracing`]),
 //!    which replaces both; in reference mode it also replaces step 11's
 //!    source image (see the path-tracing section).
-//! 10. **Anti-aliasing**: native TAA ([`RenderSettings::taa`]) or FSR 3.1
-//!     upscaling, chosen by [`crate::settings::AaMode`].
+//! 10. **Anti-aliasing**: native TAA ([`RenderSettings::taa`]), FSR 3.1 or DSR
+//!     upscaling, or DRR with path tracing, chosen by [`crate::settings::AaMode`].
 //! 11. **Tone curve and blit** ([`RenderSettings::tonemap`],
 //!     [`RenderSettings::exposure`], [`RenderSettings::dither`]) to the
 //!     swapchain.

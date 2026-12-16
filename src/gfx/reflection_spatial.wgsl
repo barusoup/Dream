@@ -29,7 +29,7 @@ struct ReflectionParams {
 
 const SKY_DEPTH: f32 = 65000.0;
 // Relative depth difference at which a neighbour stops contributing.
-const DEPTH_EDGE: f32 = 0.1;
+const DEPTH_EDGE: f32 = 0.05;
 
 fn depth_at(q: vec2<i32>) -> f32 {
     let wq = clamp(q, vec2<i32>(0), vec2<i32>(P.size.xy) - vec2<i32>(1));

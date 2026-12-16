@@ -117,21 +117,23 @@ fn add_box(m: &mut Model, lo: Vec3, hi: Vec3, material: usize) {
 }
 
 fn fixture(id: usize) -> Arc<Model> {
-    let mut m = Model::default();
-    m.materials = vec![
-        Material {
-            base_color: [0.16 + id as f32 * 0.025, 0.35, 0.12, 1.0],
-            metallic_factor: 0.0,
-            roughness_factor: 0.85,
-            ..Material::default()
-        },
-        Material {
-            base_color: [0.65, 0.12 + id as f32 * 0.015, 0.25, 1.0],
-            metallic_factor: 0.0,
-            roughness_factor: 0.65,
-            ..Material::default()
-        },
-    ];
+    let mut m = Model {
+        materials: vec![
+            Material {
+                base_color: [0.16 + id as f32 * 0.025, 0.35, 0.12, 1.0],
+                metallic_factor: 0.0,
+                roughness_factor: 0.85,
+                ..Material::default()
+            },
+            Material {
+                base_color: [0.65, 0.12 + id as f32 * 0.015, 0.25, 1.0],
+                metallic_factor: 0.0,
+                roughness_factor: 0.65,
+                ..Material::default()
+            },
+        ],
+        ..Model::default()
+    };
     match id % 4 {
         0 => {
             add_box(
@@ -609,9 +611,11 @@ fn parity(a: &[u8], b: &[u8], bg: &[u8]) -> (bool, f64, f64) {
     let mut abs = 0u64;
     let mut bias = [0i64; 3];
     for ((a, b), bg) in a
-        .chunks_exact(4)
-        .zip(b.chunks_exact(4))
-        .zip(bg.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .zip(bg.as_chunks::<4>().0.iter())
     {
         let m_a = (0..3).any(|c| a[c].abs_diff(bg[c]) > 3);
         let m_b = (0..3).any(|c| b[c].abs_diff(bg[c]) > 3);
@@ -806,12 +810,14 @@ impl Check {
         let mut max_motion = 0.0f32;
         let mut finite = true;
         for (i, (a, b)) in mesh_d
-            .chunks_exact(4)
-            .zip(card_d.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(card_d.as_chunks::<4>().0.iter())
             .enumerate()
         {
-            let a = f32::from_le_bytes(a.try_into().unwrap());
-            let b = f32::from_le_bytes(b.try_into().unwrap());
+            let a = f32::from_le_bytes(*a);
+            let b = f32::from_le_bytes(*b);
             if !(a < 1.0 && b < 1.0) {
                 continue;
             }
@@ -836,14 +842,16 @@ impl Check {
         let zero_d = self.renderer.capture_depth_f32().0;
         let zero_clean = zero_v.iter().all(|v| *v == 0)
             && zero_d
-                .chunks_exact(4)
-                .all(|d| f32::from_le_bytes(d.try_into().unwrap()) == 1.0);
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|d| f32::from_le_bytes(*d) == 1.0);
         // A fractional weight is a per-pixel dither now, not alpha: every
         // covered pixel carries either the full card's motion or nothing (the
         // cleared value), and about the weight's share of them is kept.
         let (mut covered, mut kept, mut partial) = (0usize, 0usize, false);
-        for (i, d) in card_d.chunks_exact(4).enumerate() {
-            if f32::from_le_bytes(d.try_into().unwrap()) >= 1.0 {
+        for (i, d) in card_d.as_chunks::<4>().0.iter().enumerate() {
+            if f32::from_le_bytes(*d) >= 1.0 {
                 continue;
             }
             covered += 1;

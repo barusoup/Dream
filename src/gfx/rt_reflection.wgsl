@@ -1,3 +1,7 @@
+// Ray-traced reflections. A reflected ray hits registered geometry; the hit
+// surface is shaded physically from its material with visibility-tested sun,
+// local lights and environment lighting. The old current-frame colour lookup
+// was removed: it fed last frame's indirect result back into the new frame.
 struct ReflectionParams {
     size: vec4<f32>, full: vec4<f32>, depth: vec4<f32>, proj: vec4<f32>,
     view_from_world: mat4x4<f32>, trace: vec4<f32>, surface: vec4<f32>,
@@ -6,15 +10,22 @@ struct ReflectionParams {
     sky_horizon: vec4<f32>, sky_ground: vec4<f32>, env_valid: vec4<f32>,
 };
 struct RtMaterial { base: vec4<f32>, emissive: vec4<f32>, params: vec4<f32> };
+struct LightRecord {
+    pos_range: vec4<f32>, color: vec4<f32>, dir_cos: vec4<f32>, params: vec4<f32>,
+};
 @group(0) @binding(0) var<uniform> P: ReflectionParams;
 @group(0) @binding(1) var linear_depth: texture_2d<f32>;
 @group(0) @binding(2) var surface_tex: texture_2d<f32>;
+// Kept in the layout for binding compatibility; the reflection pass no longer
+// samples this frame's lit colour.
 @group(0) @binding(3) var colour_tex: texture_2d<f32>;
 @group(0) @binding(4) var out_tex: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(5) var scene: acceleration_structure<vertex_return>;
 @group(0) @binding(6) var<storage, read> materials: array<RtMaterial>;
 @group(0) @binding(7) var environment: texture_2d<f32>;
 @group(0) @binding(8) var env_sampler: sampler;
+// Local lights; count is env_valid.y from the CPU frame block.
+@group(0) @binding(9) var<storage, read> lights: array<LightRecord>;
 const PI: f32 = 3.14159265359;
 const SKY_DEPTH: f32 = 65000.0;
 const VNDF_LO: f32 = 0.075;
@@ -33,6 +44,50 @@ fn fallback_sky(d: vec3<f32>) -> vec3<f32> {
     if P.env_valid.x > 0.5 { return textureSampleLevel(environment, env_sampler, environment_uv(d), 0.0).rgb; }
     if d.y >= 0.0 { return mix(P.sky_horizon.rgb, P.sky_zenith.rgb, pow(clamp(d.y, 0.0, 1.0), 0.65)); }
     return mix(P.sky_horizon.rgb, P.sky_ground.rgb, clamp(-d.y * 1.5, 0.0, 1.0));
+}
+fn ign(p: vec2<f32>, frame: f32) -> f32 {
+    let q = p + vec2<f32>(5.588238 * (frame % 64.0), 3.14159 * (frame % 64.0));
+    return fract(52.9829189 * fract(dot(q, vec2<f32>(0.06711056, 0.00583715))));
+}
+fn pcg(state: ptr<function, u32>) -> f32 {
+    let old = *state;
+    *state = old * 747796405u + 2891336453u;
+    var word = ((old >> ((old >> 28u) + 4u)) ^ old) * 277803737u;
+    word = (word ^ (word >> 22u)) * 59713137u;
+    word = word ^ (word >> 22u);
+    return f32(word) / 4294967296.0;
+}
+fn f_schlick(f0: vec3<f32>, cos_theta: f32) -> vec3<f32> {
+    let x = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let x2 = x * x;
+    return f0 + (vec3<f32>(1.0) - f0) * (x2 * x2 * x);
+}
+fn d_ggx(noh: f32, rough: f32) -> f32 {
+    let a = max(rough * rough, 1e-4); let a2 = a * a;
+    let d = noh * noh * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+fn g1_schlick(no: f32, rough: f32) -> f32 {
+    if no <= 0.0 { return 0.0; }
+    let a = rough * rough;
+    return no / (no * (1.0 - a) + a);
+}
+fn brdf_cos(base: vec3<f32>, rough: f32, metal: f32, n: vec3<f32>, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
+    let nov = dot(n, wo); let noi = dot(n, wi);
+    if nov <= 0.0 || noi <= 0.0 { return vec3<f32>(0.0); }
+    let h = normalize(wo + wi);
+    let noh = clamp(dot(n, h), 0.0, 1.0);
+    let f0 = mix(vec3<f32>(0.04), base, metal);
+    let f = f_schlick(f0, clamp(dot(h, wo), 0.0, 1.0));
+    let diffuse = base * (vec3<f32>(1.0) - f) * (1.0 - metal) * noi / PI;
+    let spec = f * (d_ggx(noh, rough) * g1_schlick(noi, rough) * g1_schlick(nov, rough) / (4.0 * nov));
+    return diffuse + spec;
+}
+fn spot_factor(rec: LightRecord, l: vec3<f32>) -> f32 {
+    if rec.dir_cos.w <= -1.0 { return 1.0; }
+    let cosl = dot(-l, rec.dir_cos.xyz);
+    if rec.params.x > rec.dir_cos.w { return smoothstep(rec.dir_cos.w, rec.params.x, cosl); }
+    return select(0.0, 1.0, cosl >= rec.dir_cos.w);
 }
 fn reflection_direction(v: vec3<f32>, n: vec3<f32>, alpha: f32, u1_in: f32, u2_in: f32) -> vec3<f32> {
     let s = select(-1.0, 1.0, n.z >= 0.0);
@@ -59,32 +114,18 @@ fn reflection_direction(v: vec3<f32>, n: vec3<f32>, alpha: f32, u1_in: f32, u2_i
 }
 fn visibility(origin: vec3<f32>, direction: vec3<f32>) -> f32 {
     var q: ray_query<vertex_return>;
-    rayQueryInitialize(&q, scene, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, 255u, 0.025, 10000.0, origin, direction));
+    rayQueryInitialize(&q, scene, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, 255u, 0.02, 10000.0, origin, direction));
     while rayQueryProceed(&q) {}
     let h = rayQueryGetCommittedIntersection(&q);
     return select(1.0, 0.0, h.kind != RAY_QUERY_INTERSECTION_NONE);
 }
-fn shade_hit(origin: vec3<f32>, direction: vec3<f32>, max_t: f32, pixel: vec2<i32>) -> vec4<f32> {
+fn shade_hit(origin: vec3<f32>, direction: vec3<f32>, max_t: f32, pixel: vec2<i32>, frame: f32) -> vec4<f32> {
     var q: ray_query<vertex_return>;
     rayQueryInitialize(&q, scene, RayDesc(RAY_FLAG_FORCE_OPAQUE, 255u, 0.025, max_t, origin, direction));
     while rayQueryProceed(&q) {}
     let hit = rayQueryGetCommittedIntersection(&q);
     if hit.kind == RAY_QUERY_INTERSECTION_NONE { return vec4<f32>(fallback_sky(direction), 1.0); }
     let world_pos = origin + direction * hit.t;
-    let view_pos = (P.view_from_world * vec4<f32>(world_pos, 1.0)).xyz;
-    if view_pos.z < -P.proj.x {
-        let ndc = vec2<f32>(view_pos.x / (-view_pos.z * P.proj.z * P.proj.w), view_pos.y / (-view_pos.z * P.proj.z));
-        let uv = ndc * 0.5 + vec2<f32>(0.5);
-        if all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) {
-            let hp = clamp(vec2<i32>(uv * P.full.xy), vec2<i32>(0), vec2<i32>(P.full.xy) - vec2<i32>(1));
-            let dp = clamp(vec2<i32>(uv * P.depth.xy), vec2<i32>(0), vec2<i32>(P.depth.xy) - vec2<i32>(1));
-            let hd = textureLoad(linear_depth, dp, 0).r;
-            let expected = -view_pos.z;
-            if hd < SKY_DEPTH && abs(hd - expected) <= max(0.05, expected * 0.02) {
-                return vec4<f32>(textureLoad(colour_tex, hp, 0).rgb, 1.0);
-            }
-        }
-    }
     let verts = getCommittedHitVertexPositions(&q);
     let a = (hit.object_to_world * vec4<f32>(verts[0].xyz, 1.0)).xyz;
     let b = (hit.object_to_world * vec4<f32>(verts[1].xyz, 1.0)).xyz;
@@ -93,19 +134,62 @@ fn shade_hit(origin: vec3<f32>, direction: vec3<f32>, max_t: f32, pixel: vec2<i3
     if !hit.front_face { n = -n; }
     if dot(n, direction) > 0.0 { n = -n; }
     let mat = materials[hit.instance_custom_data];
-    let sun_dir = normalize(P.sun_direction.xyz);
-    let vis = visibility(world_pos + n * 0.03, sun_dir);
-    let diffuse = max(dot(n, sun_dir), 0.0) * vis;
+    let base = max(mat.base.rgb, vec3<f32>(0.0));
+    let emissive = max(mat.emissive.rgb, vec3<f32>(0.0));
     let metal = clamp(mat.params.y, 0.0, 1.0);
+    let rough = clamp(mat.params.x, 0.03, 1.0);
     let reflectance = 1.0 - metal;
-    let f0 = mix(vec3<f32>(0.04), mat.base.rgb, metal);
-    // Off-screen fallback: sky + sun diffuse and a normal-direction sky
-    // reflection weighted by F0, so metals do not read as black outside the
-    // screen without the grazing-direction shimmer of a mirror lookup here.
-    let env_spec = fallback_sky(n) * f0;
-    return vec4<f32>(mat.base.rgb * (fallback_sky(n) * reflectance + P.sun_color.rgb * (diffuse / PI) * reflectance) + env_spec + mat.emissive.rgb, 1.0);
+    let f0 = mix(vec3<f32>(0.04), base, metal);
+    let wo = -direction;
+    let nov = max(dot(n, wo), 1e-4);
+    let sun_dir = normalize(P.sun_direction.xyz);
+    let nl = clamp(dot(n, sun_dir), 0.0, 1.0);
+    let hp = world_pos + n * 0.03;
+    var radiance = vec3<f32>(0.0);
+    // Direct sun: diffuse plus GGX specular, visibility tested.
+    if nl > 0.0 {
+        let vis = visibility(hp, sun_dir);
+        let h = normalize(wo + sun_dir);
+        let f = f_schlick(f0, clamp(dot(h, wo), 0.0, 1.0));
+        let spec = d_ggx(clamp(dot(n, h), 0.0, 1.0), rough)
+            * g1_schlick(nl, rough) * g1_schlick(nov, rough) * f / (4.0 * nov);
+        let diffuse = base * (vec3<f32>(1.0) - f) * reflectance / PI;
+        radiance += P.sun_color.rgb * (vis * nl) * (diffuse + spec);
+    }
+    // Environment: only where the sky is actually visible from the hit point.
+    let sky_vis = visibility(hp, n);
+    radiance += base * reflectance * fallback_sky(n) * sky_vis;
+    let rdir = reflect(direction, n);
+    let env_vis = visibility(hp, rdir);
+    let env_dir = normalize(mix(rdir, n, rough * rough));
+    radiance += fallback_sky(env_dir) * env_vis * f0 * mix(1.0, sky_vis, 0.35);
+    // Local lights: one importance-sampled light, shadow tested, reweighted by
+    // the light count; the reflection chain's temporal filter averages it.
+    let count = u32(P.env_valid.y + 0.5);
+    if count > 0u {
+        var seed = u32(pixel.x) * 1973u + u32(pixel.y) * 9277u + u32(frame + 0.5) * 26699u + 11u;
+        var index = u32(pcg(&seed) * f32(count));
+        if index >= count { index = count - 1u; }
+        let rec = lights[index];
+        let to_light = rec.pos_range.xyz - world_pos;
+        let d = length(to_light);
+        let range = rec.pos_range.w;
+        if d > 1e-6 && d <= range {
+            let l = to_light / d;
+            let spot = spot_factor(rec, l);
+            if spot > 0.0 {
+                let term = brdf_cos(base, rough, metal, n, wo, l);
+                let vis = visibility(hp, l);
+                let dc = max(d, rec.color.w);
+                let x = clamp(dc / range, 0.0, 1.0);
+                let win = 1.0 - pow(x, 4.0);
+                let falloff = win * win / (dc * dc + 1e-4);
+                radiance += term * rec.color.rgb * (falloff * spot * vis * f32(count));
+            }
+        }
+    }
+    return vec4<f32>(radiance + emissive, 1.0);
 }
-fn hash(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453); }
 @compute @workgroup_size(8, 8)
 fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let size = vec2<i32>(P.size.xy); let q = vec2<i32>(gid.xy);
@@ -123,12 +207,12 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let alpha = surf.b * surf.b;
     var dir = normalize(reflect(-view_world, n));
     if alpha >= 0.005 {
-        let r1 = hash(vec2<f32>(pixel) + P.frame.x); let r2 = hash(vec2<f32>(pixel) + vec2<f32>(17.0, 9.0) + P.frame.x);
+        let r1 = ign(vec2<f32>(pixel), P.frame.x);
+        let r2 = ign(vec2<f32>(pixel) + vec2<f32>(17.0, 9.0), P.frame.x);
         dir = reflection_direction(view_world, n, alpha, r1, r2);
     }
-    var color = fallback_sky(dir);
-    let hit = shade_hit(world_pos + n * 0.025, dir, P.trace.x, pixel);
-    color = hit.rgb;
+    let hit = shade_hit(world_pos + n * 0.025, dir, P.trace.x, pixel, P.frame.x);
+    var color = hit.rgb;
     let luminance = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
     if luminance > 8.0 { color *= 8.0 / luminance; }
     textureStore(out_tex, q, vec4<f32>(color, 1.0));

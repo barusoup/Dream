@@ -511,6 +511,7 @@ impl ImpostorRenderer {
     ///
     /// Panics on contract violations; use [`Self::try_draw`] to get the
     /// [`ImpostorDrawError`] instead.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         ctx: &mut DrawCtx<'_>,
@@ -532,6 +533,7 @@ impl ImpostorRenderer {
     /// Impostors receive sun shadows but do not cast them yet: in a shadow
     /// pass (see [`DrawCtx::is_shadow_pass`]) this returns `Ok(())` without
     /// recording anything.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_draw(
         &mut self,
         ctx: &mut DrawCtx<'_>,
@@ -725,6 +727,7 @@ impl ImpostorRenderer {
     /// range is the exact batch stride (never WHOLE_SIZE, which would
     /// violate maxStorageBufferRange on the grown ring); the params buffer
     /// offset is this draw's uniform-aligned ring entry.
+    #[allow(clippy::too_many_arguments)]
     fn write_draw_sets(
         &self,
         instance_set: vk::DescriptorSet,

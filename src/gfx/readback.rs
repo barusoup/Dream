@@ -127,8 +127,10 @@ impl Renderer {
         for y in 0..h as usize {
             let src = &raw[(h as usize - 1 - y) * row..(h as usize - y) * row];
             for (dst, texel) in out[y * row..(y + 1) * row]
-                .chunks_exact_mut(4)
-                .zip(src.chunks_exact(4))
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0.iter())
             {
                 let packed = u32::from_le_bytes([texel[0], texel[1], texel[2], texel[3]]);
                 let scale10 = |shift: u32| (((packed >> shift) & 0x3ff) * 255 + 511) / 1023;
@@ -154,6 +156,8 @@ impl Renderer {
             .indirect
             .as_ref()
             .and_then(|chain| Some((chain.output_image()?, chain.working_size())));
+        let source =
+            source.or_else(|| self.drr.as_ref().and_then(|drr| drr.output_diffuse_image()));
         let source = source.or_else(|| {
             self.path_trace
                 .as_ref()
@@ -176,6 +180,11 @@ impl Renderer {
             .reflection
             .as_ref()
             .and_then(|chain| Some((chain.output_image()?, chain.working_size())));
+        let source = source.or_else(|| {
+            self.drr
+                .as_ref()
+                .and_then(|drr| drr.output_specular_image())
+        });
         let source = source.or_else(|| {
             self.path_trace
                 .as_ref()
@@ -241,7 +250,12 @@ impl Renderer {
         for y in 0..h as usize {
             let src = &raw[(h as usize - 1 - y) * row..(h as usize - y) * row];
             let dst_row = &mut out[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
-            for (dst, texel) in dst_row.chunks_exact_mut(4).zip(src.chunks_exact(8)) {
+            for (dst, texel) in dst_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<8>().0.iter())
+            {
                 let channel =
                     |i: usize| half_to_f32(u16::from_le_bytes([texel[2 * i], texel[2 * i + 1]]));
                 for (c, dst) in dst.iter_mut().enumerate().take(3) {
@@ -304,8 +318,10 @@ impl Renderer {
         let raw = buffer
             .mapped()
             .expect("half-float readback buffer is host visible");
-        raw.chunks_exact(2)
-            .map(|c| half_to_f32(u16::from_le_bytes([c[0], c[1]])))
+        raw.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half_to_f32(u16::from_le_bytes(*c)))
             .collect()
     }
 

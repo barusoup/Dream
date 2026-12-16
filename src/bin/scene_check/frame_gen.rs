@@ -59,6 +59,7 @@ fn moving_cube(ctx: &Arc<GpuContext>) -> Object {
     Object {
         gpu,
         instance,
+        base_transform: Mat4::from_translation(Vec3::from(CUBE_BASE)),
         probe: None,
         rt_handles: None,
     }

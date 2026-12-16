@@ -22,7 +22,7 @@ struct IndirectParams {
 @group(0) @binding(4) var surface_tex: texture_2d<f32>;
 
 const SKY_DEPTH: f32 = 65000.0;
-const DEPTH_EDGE: f32 = 0.08;
+const DEPTH_EDGE: f32 = 0.04;
 
 fn decode_world_normal(s: vec4<f32>) -> vec3<f32> {
     let e = s.xy * 2.0 - vec2<f32>(1.0);
@@ -80,7 +80,7 @@ fn denoise(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pv = view_of(q, dc);
     let facing = normalize(-pv);
     let nc = normal_at(q, scale, full_max, facing);
-    let plane_tol = 0.03 * dc + 0.015;
+    let plane_tol = 0.012 * dc + 0.008;
 
     var sum = vec4<f32>(0.0);
     var total = 0.0;

@@ -802,8 +802,8 @@ fn encode_mode1(pixels: &[[f32; 4]; 16]) -> (f32, [u8; 16]) {
         // Vec pairs were the encoder's largest allocation hotspot).
         let mut members = [[0usize; 16]; 2];
         let mut lens = [0usize; 2];
-        for i in 0..16 {
-            let s = PARTITION2[partition][i] as usize;
+        for (i, &s) in PARTITION2[partition].iter().enumerate() {
+            let s = s as usize;
             members[s][lens[s]] = i;
             lens[s] += 1;
         }

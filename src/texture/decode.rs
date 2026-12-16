@@ -111,7 +111,7 @@ mod tests {
 
         assert_eq!((decoded.width, decoded.height), (3, 2));
         assert_eq!(decoded.pixels.len(), 3 * 2 * 4);
-        for (i, px) in decoded.pixels.chunks_exact(4).enumerate() {
+        for (i, px) in decoded.pixels.as_chunks::<4>().0.iter().enumerate() {
             let (x, y) = ((i % 3) as u32, (i / 3) as u32);
             let expected = source.get_pixel(x, y).0;
             assert_eq!(&px[..3], &expected, "rgb at ({x}, {y})");

@@ -111,7 +111,7 @@ impl FramePacing {
             display.map_or("unknown".into(), |hz| format!("{hz:.2} Hz")),
             cap.map_or("none".into(), |hz| format!("{hz:.2} Hz")),
             target.map_or("every wake".into(), |hz| format!("{hz:.2} Hz")),
-            target.map_or(0.0, |hz| hz),
+            target.unwrap_or(0.0),
         )
     }
 }

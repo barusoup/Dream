@@ -266,7 +266,7 @@ fn compare(a: &[u8], b: &[u8]) -> (f64, f64) {
     let mut sum = 0u64;
     let mut strong = 0u64;
     let mut pixels = 0u64;
-    for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+    for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
         let mut worst = 0u8;
         for c in 0..3 {
             let d = pa[c].abs_diff(pb[c]);
@@ -297,8 +297,10 @@ fn save_pair(prefix: &str, a: &[u8], b: &[u8]) {
     save(&format!("{prefix}-b.png"), b);
     let mut diff = vec![255u8; a.len()];
     for (out, (pa, pb)) in diff
-        .chunks_exact_mut(4)
-        .zip(a.chunks_exact(4).zip(b.chunks_exact(4)))
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()))
     {
         let worst = (0..3).map(|c| pa[c].abs_diff(pb[c])).max().unwrap_or(0);
         let level = (u32::from(worst) * 8).min(255) as u8;
@@ -677,8 +679,10 @@ fn half_to_f32(bits: u16) -> f32 {
 /// Mean absolute value per component of an `rg16f` velocity capture.
 fn velocity_mean_abs(a: &[u8]) -> f64 {
     let sum: f64 = a
-        .chunks_exact(2)
-        .map(|p| f64::from(half_to_f32(u16::from_le_bytes([p[0], p[1]])).abs()))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| f64::from(half_to_f32(u16::from_le_bytes(*p)).abs()))
         .sum();
     sum / (a.len() / 2).max(1) as f64
 }
@@ -688,9 +692,9 @@ fn velocity_mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
     assert_eq!(a.len(), b.len(), "velocity size");
     let mut sum = 0f64;
     let mut count = 0u64;
-    for (pa, pb) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
-        let va = half_to_f32(u16::from_le_bytes([pa[0], pa[1]]));
-        let vb = half_to_f32(u16::from_le_bytes([pb[0], pb[1]]));
+    for (pa, pb) in a.as_chunks::<2>().0.iter().zip(b.as_chunks::<2>().0.iter()) {
+        let va = half_to_f32(u16::from_le_bytes(*pa));
+        let vb = half_to_f32(u16::from_le_bytes(*pb));
         sum += f64::from((va - vb).abs());
         count += 1;
     }
@@ -857,9 +861,11 @@ fn brightness_diff(mesh: &[u8], impostor: &[u8], background: &[u8]) -> Brightnes
     let mut mesh_sum = [0f64; 3];
     let mut imp_sum = [0f64; 3];
     for ((pm, pi), pb) in mesh
-        .chunks_exact(4)
-        .zip(impostor.chunks_exact(4))
-        .zip(background.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(impostor.as_chunks::<4>().0.iter())
+        .zip(background.as_chunks::<4>().0.iter())
     {
         let in_mesh = covers(pm, pb);
         let in_impostor = covers(pi, pb);
