@@ -62,14 +62,17 @@ fn cloud_profile(h: f32, top: f32, ty: f32) -> f32 {
         0.0, 1.0);
 }
 
-// Base shape remapped with a soft threshold so that `coverage` of the noise
-// range is filled. The ramp is 0.25 wide, so there are no hard plateaus.
-fn cloud_coverage_shape(shape: f32, coverage: f32) -> f32 {
+// Coverage applied to the (equalised) base shape: the paper's remap, which
+// keeps the part of the shape above `1 - coverage` and stretches it back to
+// 0..1, so rising coverage grows clouds outward from their cores instead of
+// fading them in. Thin coverage also thins the cloud (the 0.5..1 factor). The
+// base volume's R channel is passed through a normal CDF when it is baked, so
+// about `coverage` of the volume lies above the threshold.
+fn cloud_coverage_remap(shape: f32, coverage: f32) -> f32 {
     if coverage <= 0.0 {
         return 0.0;
     }
-    let thr = (1.0 - coverage) * 0.8;
-    return smoothstep(thr, min(thr + 0.25, 1.0), shape);
+    return cloud_remap(shape, 1.0 - coverage, 1.0, 0.0, 1.0) * mix(0.5, 1.0, coverage);
 }
 
 // Henyey-Greenstein phase function, normalised to 1 / (4 pi) at isotropy.
@@ -138,12 +141,32 @@ fn cloud_perlin(p: vec3<f32>, period: i32) -> f32 {
     return acc;
 }
 
-// Three octaves of Worley noise (weights 0.625, 0.25, 0.125) at cell counts
-// 4, 8 and 16 per unit of `p`, which is in [0, 1)^3.
-fn cloud_worley_fbm(p: vec3<f32>) -> f32 {
-    return cloud_worley(p * 4.0, 4) * 0.625
-        + cloud_worley(p * 8.0, 8) * 0.25
-        + cloud_worley(p * 16.0, 16) * 0.125;
+// Three octaves of tiling Worley noise (weights 0.625, 0.25, 0.125) at `cells`,
+// 2 * `cells` and 4 * `cells` cells per unit of `p`, which is in [0, 1)^3. The
+// fbm the paper layers "like the standard Perlin fbm approach".
+fn cloud_worley_fbm(p: vec3<f32>, cells: i32) -> f32 {
+    let c = f32(cells);
+    return cloud_worley(p * c, cells) * 0.625
+        + cloud_worley(p * (2.0 * c), cells * 2) * 0.25
+        + cloud_worley(p * (4.0 * c), cells * 4) * 0.125;
+}
+
+// Tiling Perlin fbm in [0, 1]: `octaves` octaves from `cells` cells per unit
+// of `p`, each octave twice the frequency at half the weight.
+fn cloud_perlin_fbm(p: vec3<f32>, cells: i32, octaves: i32) -> f32 {
+    var acc = 0.0;
+    var amp = 0.5;
+    var norm = 0.0;
+    var c = cells;
+    for (var o = 0; o < octaves; o++) {
+        acc += cloud_perlin(p * f32(c), c) * amp;
+        norm += amp;
+        amp *= 0.5;
+        c *= 2;
+    }
+    // The normalised sum mostly spans about [-0.36, 0.36]; centre and widen
+    // it so the 5th to 95th percentiles land near 0.25 and 0.75.
+    return clamp(0.5 + 1.4 * acc / norm, 0.0, 1.0);
 }
 
 // ---------------------------------------------------------------------------

@@ -57,6 +57,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let z = view_depth_at(fp);
     let geom = z < CLOUD_SKY_DEPTH;
     let dir = cloud_view_ray(vp, vec2<f32>(fp) + 0.5);
+    cloud_pix = length(cloud_view_ray(vp, vec2<f32>(fp) + vec2<f32>(1.5, 0.5)) - dir);
 
     let sun = atmo.sun_dir.xyz;
     let zenith_uv = atmo_skyview_uv(atmo, vec3<f32>(0.0, 1.0, 0.0), sun);
@@ -101,7 +102,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 cloud_layer_slot(li, 1).z / 200.0), 16.0, 96.0);
             hits[li] = cloud_integrate_layer(atmo, cloud_base, cloud_detail, weather_tex,
                 cloud_samp, weather_samp, tlut, skyview, lut_sampler, dir, span.x, span.y,
-                fine, fine * 2.5, u32(vp.march.x) * 5u, jitter, amb_zenith, vp.march.y, li);
+                fine, fine * 2.5, u32(vp.march.x) * 5u, jitter, amb_zenith, vp.march.y, li, true);
         }
         entries[li] = span.x;
     }

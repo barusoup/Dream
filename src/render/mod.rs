@@ -467,19 +467,18 @@
 //! Clouds add to the post pass (the cloud shadow map is recorded before the
 //! scene pass). Measured by `scene_check`'s `clouds_timing` case (mean of the
 //! last 60 frames) on the development machine with TAA, ground camera on the
-//! horizon at 1280x720, fair weather, with other GPU work resident:
-//! 0.12 ms with clouds off, and 0.52 to 0.63 ms with clouds on across
-//! [`CloudQuality::Low`] to `High` (the quality differences were smaller than
-//! the run-to-run spread). Inside the layer at 1280x720: 0.14 ms off, 0.98 ms
-//! `Low`, 1.16 ms `Medium` and 1.30 ms `High`. At 2560x1440 the horizon view
-//! measured 0.24 ms off and 1.63 to 1.80 ms with clouds on; inside the layer
-//! 0.26 ms off and 2.04 to 2.34 ms with clouds on. Per pass at 720p `Medium`
-//! the march is 0.16 ms on the horizon and 0.46 ms inside, the resolve 0.11
-//! to 0.17 ms, the cloud environment map 0.14 to 0.15 ms, the panorama refresh
-//! about 0.02 ms and the cloud shadow map under 0.01 ms; at 1440p the march is
-//! 0.69 to 0.85 ms on the horizon and 1.18 to 1.36 ms inside. Each extra thick
+//! horizon at 1280x720, fair weather, with other GPU work resident (the best
+//! of several runs; single runs vary by up to 2x on a busy GPU): 0.11 ms with
+//! clouds off, 0.56 ms with clouds on at `Medium` and 0.62 ms at `High`.
+//! Inside the layer at 1280x720: 0.12 ms off, 0.61 ms `Medium` and 0.67 ms
+//! `High`. At 2560x1440 the horizon view measured 0.24 ms off and 1.49 to
+//! 1.74 ms with clouds on; inside the layer 0.26 ms off and 1.83 to 2.10 ms
+//! with clouds on. Per pass at 720p `Medium` on the horizon the march is
+//! 0.12 ms, the resolve 0.12 ms, the cloud environment map (which absorbs
+//! the panorama refresh's execution) 0.18 ms and the cloud shadow map under
+//! 0.01 ms. Each extra thick
 //! layer in view adds a march of its own; a sheet layer (thinner than 1500 m)
-//! costs one density sample per pixel. Other GPU work inflates the
+//! costs three density samples per pixel, an ice sheet one. Other GPU work inflates the
 //! full-resolution passes, so measure on an idle GPU.
 //! The view cost scales with render size and view steps; the panorama and the
 //! shadow map are fixed-size.
@@ -494,9 +493,10 @@
 //! below, between or above them: looking down on a low deck from an aircraft
 //! works, with the high layers above the camera composited behind it. A layer
 //! at coverage `0` is skipped and costs nothing. Layers thinner than 1500 m
-//! (cirrus, altostratus, thin altocumulus) render as a sheet: one density
-//! sample where the ray crosses the layer's mid-height, integrated over the
-//! path through the layer, which cannot streak at grazing angles. Thicker
+//! (cirrus, altostratus, thin altocumulus) render as a sheet: the mean density
+//! of three heights where the ray crosses the layer's mid-height, integrated
+//! over the path through the layer, which cannot streak at grazing angles.
+//! Thicker
 //! layers are marched with steps capped by both the quality budget and the
 //! layer's noise scale. Sun shadowing and the light march account for every
 //! layer, so high decks dim the low ones (cloud-on-cloud shadows), and the
@@ -504,17 +504,66 @@
 //! transmission term carries the sunlight the scattering octaves lose, so an
 //! overcast base reads grey rather than sky-blue.
 //!
+//! The density follows the Horizon Zero Dawn cloud model (Schneider,
+//! SIGGRAPH 2015). A 128-cubed base volume holds a Perlin-Worley shape (Perlin
+//! fbm remapped onto Worley cells, then dilated by a low-frequency Worley fbm)
+//! equalised through a normal CDF, so a coverage threshold of `1 - c` keeps
+//! about `c` of the volume, plus 4-, 8- and 16-cell Worley fbm channels. A
+//! 32-cubed detail volume holds a Worley erosion fbm and a tiling curl-noise
+//! field. Per sample: coverage is applied as a remap (clouds grow outward from
+//! their cores as it rises), scaled by the cloud-type height profile so each
+//! cloud's cross-section tapers into lumpy domes toward its top; the
+//! curl-warped detail fbm then erodes the body relative to its peak density
+//! (as-is at the base for wisps, inverted above it for packed billows), and
+//! density rises with altitude. The density ramp is left soft: a saturated
+//! interior shades like a solid (plaster-like light with a hard terminator),
+//! while density varying through the body gives the soft, mottled light of
+//! real cloud. The noise's vertical axis is altitude in the layer, so it
+//! follows the planet's curvature, and its vertical period never exceeds
+//! twice the layer thickness, so a deck varies through its depth instead of
+//! reading as an extruded 2D pattern. Sheet layers average three heights, so
+//! their cloudlets thin smoothly toward their rims.
+//!
+//! Sheets based at 4.5 km or higher are ice cloud (cirrus, cirrostratus),
+//! which the paper draws not by marching but as scrolling 2D textures of soft
+//! haze laced with fine fibres. They are built procedurally in a frame along
+//! and across the layer's wind: bands of the base shape stretched along the
+//! wind with edges broken up by the smooth curl noise (no billowing outline),
+//! gathered into fields by a low-frequency coverage scale; fibres of the curl
+//! field about 8x longer than wide in three octaves plus a crossing family,
+//! gently bent by the layer's curl, which also fray each band's rim into
+//! trailing strands; and small brighter tufts. Ice is far thinner than water
+//! cloud (a veil the sky shows through), takes one density sample and one
+//! light sample, has no powder or core darkening, and its fibres fade into a
+//! smooth veil as the pixel footprint (grown toward the horizon) widens past
+//! them. The fibres are left out of cloud-on-cloud dimming and the shadow
+//! map, which see only the bands.
+//!
+//! Lighting follows the same paper: Beer's law over a light march of up to six
+//! cone samples (widening toward the sun) plus one long-range sample, the
+//! dual-lobe Henyey-Greenstein phase with scattering octaves, the "powdered
+//! sugar" darkening of the near-surface interior (`1 - exp(-2 tau)`, faded as
+//! the view turns toward the sun), rain absorption that darkens wet bases,
+//! and ambient light that grows with height in the cloud. Ambient also
+//! darkens with depth inside the cloud's base shape (Nubis's "dimensional
+//! profile"), so crevices between billows and cloud cores read darker than
+//! their thin rims. The light cone's first steps are short (25 to 60 m) so
+//! billows shadow their neighbours. The diffuse transmission term is weighted
+//! by coverage, because isolated cumulus lose light through their sides.
+//!
 //! The noise frame is rotated 0.55 rad off the world axes so the 4-cell base
-//! tile does not read as a square grid, and detail (curl warp, billows at
-//! `scale / 3`, wispy erosion at `scale / 20`) fades out between `scale * 0.006`
-//! and `scale * 0.015` of ray step. Past that band the base volume's 8- and
-//! 16-cell Worley channels stand in for the billows at no extra fetch; the
+//! tile does not read as a square grid. The erosion's billows are 28 to 110 m
+//! across near the camera; where a pixel spans more than about 1.5 detail
+//! texels the erosion switches to a copy at a quarter of the frequency, so
+//! distant clouds keep billows the screen resolves instead of moire, and it
+//! fades out between `scale * 0.02` and `scale * 0.05` of ray step, so far
+//! samples fetch less and stay stable instead of aliasing into grit. The
 //! light march takes full detail on its first two steps and base shape after
-//! that, upper-layer cloud-on-cloud transmittance and shadow-map samples for
-//! higher layers use base shape only, and a higher layer whose coverage is
-//! below 0.06 is skipped. Far samples therefore fetch less and stay stable
-//! instead of aliasing into grit. The default
-//! [`CloudSettings::fair_weather`] cumulus layer uses coverage 0.25, weather
+//! that (base shape only once the view ray is 15% opaque, and always in the
+//! panorama), upper-layer cloud-on-cloud transmittance
+//! and shadow-map samples for higher layers use base shape only, and a higher
+//! layer whose coverage is below 0.06 is skipped. The default
+//! [`CloudSettings::fair_weather`] cumulus layer uses coverage 0.2, weather
 //! scale 50 km, density 1.35, scale 9 km, detail 0.55, curl 0.3 and thickness
 //! 2.5 km, with the faint cirrus layer at coverage 0.085 and density 0.16,
 //! leaving broad clearings and clustered towers instead of a dense uniform

@@ -33,7 +33,8 @@ fn cloud_march(dir: vec3<f32>, texel: vec2<u32>, amb_zenith: vec3<f32>, jitter: 
     if dir.y < 0.0 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    // March every live layer uniformly along its span (thin layers as a sheet),
+    cloud_pix = 6.2831853 / f32(textureDimensions(panorama).x);
+    // March every live layer along its span (thin layers as a sheet),
     // composite in ray-entry order and apply aerial perspective once.
     var hits: array<CloudHit, 4>;
     var entries: array<f32, 4>;
@@ -58,9 +59,15 @@ fn cloud_march(dir: vec3<f32>, texel: vec2<u32>, amb_zenith: vec3<f32>, jitter: 
             let t1 = min(span.y, span.x + layer.w);
             let steps = u32(cp.look.z);
             let dt = (t1 - span.x) / f32(max(steps, 1u));
+            // Coarse steps through empty space and a half step inside cloud,
+            // after stepping back onto the entry: a uniform grid puts the
+            // first sample inside a dense cloud at a depth that cycles
+            // smoothly across texels, which draws its lighting as wood-grain
+            // contour bands. Dense cloud is opaque within a few fine steps,
+            // so the 1.5x budget is rarely reached.
             hits[li] = cloud_integrate_layer(atmo, cloud_base, cloud_detail, weather_tex,
-                cloud_samp, weather_samp, tlut, skyview, lut_sampler, dir, span.x, t1, dt, dt,
-                steps, jitter, amb_zenith, 0.0, li);
+                cloud_samp, weather_samp, tlut, skyview, lut_sampler, dir, span.x, t1, dt * 0.5,
+                dt, steps + steps / 2u, jitter, amb_zenith, 0.0, li, false);
         }
         entries[li] = span.x;
     }

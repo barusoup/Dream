@@ -34,7 +34,7 @@ const MARCH_WGSL: &str = include_str!("cloud_march.wgsl");
 const COPY_WGSL: &str = include_str!("cloud_panorama_copy.wgsl");
 
 /// Base shape volume size (texels per side).
-const BASE_SIZE: (u32, u32, u32) = (96, 96, 96);
+const BASE_SIZE: (u32, u32, u32) = (128, 128, 128);
 /// Detail erosion volume size.
 const DETAIL_SIZE: (u32, u32, u32) = (32, 32, 32);
 /// Storage format of both noise volumes.
