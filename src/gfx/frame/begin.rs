@@ -140,6 +140,8 @@ impl Renderer {
             [0.0, 0.0]
         };
         let curr_view_projection = camera.view_projection();
+        let jittered_view_projection =
+            camera.jittered_view_projection(jp, [render_size.0 as f32, render_size.1 as f32]);
 
         let dt = self.last_frame.elapsed().as_secs_f32();
         self.last_frame = Instant::now();
@@ -211,6 +213,7 @@ impl Renderer {
             dt,
             reset,
             curr_view_projection,
+            jittered_view_projection,
             mark,
             occlusion_data,
             occlusion_meta: None,

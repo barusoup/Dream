@@ -5,7 +5,8 @@
 // Same contracts as model.wgsl: set 0 engine camera block, velocity =
 // prev_uv - curr_uv in offscreen texture space; push constants carry
 // model + prev_model. Set 1 is the per-draw block (colour/opacity), set 2 the
-// material (factors uniform + five map/sampler pairs), set 3 lighting.
+// material (factors uniform + five maps plus the optional baked lightmap),
+// set 3 lighting.
 
 struct Camera {
     view_projection: mat4x4<f32>,
@@ -36,6 +37,8 @@ struct MatFactors {
     uv0: vec4<f32>, uv1: vec4<f32>, uv2: vec4<f32>, uv3: vec4<f32>, uv4: vec4<f32>,
     // per map: (cos rot, sin rot, uv set, unused)
     tf0: vec4<f32>, tf1: vec4<f32>, tf2: vec4<f32>, tf3: vec4<f32>, tf4: vec4<f32>,
+    // x lightmap strength, y lightmap decode scale, z/w unused
+    lightmap: vec4<f32>,
 };
 @group(2) @binding(0) var<uniform> material: MatFactors;
 @group(2) @binding(1) var t_base: texture_2d<f32>;
@@ -48,6 +51,8 @@ struct MatFactors {
 @group(2) @binding(8) var s_ao: sampler;
 @group(2) @binding(9) var t_emissive: texture_2d<f32>;
 @group(2) @binding(10) var s_emissive: sampler;
+@group(2) @binding(11) var t_lightmap: texture_2d<f32>;
+@group(2) @binding(12) var s_lightmap: sampler;
 
 struct Push {
     model: mat4x4<f32>,
@@ -70,6 +75,7 @@ struct VertexOutput {
     @location(5) prev_world: vec3<f32>,
     // sign of det(model) — mirrors flip which face is logically front.
     @location(6) det_sign: f32,
+    @location(7) uv_lightmap: vec2<f32>,
 };
 
 struct FragmentOutput {
@@ -95,6 +101,7 @@ fn vertex_body(
     normal: vec3<f32>,
     uv0: vec2<f32>,
     uv1: vec2<f32>,
+    uv_lightmap: vec2<f32>,
     tangent: vec4<f32>,
     model: mat4x4<f32>,
     prev_model: mat4x4<f32>,
@@ -105,6 +112,7 @@ fn vertex_body(
     output.clip_position = camera.view_projection * world;
     output.uv0 = uv0;
     output.uv1 = uv1;
+    output.uv_lightmap = uv_lightmap;
     // Normals transform by the inverse-transpose (cofactor matrix) — the
     // plain model matrix skews them under non-uniform scale/shear, which the
     // source bake already corrects. The determinant is evaluated on the
@@ -147,8 +155,9 @@ fn vs_main(
     @location(2) uv0: vec2<f32>,
     @location(3) uv1: vec2<f32>,
     @location(4) tangent: vec4<f32>,
+    @location(5) uv_lightmap: vec2<f32>,
 ) -> VertexOutput {
-    return vertex_body(position, normal, uv0, uv1, tangent, push.model, push.prev_model);
+    return vertex_body(position, normal, uv0, uv1, uv_lightmap, tangent, push.model, push.prev_model);
 }
 
 // Instanced static draws: `draw_data.joints[i]` holds instance i's
@@ -162,9 +171,10 @@ fn vs_instanced(
     @location(2) uv0: vec2<f32>,
     @location(3) uv1: vec2<f32>,
     @location(4) tangent: vec4<f32>,
+    @location(5) uv_lightmap: vec2<f32>,
 ) -> VertexOutput {
     let pair = draw_data.joints[instance];
-    return vertex_body(position, normal, uv0, uv1, tangent, pair.curr, pair.prev);
+    return vertex_body(position, normal, uv0, uv1, uv_lightmap, tangent, pair.curr, pair.prev);
 }
 
 // Apply KHR_texture_transform: pick the UV set then uv' = R(rot) * (uv*scale) + offset.
@@ -291,7 +301,17 @@ fn fs_main(
     }
 
     let v = normalize(lighting_env.cam_pos.xyz - input.world_pos);
-    let lit = lighting_eval(albedo, metallic, roughness, n, v, input.world_pos, ao);
+    let baked_texel = textureSample(t_lightmap, s_lightmap, input.uv_lightmap).rgb;
+    var lit: vec3<f32>;
+    // Baked lightmap: replaces dynamic diffuse sun, sky and local lights;
+    // direct sun specular, sky reflections and ambient specular stay dynamic.
+    if (mflags & 32u) != 0u && material.lightmap.x > 0.0 {
+        let baked = baked_texel * material.lightmap.x * material.lightmap.y;
+        lit = lighting_eval_baked(
+            albedo, metallic, roughness, n, v, input.world_pos, ao, baked, 1.0);
+    } else {
+        lit = lighting_eval(albedo, metallic, roughness, n, v, input.world_pos, ao);
+    }
     // Ordinary draws carry the material alpha times the draw opacity (1 for
     // opaque draws). A dithered crossfade is opaque by construction.
     let out_alpha = select(

@@ -8,6 +8,7 @@ struct ReflectionParams {
     frame: vec4<f32>, temporal: vec4<f32>, world_from_view: mat4x4<f32>,
     sun_direction: vec4<f32>, sun_color: vec4<f32>, sky_zenith: vec4<f32>,
     sky_horizon: vec4<f32>, sky_ground: vec4<f32>, env_valid: vec4<f32>,
+    jitter: vec4<f32>,
 };
 struct RtMaterial { base: vec4<f32>, emissive: vec4<f32>, params: vec4<f32> };
 struct LightRecord {
@@ -26,6 +27,11 @@ struct LightRecord {
 @group(0) @binding(8) var env_sampler: sampler;
 // Local lights; count is env_valid.y from the CPU frame block.
 @group(0) @binding(9) var<storage, read> lights: array<LightRecord>;
+// Vertex normals, triangle indices and per-mesh table for interpolated
+// secondary-hit normals (same layout as the path tracer).
+@group(0) @binding(10) var<storage, read> vertex_normals: array<vec4<f32>>;
+@group(0) @binding(11) var<storage, read> prim_indices: array<u32>;
+@group(0) @binding(12) var<storage, read> mesh_prims: array<vec4<u32>>;
 const PI: f32 = 3.14159265359;
 const SKY_DEPTH: f32 = 65000.0;
 const VNDF_LO: f32 = 0.075;
@@ -42,6 +48,20 @@ fn environment_uv(d: vec3<f32>) -> vec2<f32> {
 }
 fn fallback_sky(d: vec3<f32>) -> vec3<f32> {
     if P.env_valid.x > 0.5 { return textureSampleLevel(environment, env_sampler, environment_uv(d), 0.0).rgb; }
+    if d.y >= 0.0 { return mix(P.sky_horizon.rgb, P.sky_zenith.rgb, pow(clamp(d.y, 0.0, 1.0), 0.65)); }
+    return mix(P.sky_horizon.rgb, P.sky_ground.rgb, clamp(-d.y * 1.5, 0.0, 1.0));
+}
+fn sky_diffuse(d: vec3<f32>) -> vec3<f32> {
+    if P.env_valid.x > 0.5 {
+        return textureSampleLevel(environment, env_sampler, environment_uv(d), max(P.env_valid.z * 0.5, 0.0)).rgb;
+    }
+    if d.y >= 0.0 { return mix(P.sky_horizon.rgb, P.sky_zenith.rgb, pow(clamp(d.y, 0.0, 1.0), 0.65)); }
+    return mix(P.sky_horizon.rgb, P.sky_ground.rgb, clamp(-d.y * 1.5, 0.0, 1.0));
+}
+fn sky_specular(d: vec3<f32>, rough: f32) -> vec3<f32> {
+    if P.env_valid.x > 0.5 {
+        return textureSampleLevel(environment, env_sampler, environment_uv(d), clamp(rough, 0.0, 1.0) * P.env_valid.z).rgb;
+    }
     if d.y >= 0.0 { return mix(P.sky_horizon.rgb, P.sky_zenith.rgb, pow(clamp(d.y, 0.0, 1.0), 0.65)); }
     return mix(P.sky_horizon.rgb, P.sky_ground.rgb, clamp(-d.y * 1.5, 0.0, 1.0));
 }
@@ -114,7 +134,7 @@ fn reflection_direction(v: vec3<f32>, n: vec3<f32>, alpha: f32, u1_in: f32, u2_i
 }
 fn visibility(origin: vec3<f32>, direction: vec3<f32>) -> f32 {
     var q: ray_query<vertex_return>;
-    rayQueryInitialize(&q, scene, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, 255u, 0.02, 10000.0, origin, direction));
+    rayQueryInitialize(&q, scene, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, 255u, 0.02, max(P.env_valid.w, 1.0), origin, direction));
     while rayQueryProceed(&q) {}
     let h = rayQueryGetCommittedIntersection(&q);
     return select(1.0, 0.0, h.kind != RAY_QUERY_INTERSECTION_NONE);
@@ -130,7 +150,25 @@ fn shade_hit(origin: vec3<f32>, direction: vec3<f32>, max_t: f32, pixel: vec2<i3
     let a = (hit.object_to_world * vec4<f32>(verts[0].xyz, 1.0)).xyz;
     let b = (hit.object_to_world * vec4<f32>(verts[1].xyz, 1.0)).xyz;
     let c = (hit.object_to_world * vec4<f32>(verts[2].xyz, 1.0)).xyz;
-    var n = normalize(cross(b - a, c - a));
+    var n = cross(b - a, c - a);
+    let nlen = length(n);
+    if nlen > 1e-12 { n = n / nlen; } else { n = vec3<f32>(0.0, 1.0, 0.0); }
+    // Interpolated vertex normal where the mesh registered one.
+    let prim_meta = mesh_prims[hit.instance_custom_data];
+    if prim_meta.x != 4294967295u {
+        let base = prim_meta.y + hit.primitive_index * 3u;
+        let bary = hit.barycentrics;
+        let w0 = 1.0 - bary.x - bary.y;
+        let on = vertex_normals[prim_meta.x + prim_indices[base]].xyz * w0
+            + vertex_normals[prim_meta.x + prim_indices[base + 1u]].xyz * bary.x
+            + vertex_normals[prim_meta.x + prim_indices[base + 2u]].xyz * bary.y;
+        let ol = length(on);
+        if ol > 1e-8 {
+            let wn = (transpose(hit.world_to_object) * (on / ol)).xyz;
+            let wl = length(wn);
+            if wl > 1e-8 { n = wn / wl; }
+        }
+    }
     if !hit.front_face { n = -n; }
     if dot(n, direction) > 0.0 { n = -n; }
     let mat = materials[hit.instance_custom_data];
@@ -158,11 +196,11 @@ fn shade_hit(origin: vec3<f32>, direction: vec3<f32>, max_t: f32, pixel: vec2<i3
     }
     // Environment: only where the sky is actually visible from the hit point.
     let sky_vis = visibility(hp, n);
-    radiance += base * reflectance * fallback_sky(n) * sky_vis;
+    radiance += base * reflectance * sky_diffuse(n) * sky_vis;
     let rdir = reflect(direction, n);
-    let env_vis = visibility(hp, rdir);
     let env_dir = normalize(mix(rdir, n, rough * rough));
-    radiance += fallback_sky(env_dir) * env_vis * f0 * mix(1.0, sky_vis, 0.35);
+    let env_vis = visibility(hp, env_dir);
+    radiance += sky_specular(env_dir, rough) * env_vis * f0 * mix(1.0, sky_vis, 0.35);
     // Local lights: one importance-sampled light, shadow tested, reweighted by
     // the light count; the reflection chain's temporal filter averages it.
     let count = u32(P.env_valid.y + 0.5);
@@ -194,12 +232,14 @@ fn shade_hit(origin: vec3<f32>, direction: vec3<f32>, max_t: f32, pixel: vec2<i3
 fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let size = vec2<i32>(P.size.xy); let q = vec2<i32>(gid.xy);
     if any(q >= size) { return; }
-    let pixel = clamp(vec2<i32>((vec2<f32>(gid.xy) + vec2<f32>(0.5)) * P.full.xy / P.size.xy), vec2<i32>(0), vec2<i32>(P.full.xy) - vec2<i32>(1));
-    let dp = clamp(vec2<i32>((vec2<f32>(gid.xy) + vec2<f32>(0.5)) * P.depth.xy / P.size.xy), vec2<i32>(0), vec2<i32>(P.depth.xy) - vec2<i32>(1));
+    // Top-left full-resolution texel of this working texel, matching the
+    // reflection chain's depth/surface convention.
+    let pixel = clamp(vec2<i32>(vec2<f32>(q) * P.full.xy * P.size.zw), vec2<i32>(0), vec2<i32>(P.full.xy) - vec2<i32>(1));
+    let dp = clamp(vec2<i32>(vec2<f32>(q) * P.depth.xy * P.size.zw), vec2<i32>(0), vec2<i32>(P.depth.xy) - vec2<i32>(1));
     let d = textureLoad(linear_depth, dp, 0).r;
     let surf = textureLoad(surface_tex, pixel, 0);
     if d > 64000.0 || surf.a <= 0.1 || surf.b >= P.surface.x { textureStore(out_tex, q, vec4<f32>(0.0)); return; }
-    let ndc = (vec2<f32>(pixel) + vec2<f32>(0.5)) / P.full.xy * 2.0 - vec2<f32>(1.0);
+    let ndc = (vec2<f32>(pixel) + vec2<f32>(0.5) + P.jitter.xy) / P.full.xy * 2.0 - vec2<f32>(1.0);
     let view_pos = vec3<f32>(ndc.x * P.proj.z * P.proj.w * d, ndc.y * P.proj.z * d, -d);
     let world_pos = (P.world_from_view * vec4<f32>(view_pos, 1.0)).xyz;
     let n = decode_normal(surf);

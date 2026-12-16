@@ -2,7 +2,10 @@
 //
 // Reads the jittered scene colour, depth and velocity of this frame and the
 // previous history, and writes the new history (rgb = resolved colour, a =
-// motion estimate for the sharpen pass). Velocity is `prev_uv - curr_uv` in the
+// motion estimate for the sharpen pass). Sky pixels (depth at the far plane)
+// accumulate without the neighbourhood clip: their smooth gradient has no
+// edges to ghost, and clipping a sub-pixel-jittered smooth gradient only
+// re-injects quantisation noise as temporal flicker. Velocity is `prev_uv - curr_uv` in the
 // renderer's bottom-up uv (`screen_uv`, uv.y = ndc.y * 0.5 + 0.5), which is
 // also the texel space the offscreen targets are stored in.
 
@@ -10,7 +13,7 @@ struct TaaParams {
     size: vec4<f32>,    // render width, height, 1/width, 1/height
     jitter: vec4<f32>,  // xy: this frame's jitter in texels (xy of the sample offset); zw unused
     blend: vec4<f32>,   // x: history weight, y: variance gamma, z: sharpness, w: anti-flicker (0/1)
-    flags: vec4<f32>,   // x: 1 when history is invalid (reset or first frame)
+    flags: vec4<f32>,   // x: 1 when history is invalid, y: 1 when clouds cover the sky
 };
 
 @group(0) @binding(0) var<uniform> taa: TaaParams;
@@ -19,7 +22,7 @@ struct TaaParams {
 @group(0) @binding(3) var scene_velocity: texture_2d<f32>;
 @group(0) @binding(4) var history_in: texture_2d<f32>;
 @group(0) @binding(5) var history_sampler: sampler;
-@group(0) @binding(6) var history_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var history_out: texture_storage_2d<rgba32float, write>;
 
 // Renderer velocity (bottom-up uv) to top-down texture uv.
 const VELOCITY_TO_TEXTURE: vec2<f32> = vec2<f32>(1.0, 1.0);
@@ -155,6 +158,12 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let invalid = taa.flags.x > 0.5;
     let inside = all(hist_uv >= vec2<f32>(0.0)) && all(hist_uv <= vec2<f32>(1.0));
 
+    // Sky pixels (depth at the far plane) use unclipped accumulation when no
+    // clouds sit in front of the sky. Their history alpha carries a tag of 2.0
+    // plus the motion estimate, so newly exposed sky can reject history that
+    // still holds foreground geometry instead of ghosting it.
+    let unclipped_sky = nearest_depth >= 1.0 && taa.flags.y < 0.5;
+
     // 3. Current 3x3: Blackman-Harris reconstruction at the pixel centre, and
     // the neighbourhood statistics in YCoCg. The window is separable and the
     // loop offsets are only -1, 0 and 1, so precompute the three x and three y
@@ -181,42 +190,61 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
             let w = wx * wy;
             recon_sum += c * w;
             recon_total += w;
-            let ycc = rgb_to_ycocg(c);
-            box_min = min(box_min, ycc);
-            box_max = max(box_max, ycc);
-            mean += ycc;
-            moment += ycc * ycc;
+            if !unclipped_sky {
+                let ycc = rgb_to_ycocg(c);
+                box_min = min(box_min, ycc);
+                box_max = max(box_max, ycc);
+                mean += ycc;
+                moment += ycc * ycc;
+            }
         }
     }
     let current = recon_sum / max(recon_total, 1e-6);
-    mean = mean / 9.0;
-    let sigma = sqrt(max(moment / 9.0 - mean * mean, vec3<f32>(0.0)));
-    let gamma = taa.blend.y;
-    let lo = max(mean - gamma * sigma, box_min);
-    let hi = min(mean + gamma * sigma, box_max);
+    var lo = vec3<f32>(0.0);
+    var hi = vec3<f32>(0.0);
+    if !unclipped_sky {
+        mean = mean / 9.0;
+        let sigma = sqrt(max(moment / 9.0 - mean * mean, vec3<f32>(0.0)));
+        let gamma = taa.blend.y;
+        lo = max(mean - gamma * sigma, box_min);
+        hi = min(mean + gamma * sigma, box_max);
+    }
 
     // With no usable history (first frame, reset, or the reprojection left
     // the screen) the current frame stands alone: alpha = 1 and history unused.
     var history = current;
     var alpha = 1.0;
     if !invalid && inside {
-        // 4. Clip the history to the box along the line to its centre.
         let raw = sample_history(hist_uv);
-        let raw_ycc = rgb_to_ycocg(raw.rgb);
-        let centre = 0.5 * (lo + hi);
-        let half_size = 0.5 * (hi - lo);
-        history = ycocg_to_rgb(clip_to_box(raw_ycc, centre, half_size));
-
-        // 5. Blend weight: static pixels keep their history, moving ones take
-        // the new frame sooner, and (anti-flicker) history whose luma sits near
-        // the box edge is trusted less.
-        alpha = 1.0 - taa.blend.x;
+        let base_alpha = 1.0 - taa.blend.x;
         let motion = smoothstep(0.5, 8.0, speed) * 0.75;
-        alpha = mix(alpha, 1.0, motion);
-        if taa.blend.w > 0.5 {
-            let span = max(hi.x - lo.x, 1e-4);
-            let edge = clamp(min(raw_ycc.x - lo.x, hi.x - raw_ycc.x) / span, 0.0, 0.5);
-            alpha = alpha * mix(0.25, 1.0, clamp(edge * 4.0, 0.0, 1.0));
+        let blend_alpha = mix(base_alpha, 1.0, motion);
+        if unclipped_sky {
+            // Sky: smooth, at infinity and without geometry edges. Accumulate
+            // without the neighbourhood clip so sub-pixel jitter on the smooth
+            // gradient cannot keep re-injecting quantisation noise. Only reuse
+            // history that was sky too (tag >= 1.5); newly exposed sky starts
+            // fresh instead of blending foreground colour over it.
+            if raw.a >= 1.5 {
+                history = max(raw.rgb, vec3<f32>(0.0));
+                alpha = blend_alpha;
+            }
+        } else {
+            // 4. Clip the history to the box along the line to its centre.
+            let raw_ycc = rgb_to_ycocg(raw.rgb);
+            let centre = 0.5 * (lo + hi);
+            let half_size = 0.5 * (hi - lo);
+            history = ycocg_to_rgb(clip_to_box(raw_ycc, centre, half_size));
+
+            // 5. Blend weight: static pixels keep their history, moving ones take
+            // the new frame sooner, and (anti-flicker) history whose luma sits near
+            // the box edge is trusted less.
+            alpha = blend_alpha;
+            if taa.blend.w > 0.5 {
+                let span = max(hi.x - lo.x, 1e-4);
+                let edge = clamp(min(raw_ycc.x - lo.x, hi.x - raw_ycc.x) / span, 0.0, 0.5);
+                alpha = alpha * mix(0.25, 1.0, clamp(edge * 4.0, 0.0, 1.0));
+            }
         }
     }
 
@@ -227,6 +255,9 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let out_rgb = max((current * w_cur + history * w_hist) / max(w_cur + w_hist, 1e-6),
         vec3<f32>(0.0));
 
-    // 7. Motion estimate for the sharpen pass.
-    textureStore(history_out, px, vec4<f32>(out_rgb, saturate(speed * 0.25)));
+    // 7. History alpha: motion estimate for the sharpen pass on geometry;
+    // unclipped sky pixels add a 2.0 tag so the next frame can tell sky
+    // history from geometry history.
+    let tag = select(0.0, 2.0, unclipped_sky);
+    textureStore(history_out, px, vec4<f32>(out_rgb, tag + saturate(speed * 0.25)));
 }

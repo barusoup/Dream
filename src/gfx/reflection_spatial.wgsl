@@ -53,14 +53,13 @@ fn spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let q = vec2<i32>(gid.xy);
-    let qf = vec2<f32>(q) + vec2<f32>(0.5);
     let max_q = vec2<i32>(P.size.xy) - vec2<i32>(1);
     let dmax = vec2<i32>(round(P.depth.xy)) - vec2<i32>(1);
     let depth_scale = P.depth.xy * P.size.zw;
     let full_max = vec2<i32>(P.full.xy) - vec2<i32>(1);
     let full_scale = P.full.xy * P.size.zw;
     let centre = textureLoad(acc, q, 0);
-    let surf = textureLoad(surface_tex, clamp(vec2<i32>(floor(qf * full_scale)), vec2<i32>(0), full_max), 0);
+    let surf = textureLoad(surface_tex, clamp(vec2<i32>(vec2<f32>(q) * full_scale), vec2<i32>(0), full_max), 0);
     let rough = surf.b;
     let max_rough = max(P.surface.x, 1e-3);
     let radius = 2.0 * clamp((rough - 0.03) / max(max_rough - 0.03, 1e-3), 0.0, 1.0);
@@ -95,7 +94,7 @@ fn spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
             if rel >= DEPTH_EDGE {
                 continue;
             }
-            let ss = textureLoad(surface_tex, clamp(vec2<i32>(floor((vec2<f32>(sq) + vec2<f32>(0.5)) * full_scale)), vec2<i32>(0), full_max), 0);
+            let ss = textureLoad(surface_tex, clamp(vec2<i32>(vec2<f32>(sq) * full_scale), vec2<i32>(0), full_max), 0);
             if ss.a <= 0.1 {
                 continue;
             }

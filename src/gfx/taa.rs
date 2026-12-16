@@ -9,7 +9,8 @@
 //!   in a luminance-compressed space.
 //! - **Sharpen** reads the new history and writes the image the blit samples.
 //!   It never writes back into the history. With `sharpness == 0` it is skipped
-//!   and the blit reads the history directly.
+//!   and the blit reads the history directly. Sky pixels (depth at the far
+//!   plane) pass through unsharpened.
 //!
 //! Motion vectors follow the scene contract in [`crate::temporal`]: velocity is
 //! `prev_uv - curr_uv` in bottom-up uv, so the resolve flips its y sign to read
@@ -24,7 +25,10 @@ use std::sync::Arc;
 
 const RESOLVE_WGSL: &str = include_str!("taa_resolve.wgsl");
 const SHARPEN_WGSL: &str = include_str!("taa_sharpen.wgsl");
-const HISTORY_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+/// Accumulation history and sharpened output. 32-bit float: in 16-bit, the
+/// recurrence's rounding limit-cycles on smooth gradients such as the sky,
+/// which shows as 1-LSB flicker once the result is quantised to 8 bits.
+const HISTORY_FORMAT: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
 /// Size of the `TaaParams` block both shaders read.
 const PARAMS_SIZE: u64 = std::mem::size_of::<TaaParams>() as u64;
 
@@ -38,14 +42,15 @@ struct TaaParams {
     jitter: [f32; 4],
     /// x: history weight, y: variance gamma, z: sharpness, w: anti-flicker.
     blend: [f32; 4],
-    /// x: 1 when history is invalid.
+    /// x: 1 when history is invalid, y: 1 when clouds cover the sky.
     flags: [f32; 4],
 }
 
 /// The scene images the resolve reads, as sampled views in `GENERAL` layout.
 pub(crate) struct TaaInputs {
     pub(crate) color: vk::ImageView,
-    /// The depth aspect of the scene depth target.
+    /// The depth aspect of the scene depth target: read by the resolve for
+    /// motion dilation and by the sharpen pass to leave the sky untouched.
     pub(crate) depth: vk::ImageView,
     pub(crate) velocity: vk::ImageView,
 }
@@ -88,6 +93,7 @@ impl Taa {
             BindKind::Uniform,
             BindKind::Sampled,
             BindKind::Storage(HISTORY_FORMAT),
+            BindKind::Sampled,
         ];
         let sharpen = PostPass::new(ctx, "taa sharpen", SHARPEN_WGSL, c"sharpen", &sharpen_kinds);
         let history = [
@@ -118,7 +124,9 @@ impl Taa {
     }
 
     /// Record both passes for `slot`. `jitter` is this frame's sub-pixel offset
-    /// in texels, `reset` marks history as invalid. Returns the blit source.
+    /// in texels, `reset` marks history as invalid, and `clouds` is true when
+    /// cloud layers sit in front of the sky (the resolve then keeps the normal
+    /// neighbourhood clip on sky pixels). Returns the blit source.
     /// The caller has waited the slot's fence and recorded the scene barrier.
     pub(crate) fn record(
         &mut self,
@@ -128,6 +136,7 @@ impl Taa {
         settings: &TaaSettings,
         jitter: [f32; 2],
         reset: bool,
+        clouds: bool,
     ) -> (vk::Image, vk::ImageView) {
         let reset = reset || !self.primed;
         self.primed = true;
@@ -142,7 +151,12 @@ impl Taa {
                 settings.sharpness,
                 if settings.anti_flicker { 1.0 } else { 0.0 },
             ],
-            flags: [if reset { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            flags: [
+                if reset { 1.0 } else { 0.0 },
+                if clouds { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
         };
         let slots = self.params.len();
         let buffer = &mut self.params[slot % slots];
@@ -171,6 +185,7 @@ impl Taa {
             self.sharpen.bind_sampled(slot, 1, self.history[write].view);
             self.sharpen
                 .bind_storage(slot, 2, self.output.view, HISTORY_FORMAT);
+            self.sharpen.bind_sampled(slot, 3, inputs.depth);
             self.sharpen.dispatch(cmd, slot, w, h);
             self.blit_source = (self.output.image, self.output.view);
         }

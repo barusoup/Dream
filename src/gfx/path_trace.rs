@@ -75,6 +75,8 @@ pub(crate) struct PtParams {
     /// disk angular radius in radians (0 when there is no disk to exclude
     /// from escaped rays), z/w: unused.
     pub sky_extra: [f32; 4],
+    /// xy: this frame's camera jitter in render texels; zw unused.
+    pub jitter: [f32; 4],
 }
 
 /// Everything the camera, environment and settings contribute to one frame.
@@ -98,6 +100,12 @@ pub(crate) struct PtFrameSetup {
     /// Angular radius of the sun disk to exclude from escaped BSDF rays
     /// after a sun-NEE vertex (0 when the atmosphere draws no disk).
     pub sun_disk_radius: f32,
+    /// This frame's jitter minus the previous frame's, in render texels.
+    pub jitter_delta: [f32; 2],
+    /// This frame's camera jitter in render texels.
+    pub jitter: [f32; 2],
+    /// TLAS registration radius: secondary visibility rays stop here.
+    pub rt_distance: f32,
 }
 
 impl PtParams {
@@ -125,7 +133,12 @@ impl PtParams {
             sky_zenith: setup.env.sky_zenith,
             sky_horizon: setup.env.sky_horizon,
             sky_ground: setup.env.sky_ground,
-            env_valid: [if setup.env_valid { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            env_valid: [
+                if setup.env_valid { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+                setup.rt_distance.max(0.0),
+            ],
             trace: [
                 s.max_bounces as f32,
                 s.samples_per_pixel as f32,
@@ -149,9 +162,10 @@ impl PtParams {
             sky_extra: [
                 if setup.primary_sky_lut { 1.0 } else { 0.0 },
                 setup.sun_disk_radius.max(0.0),
-                0.0,
-                0.0,
+                setup.jitter_delta[0],
+                setup.jitter_delta[1],
             ],
+            jitter: [setup.jitter[0], setup.jitter[1], 0.0, 0.0],
         }
     }
 }
@@ -932,7 +946,7 @@ mod tests {
 
     #[test]
     fn path_trace_params_block_matches_wgsl_layout() {
-        assert_eq!(std::mem::size_of::<PtParams>(), 384);
+        assert_eq!(std::mem::size_of::<PtParams>(), 400);
         assert_eq!(std::mem::offset_of!(PtParams, full), 16);
         assert_eq!(std::mem::offset_of!(PtParams, depth), 32);
         assert_eq!(std::mem::offset_of!(PtParams, proj), 48);
@@ -945,6 +959,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PtParams, misc), 336);
         assert_eq!(std::mem::offset_of!(PtParams, cam_pos), 352);
         assert_eq!(std::mem::offset_of!(PtParams, sky_extra), 368);
+        assert_eq!(std::mem::offset_of!(PtParams, jitter), 384);
     }
 
     #[test]

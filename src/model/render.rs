@@ -54,6 +54,8 @@ pub struct PbrVertex {
     pub uv1: [f32; 2],
     /// xyz tangent, w bitangent sign; zero vector when the file has none.
     pub tangent: [f32; 4],
+    /// Baked lightmap atlas coordinates; zero when the mesh has no lightmap.
+    pub uv_lightmap: [f32; 2],
 }
 
 /// Per-draw block written to the joint ring: material colour then the joint
@@ -78,6 +80,8 @@ pub(crate) struct MaterialFactors {
     emissive: [f32; 4],
     uv: [[f32; 4]; 5],
     tf: [[f32; 4]; 5],
+    /// x lightmap strength, y lightmap decode scale.
+    lightmap: [f32; 4],
 }
 
 #[repr(C)]
@@ -422,6 +426,7 @@ fn pbr_vertices(mesh: &super::Mesh) -> Vec<PbrVertex> {
             uv0: mesh.uvs.get(index).copied().unwrap_or([0.0, 0.0]),
             uv1: mesh.uvs1.get(index).copied().unwrap_or([0.0, 0.0]),
             tangent: mesh.tangents.get(index).copied().unwrap_or([0.0; 4]),
+            uv_lightmap: mesh.uvs_lightmap.get(index).copied().unwrap_or([0.0, 0.0]),
         });
     }
     vertices
@@ -1546,9 +1551,9 @@ mod tests {
         // 32 + joints (4 x u16 = 8) + weights (4 x f32 = 16).
         assert_eq!(std::mem::size_of::<SkinnedVertex>(), 56);
         assert_eq!(std::mem::size_of::<JointMatrices>(), 128);
-        // 32 + uv1 (8) + tangent (16).
-        assert_eq!(std::mem::size_of::<PbrVertex>(), 56);
-        assert_eq!(std::mem::size_of::<MaterialFactors>(), 13 * 16);
+        // 32 + uv1 (8) + tangent (16) + lightmap uv (8).
+        assert_eq!(std::mem::size_of::<PbrVertex>(), 64);
+        assert_eq!(std::mem::size_of::<MaterialFactors>(), 14 * 16);
     }
 
     /// The three interleaved builders share the old per-vertex output but
@@ -1561,6 +1566,7 @@ mod tests {
             normals: vec![[0.0, 0.0, 1.0]],
             uvs: Vec::new(),
             uvs1: Vec::new(),
+            uvs_lightmap: Vec::new(),
             tangents: Vec::new(),
             joints: vec![[1, 2, 3, 4]],
             weights: vec![[2.0, 2.0, 0.0, 0.0], [0.0; 4]],
@@ -1596,7 +1602,8 @@ mod tests {
         let pbr = pbr_vertices(&mesh);
         assert_eq!(pbr[0].uv1, [0.0, 0.0]);
         assert_eq!(pbr[0].tangent, [0.0; 4]);
-        assert_eq!(bytemuck::cast_slice::<PbrVertex, u8>(&pbr).len(), 3 * 56);
+        assert_eq!(pbr[0].uv_lightmap, [0.0, 0.0]);
+        assert_eq!(bytemuck::cast_slice::<PbrVertex, u8>(&pbr).len(), 3 * 64);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 // Screen-space reflections, pass 2: temporal accumulation. The previous
-// accumulated result is reprojected with the surface velocity and the working
-// texel centre's motion, rejected where the stored depth disagrees with the
-// current surface, clamped to the local mean plus or minus 1.5 sigma of the
-// confident samples in the current 3x3 neighbourhood (floor 0.02) and blended
+// accumulated result is reprojected with the surface velocity and the sampled
+// full-resolution texel's motion, rejected where the stored depth disagrees with
+// the current surface, clamped to the local mean plus or minus 2 sigma of the
+// confident samples in the current 3x3 neighbourhood (floor 0.04) and blended
 // with the current trace premultiplied by confidence. Fast motion raises the
 // current-frame weight so trails stay short.
 //
@@ -34,7 +34,7 @@ struct ReflectionParams {
 
 const SKY_DEPTH: f32 = 65000.0;
 
-// Linear depth at working-texel centre `uv` (depth texel containing it).
+// Linear depth at UV `uv` (depth texel containing it).
 fn depth_at_uv(tex: texture_2d<f32>, uv: vec2<f32>, dmax: vec2<i32>) -> f32 {
     let dq = clamp(vec2<i32>(floor(uv * P.depth.xy)), vec2<i32>(0), dmax);
     return textureLoad(tex, dq, 0).r;
@@ -49,8 +49,6 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let size_max = vec2<i32>(P.size.xy) - vec2<i32>(1);
     let dmax = vec2<i32>(round(P.depth.xy)) - vec2<i32>(1);
     let depth_scale = P.depth.xy * P.size.zw;
-    let qf = vec2<f32>(q) + vec2<f32>(0.5);
-    let uv = qf * P.size.zw;
     let cur = textureLoad(raw, q, 0);
     let dq = clamp(vec2<i32>(vec2<f32>(q) * depth_scale), vec2<i32>(0), dmax);
     let dc = textureLoad(linear_depth, dq, 0).r;
@@ -60,9 +58,14 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let full_max = vec2<i32>(P.full.xy) - vec2<i32>(1);
-    let fq = clamp(vec2<i32>(floor(uv * P.full.xy)), vec2<i32>(0), full_max);
+    // The full-resolution texel at the working texel's top-left; the trace
+    // reconstructs that texel's centre, so the history UV must use it too.
+    let fq = clamp(vec2<i32>(vec2<f32>(q) * P.full.xy * P.size.zw), vec2<i32>(0), full_max);
+    let uv = (vec2<f32>(fq) + vec2<f32>(0.5)) * P.full.zw;
     let vel = textureLoad(velocity, fq, 0).xy;
-    let prev_uv = uv + vel;
+    // The history is stored at jittered sample positions, so the reprojection
+    // also carries the current-minus-previous jitter offset.
+    let prev_uv = uv + vel + P.frame.zw * P.full.zw;
 
     // Blend weight of the current frame: 1 starts a fresh history. Decide this
     // before reading the neighbourhood so rejected pixels skip those loads.
@@ -72,9 +75,11 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         // The current pixel is already known to be a surface (the sky early-out
         // above), so only the previous depth can be sky here.
         if dp < SKY_DEPTH * 0.5 && abs(dp - dc) <= P.temporal.y * dc + 0.02 {
-            weight = P.temporal.x;
-            // Fast screen motion: trust this frame more, so trails stay short.
+            // Static pixels keep a longer history; moving ones take the new
+            // frame sooner so trails stay short.
             let motion_texels = length(vel * P.size.xy);
+            let static_weight = P.temporal.x * 0.5;
+            weight = mix(static_weight, P.temporal.x, smoothstep(0.0, 1.0, motion_texels));
             weight = max(weight, clamp(motion_texels / 16.0, 0.0, 0.75));
         }
     }
@@ -97,8 +102,8 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     var count = select(0.0, 1.0, cur.a > 0.01);
     if cur.a > 0.01 {
         // Variance clipping of the history against the confident samples of the
-        // current 3x3 neighbourhood (SVGF-style: keep history within 1.5 sigma
-        // of the local mean, floor 0.02). The centre was loaded above.
+        // current 3x3 neighbourhood (SVGF-style: keep history within 2 sigma
+        // of the local mean, floor 0.04). The centre was loaded above.
         for (var dy = -1; dy <= 1; dy++) {
             for (var dx = -1; dx <= 1; dx++) {
                 if dx == 0 && dy == 0 {
@@ -118,7 +123,7 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let mean = sum / count;
         let sigma = sqrt(max(sum2 / count - mean * mean, vec3<f32>(0.0)));
-        let half_range = max(sigma * 1.5, vec3<f32>(0.02));
+        let half_range = max(sigma * 2.0, vec3<f32>(0.04));
         hist_rgb = clamp(hist_rgb, mean - half_range, mean + half_range);
         hist_a = clamp(hist_a, mn_a * 0.5, max(mx_a * 1.25, 0.05));
     }

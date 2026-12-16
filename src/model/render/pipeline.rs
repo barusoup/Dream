@@ -113,7 +113,7 @@ pub(super) fn create_model_pipeline(
 /// Vertex layout of the PBR path (`PbrVertex`).
 fn pbr_vertex_input() -> (
     [vk::VertexInputBindingDescription; 1],
-    [vk::VertexInputAttributeDescription; 5],
+    [vk::VertexInputAttributeDescription; 6],
 ) {
     let bindings = [vk::VertexInputBindingDescription::default()
         .binding(0)
@@ -145,6 +145,11 @@ fn pbr_vertex_input() -> (
             .binding(0)
             .format(vk::Format::R32G32B32A32_SFLOAT)
             .offset(40),
+        vk::VertexInputAttributeDescription::default()
+            .location(5)
+            .binding(0)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(56),
     ];
     (bindings, attrs)
 }

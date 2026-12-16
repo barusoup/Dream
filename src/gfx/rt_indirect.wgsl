@@ -9,6 +9,7 @@ struct IndirectParams {
     ao: vec4<f32>, gi: vec4<f32>, march: vec4<f32>, temporal: vec4<f32>,
     world_from_view: mat4x4<f32>, sun_direction: vec4<f32>, sun_color: vec4<f32>,
     sky_zenith: vec4<f32>, sky_horizon: vec4<f32>, sky_ground: vec4<f32>, env_valid: vec4<f32>,
+    jitter: vec4<f32>,
 };
 struct RtMaterial { base: vec4<f32>, emissive: vec4<f32>, params: vec4<f32> };
 struct LightRecord {
@@ -24,6 +25,11 @@ struct LightRecord {
 @group(0) @binding(7) var env_sampler: sampler;
 // Local lights; count is env_valid.y from the CPU frame block.
 @group(0) @binding(8) var<storage, read> lights: array<LightRecord>;
+// Vertex normals, triangle indices and per-mesh table for interpolated
+// secondary-hit normals (same layout as the path tracer).
+@group(0) @binding(9) var<storage, read> vertex_normals: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read> prim_indices: array<u32>;
+@group(0) @binding(11) var<storage, read> mesh_prims: array<vec4<u32>>;
 const PI: f32 = 3.14159265359;
 const SKY_DEPTH: f32 = 65000.0;
 fn decode_normal(s: vec4<f32>) -> vec3<f32> {
@@ -33,8 +39,13 @@ fn decode_normal(s: vec4<f32>) -> vec3<f32> {
     return normalize(vec3<f32>(o.x, (1.0 - abs(o.x) - abs(o.y)) * select(1.0, -1.0, folded), o.y));
 }
 fn env_uv(d: vec3<f32>) -> vec2<f32> { return vec2<f32>(atan2(d.z, d.x) / (2.0 * PI) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / PI); }
-fn sky(d: vec3<f32>) -> vec3<f32> {
-    if P.env_valid.x > 0.5 { return textureSampleLevel(environment, env_sampler, env_uv(d), 0.0).rgb; }
+fn sky_diffuse(d: vec3<f32>) -> vec3<f32> {
+    if P.env_valid.x > 0.5 {
+        // A blurred environment mip approximates the cosine-weighted sky
+        // irradiance over pi instead of one sharp radiance sample.
+        let mip = max(P.env_valid.z * 0.5, 0.0);
+        return textureSampleLevel(environment, env_sampler, env_uv(d), mip).rgb;
+    }
     if d.y >= 0.0 { return mix(P.sky_horizon.rgb, P.sky_zenith.rgb, pow(clamp(d.y, 0.0, 1.0), 0.65)); }
     return mix(P.sky_horizon.rgb, P.sky_ground.rgb, clamp(-d.y * 1.5, 0.0, 1.0));
 }
@@ -119,12 +130,14 @@ fn local_light_radiance(hp: vec3<f32>, n: vec3<f32>, wo: vec3<f32>, base: vec3<f
 @compute @workgroup_size(8, 8)
 fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let q = vec2<i32>(gid.xy); if any(q >= vec2<i32>(P.size.xy)) { return; }
-    let pixel = clamp(vec2<i32>((vec2<f32>(gid.xy) + vec2<f32>(0.5)) * P.full.xy / P.size.xy), vec2<i32>(0), vec2<i32>(P.full.xy) - vec2<i32>(1));
+    // Top-left full-resolution texel of this working texel, matching the
+    // indirect chain's depth/surface convention.
+    let pixel = clamp(vec2<i32>(vec2<f32>(q) * P.full.xy * P.size.zw), vec2<i32>(0), vec2<i32>(P.full.xy) - vec2<i32>(1));
     let depth_size = vec2<i32>(textureDimensions(linear_depth));
-    let dp = clamp(vec2<i32>((vec2<f32>(gid.xy) + vec2<f32>(0.5)) * P.march.zw), vec2<i32>(0), depth_size - vec2<i32>(1));
+    let dp = clamp(vec2<i32>(vec2<f32>(q) * P.march.zw), vec2<i32>(0), depth_size - vec2<i32>(1));
     let d = textureLoad(linear_depth, dp, 0).r; let surf = textureLoad(surface_tex, pixel, 0);
     if d >= SKY_DEPTH || surf.a <= 0.1 { textureStore(out_tex, q, vec4<f32>(0.0, 0.0, 0.0, 1.0)); return; }
-    let ndc = (vec2<f32>(pixel) + vec2<f32>(0.5)) / P.full.xy * 2.0 - vec2<f32>(1.0);
+    let ndc = (vec2<f32>(pixel) + vec2<f32>(0.5) + P.jitter.xy) / P.full.xy * 2.0 - vec2<f32>(1.0);
     let view_pos = vec3<f32>(ndc.x * P.proj.z * P.proj.w * d, ndc.y * P.proj.z * d, -d);
     let world_pos = (P.world_from_view * vec4<f32>(view_pos, 1.0)).xyz;
     let n = decode_normal(surf);
@@ -144,7 +157,26 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
             let a = (hit.object_to_world * vec4<f32>(verts[0].xyz, 1.0)).xyz;
             let b = (hit.object_to_world * vec4<f32>(verts[1].xyz, 1.0)).xyz;
             let c = (hit.object_to_world * vec4<f32>(verts[2].xyz, 1.0)).xyz;
-            var hn = normalize(cross(b - a, c - a)); if !hit.front_face { hn = -hn; }
+            var hn = cross(b - a, c - a);
+            let hnl = length(hn);
+            if hnl > 1e-12 { hn = hn / hnl; } else { hn = vec3<f32>(0.0, 1.0, 0.0); }
+            // Interpolated vertex normal where the mesh registered one.
+            let prim_meta = mesh_prims[hit.instance_custom_data];
+            if prim_meta.x != 4294967295u {
+                let base = prim_meta.y + hit.primitive_index * 3u;
+                let bary = hit.barycentrics;
+                let w0 = 1.0 - bary.x - bary.y;
+                let on = vertex_normals[prim_meta.x + prim_indices[base]].xyz * w0
+                    + vertex_normals[prim_meta.x + prim_indices[base + 1u]].xyz * bary.x
+                    + vertex_normals[prim_meta.x + prim_indices[base + 2u]].xyz * bary.y;
+                let ol = length(on);
+                if ol > 1e-8 {
+                    let wn = (transpose(hit.world_to_object) * (on / ol)).xyz;
+                    let wl = length(wn);
+                    if wl > 1e-8 { hn = wn / wl; }
+                }
+            }
+            if !hit.front_face { hn = -hn; }
             if dot(hn, direction) > 0.0 { hn = -hn; }
             let hp = world_pos + direction * hit.t;
             let origin = hp + hn * 0.025;
@@ -156,11 +188,17 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
             let wo = -direction;
             let sun = normalize(P.sun_direction.xyz);
             let sun_cos = max(dot(hn, sun), 0.0);
-            let shadow = select(1.0, 0.0, occluded(origin, sun, 10000.0));
-            // The environment only lights this hit when the sky is actually
-            // visible from it (no light leaking into closed rooms).
-            let sky_visible = select(1.0, 0.0, occluded(origin, hn, 10000.0));
-            var out_rad = base * (sky(hn) * sky_visible
+            let range = max(P.env_valid.w, 1.0);
+            let shadow = select(1.0, 0.0, occluded(origin, sun, range));
+            // Two cosine-hemisphere visibility rays reduce the single-ray
+            // window leak: a hit sees sky only in the fraction of its
+            // hemisphere that is open.
+            let sky_vis_a = select(1.0, 0.0, occluded(origin, hn, range));
+            let t = normalize(cross(select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(hn.y) > 0.95), hn));
+            let sky_dir_b = normalize(hn + t * 0.7);
+            let sky_vis_b = select(1.0, 0.0, occluded(origin, sky_dir_b, range));
+            let sky_term = 0.5 * (sky_diffuse(hn) * sky_vis_a + sky_diffuse(sky_dir_b) * sky_vis_b);
+            var out_rad = base * (sky_term
                 + P.sun_color.rgb * (sun_cos * shadow / PI)) * reflectance;
             // Sun specular at the secondary hit.
             if sun_cos > 0.0 {

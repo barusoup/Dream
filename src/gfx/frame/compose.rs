@@ -690,6 +690,8 @@ impl Renderer {
         if scene_enabled {
             self.scene_time += f64::from(dt) * f64::from(self.scene_time_scale);
             self.prev_view_projection = curr_view_projection;
+            self.prev_jittered_view_projection = record.jittered_view_projection;
+            self.prev_jitter = record.jp;
             self.history_valid = true;
         } else {
             self.history_valid = false;

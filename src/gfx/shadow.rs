@@ -642,8 +642,8 @@ impl Renderer {
             .normalize_or_zero();
         frame.view_forward = [forward.x, forward.y, forward.z, 0.0];
         // Later phases read these; neutral strengths until they exist.
-        // The shadow filter's noise is animated only under temporal AA, which
-        // integrates it; without that the index stays 0 so penumbrae do not flicker.
+        // The temporal frame index animates geometry LoD dithering under
+        // temporal AA; the shadow filter itself uses fixed per-pixel noise.
         let animated = self.temporal || self.taa_active();
         let noise_frame = if animated {
             (self.frame_id % 65536) as f32
@@ -705,7 +705,7 @@ impl Renderer {
             frame.rt_bias[2] = 1.0;
         }
         let prev = if self.history_valid {
-            self.prev_view_projection
+            self.prev_jittered_view_projection
         } else {
             camera.view_projection()
         };

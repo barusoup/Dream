@@ -779,6 +779,7 @@ pub(crate) mod tests {
                 normals: vec![[0.0, 1.0, 0.0]; 4],
                 uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
                 uvs1: Vec::new(),
+                uvs_lightmap: Vec::new(),
                 tangents: Vec::new(),
                 joints: Vec::new(),
                 weights: Vec::new(),
@@ -1850,6 +1851,7 @@ pub(crate) mod tests {
             tangent: [1.0, 0.0, 0.0, 1.0],
             uv0: [0.0, 0.0],
             uv1: [0.0, 0.0],
+            uv_lightmap: [0.0, 0.0],
         }; 3];
         let rec = triangle_record(
             &v,

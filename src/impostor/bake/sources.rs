@@ -176,6 +176,7 @@ pub(super) fn prepare_sources<'a>(
                     uv0,
                     uv1,
                     tangent: [t3.x, t3.y, t3.z, t[3] * handed],
+                    uv_lightmap: [0.0, 0.0],
                 });
                 mn = mn.min(p);
                 mx = mx.max(p);

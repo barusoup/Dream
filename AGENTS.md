@@ -2,6 +2,32 @@
 
 Rust 2024 Vulkan engine (Vulkan 1.3, ash) targeting Windows (macOS + Metal support is on the `macos-metal` branch; Linux is not supported). Custom renderer: shadow cascades -> scene pass (colour, velocity, surface, depth) -> sky, fog, screen-space AO/GI/reflections -> TAA or FSR 3.1 -> tonemap blit; see `dream::render`. BedFrame (`dream::bedframe`, re-exported as `dream::ui`) is the UI and HUD framework. WGSL shaders are validated at build time by `build.rs` via naga; do not move `.wgsl` files without updating `include_str!` paths.
 
+## Agent pipeline
+
+All tooling in this repository is Rust. Do not add Python, PowerShell or shell
+scripts. Use the `dream_agent` binary for fast checks and visual measurements:
+
+- `cargo run --release --bin dream_agent -- verify` — changed-file loop: reads
+  `git status --porcelain`, runs `rustfmt --check` on changed Rust files, runs
+  `cargo check --all-targets`, and runs targeted `cargo test --lib <module>`,
+  `--bin`, `--example` or `--test` checks derived from changed paths. Logs are
+  written to `target/agent/logs/`; failures print only the last 60 lines.
+  `--json` prints one structured result.
+- `cargo run --release --bin dream_agent -- verify --full` — the complete gate:
+  `cargo fmt --all -- --check`, `cargo check --all-targets`,
+  `cargo test --all-targets`, `cargo test --doc` and `cargo doc --no-deps --lib`.
+- `cargo run --release --bin dream_agent -- frames sequence <frames-dir> --mask sky --json`
+  — measures changed pixels/frame, mean absolute difference, oscillating pixels
+  (`osc >= 2`), luma std and bounding boxes directly from PNG/JPEG frames. Use
+  `frames stats <image>` and `frames diff <a> <b> --out diff.png` for stills and
+  pairs. Optional gates `--max-changed N` and `--max-osc PCT` exit non-zero.
+  Use this instead of ad-hoc image scripts for flicker, UI and render checks.
+- `cargo run --release --bin dream_agent -- help` lists usage.
+
+`zstd-sys` is built without C debug records in dev/test profiles so MSVC
+`cl.exe` D8050 does not block debug tests. Prefer targeted tests while
+iterating; run `verify --full` before finishing.
+
 ## Verify
 
 - `cargo test --all-targets` — lib tests plus `tests/public_api.rs` (public path compatibility).
@@ -47,6 +73,7 @@ the full suite is the final confirmation, not the edit loop.
 - `dream::render` (`src/render/mod.rs`) has the frame order, measured costs, the custom-shader contract and the known limitations. Read it before changing a pass.
 - `RenderSettings::{off, low, medium, high, ultra}` are one-call starting points; `AaMode::Taa` native, `AaMode::Fsr` upscaling.
 - `RenderSettings::path_tracing` (`PathTracingSettings::medium/high/ultra`, off in every preset) supersedes AO/GI/reflections with multi-bounce path-traced indirect light plus a progressive reference mode; see the path-tracing section in `dream::render`. Check with `cargo run --release --bin scene_check -- --only pt` (`pt_vs_rt.png`, `pt_furnace.png`).
+- Baked lightmaps: `Material.lightmap` with `lightmap_strength`/`lightmap_scale` and `Mesh.uvs_lightmap` feed PBR attribute `@location(5) uv_lightmap` and material bindings 11/12 (`t_lightmap`/`s_lightmap`). Map flag bit 5 selects `lighting_eval_baked`, which replaces dynamic diffuse sun, sky and local lights with baked irradiance/pi while keeping direct sun specular, sky reflections and ambient specular. Single-level atlases upload through `map_texture_with_mips(..., Some(1))`.
 - `dream::world::World` is the scene container: models with LODs and impostors, instancing, culling and every pass behind `World::render`. Start from `examples/game.rs` (3D) or `examples/hello.rs` (UI).
 - Scene shaders write three colour outputs: colour, velocity and the surface encoding (`surface_encode`, `lighting.wgsl`). Shadow passes are depth-only: check `ctx.pass()`. Alpha-blended geometry belongs to `ScenePass::Transparent` (after sky and fog; write no velocity or surface). LoD crossfades are opaque: mesh and impostor both draw in the main pass and split pixels with `lod_dither` (`lighting.wgsl`), never by alpha. Call `lighting_begin` before `lighting_eval`.
 - Checks: `cargo run --release --bin scene_check` (per-feature and preset images, CPU references) and `cargo run --release --bin world_check` (culling, LOD and instancing).

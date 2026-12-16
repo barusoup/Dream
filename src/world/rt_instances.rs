@@ -17,7 +17,7 @@ pub(super) fn build(frame: &mut Frame<'_>, renderer: &mut Renderer) {
     // objects, including those outside the camera frustum or occluded in
     // screen space. Keep the mesh LOD chosen above; impostors never enter
     // the TLAS. Only static opaque geometry has a supported BLAS.
-    let render_settings = renderer.render_settings();
+    let render_settings = renderer.render_settings().clone();
     // Path tracing registers instances too, using the ray-tracing
     // registration radius (or its default when ray tracing is not also on).
     let rt_active = render_settings.ray_tracing.filter(|rt| {
@@ -25,12 +25,13 @@ pub(super) fn build(frame: &mut Frame<'_>, renderer: &mut Renderer) {
             || (rt.ambient && (render_settings.ao.is_some() || render_settings.gi.is_some()))
             || rt.shadows.is_some_and(|shadows| shadows.active())
     });
+    let max_distance = render_settings.rt_registration_distance(renderer.local_lights());
     let rt_active = match (rt_active, render_settings.path_tracing) {
         (Some(rt), _) => Some(rt),
         (None, Some(_)) => Some(render_settings.ray_tracing.unwrap_or_default()),
         (None, None) => None,
     };
-    if let Some(rt_settings) = rt_active
+    if rt_active.is_some()
         && let Some(rt_scene) = renderer.ray_tracing_scene_mut()
     {
         if *rt_scene_id != rt_scene.id() {
@@ -42,7 +43,6 @@ pub(super) fn build(frame: &mut Frame<'_>, renderer: &mut Renderer) {
             *rt_scene_id = rt_scene.id();
         }
         rt_scratch.clear();
-        let max_distance = rt_settings.distance.clamp(10.0, 2000.0);
         for &slot_index in active.iter() {
             let Some(inst) = slots[slot_index as usize].instance.as_ref() else {
                 continue;

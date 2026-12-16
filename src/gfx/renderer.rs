@@ -453,6 +453,8 @@ impl Renderer {
             jitter: JitterSequence::default(),
             jitter_override: None,
             prev_view_projection: glam::Mat4::IDENTITY,
+            prev_jittered_view_projection: glam::Mat4::IDENTITY,
+            prev_jitter: [0.0, 0.0],
             history_valid: false,
             temporal,
             show_crosshair: false,

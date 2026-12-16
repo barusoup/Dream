@@ -35,6 +35,8 @@ pub struct Mesh {
     pub uvs: Vec<[f32; 2]>,
     /// Second UV set (`TEXCOORD_1`); empty when the mesh has none.
     pub uvs1: Vec<[f32; 2]>,
+    /// Baked lightmap UV set (atlas coordinates); empty when absent.
+    pub uvs_lightmap: Vec<[f32; 2]>,
     /// Tangent + bitangent sign (`TANGENT`); empty when the file omits them.
     pub tangents: Vec<[f32; 4]>,
     /// Four joint indices per vertex; empty for static meshes.

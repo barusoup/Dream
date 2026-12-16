@@ -71,6 +71,7 @@ struct PbrTextureKey {
     height: u32,
     format: TextureFormat,
     sampler: texture::SamplerDesc,
+    mip_levels: Option<u32>,
 }
 
 /// Weak cache of prepared PBR textures owned by the renderer's materials.
@@ -154,6 +155,29 @@ fn map_texture(
     shared_fallback: Option<&Arc<GpuTexture>>,
     cache: &mut PbrTextureCache,
 ) -> Arc<GpuTexture> {
+    map_texture_with_mips(
+        ctx,
+        label,
+        map,
+        fallback,
+        format,
+        shared_fallback,
+        None,
+        cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_texture_with_mips(
+    ctx: &Arc<GpuContext>,
+    label: &str,
+    map: Option<&crate::model::TextureRef>,
+    fallback: [u8; 4],
+    format: TextureFormat,
+    shared_fallback: Option<&Arc<GpuTexture>>,
+    mip_levels: Option<u32>,
+    cache: &mut PbrTextureCache,
+) -> Arc<GpuTexture> {
     match map {
         Some(reference) => {
             // The file can ask per-axis wrap/filter; the sampler has one
@@ -175,7 +199,7 @@ fn map_texture(
             let options = TextureOptions {
                 format,
                 sampler,
-                mip_levels: None,
+                mip_levels,
             };
             let Some(prepared) = &reference.texture.prepared else {
                 return Arc::new(GpuTexture::from_rgba8(
@@ -193,6 +217,7 @@ fn map_texture(
                 height: reference.texture.height,
                 format,
                 sampler,
+                mip_levels,
             };
             if let Some(texture) = cache.get(key, prepared) {
                 return texture;
@@ -291,6 +316,16 @@ impl PbrMaterialGpu {
                 fallbacks.map(|f| &f.black_srgb),
                 cache,
             ),
+            map_texture_with_mips(
+                ctx,
+                &format!("{name} lightmap"),
+                material.lightmap.as_ref(),
+                [0, 0, 0, 255],
+                TextureFormat::Srgb,
+                fallbacks.map(|f| &f.black_srgb),
+                Some(1),
+                cache,
+            ),
         ];
 
         let maps: [Option<&crate::model::TextureRef>; 5] = [
@@ -304,7 +339,8 @@ impl PbrMaterialGpu {
             | (u32::from(material.occlusion_texture.is_some()) << 1)
             | (u32::from(material.metallic_roughness_texture.is_some()) << 2)
             | (u32::from(material.emissive_texture.is_some()) << 3)
-            | (u32::from(material.base_color_map.is_some()) << 4);
+            | (u32::from(material.base_color_map.is_some()) << 4)
+            | (u32::from(material.lightmap.is_some()) << 5);
         let mut factors = MaterialFactors {
             params: [
                 material.metallic_factor,
@@ -328,6 +364,12 @@ impl PbrMaterialGpu {
                 material.emissive_factor[2],
                 material.emissive_strength,
             ],
+            lightmap: [
+                material.lightmap_strength,
+                material.lightmap_scale,
+                0.0,
+                0.0,
+            ],
             ..Default::default()
         };
         for (index, map) in maps.iter().enumerate() {
@@ -347,10 +389,10 @@ impl PbrMaterialGpu {
                     .descriptor_count(1),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(5),
+                    .descriptor_count(6),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLER)
-                    .descriptor_count(5),
+                    .descriptor_count(6),
             ];
             let pool = unsafe {
                 ctx.device().create_descriptor_pool(
@@ -425,7 +467,7 @@ impl PbrState {
         dsl_joints: vk::DescriptorSetLayout,
         lighting: &crate::lighting::Lighting,
     ) -> Self {
-        // set 2 = material: factors uniform + five image/sampler pairs
+        // set 2 = material: factors uniform + six image/sampler pairs
         let mut bindings = vec![
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -433,7 +475,7 @@ impl PbrState {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
-        for index in 0..5 {
+        for index in 0..6 {
             bindings.push(
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(1 + index * 2)

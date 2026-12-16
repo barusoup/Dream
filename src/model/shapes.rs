@@ -172,6 +172,7 @@ impl Builder {
             normals: self.normals,
             uvs: self.uvs,
             uvs1: Vec::new(),
+            uvs_lightmap: Vec::new(),
             tangents: self.tangents,
             joints: Vec::new(),
             weights: Vec::new(),

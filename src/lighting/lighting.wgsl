@@ -24,7 +24,7 @@ struct LightingFrame {
     shadow_fade: vec4<f32>, // x: fade start (m), y: fade end (m)
     screen: vec4<f32>,      // render width, height, 1/width, 1/height
     features: vec4<f32>,    // x: ao strength, y: gi strength, z: reflection strength, w: frame index
-    prev_view_proj: mat4x4<f32>, // previous unjittered view-projection
+    prev_view_proj: mat4x4<f32>, // previous frame's jittered view-projection
     indirect: vec4<f32>,    // x: multi-bounce AO, y: specular occlusion (1 on), z: env map valid, w: its last mip
     cloud_shadow: vec4<f32>, // x, y: map centre (world xz), z: 1 / extent, w: strength (0 off)
     cloud_layer: vec4<f32>,  // x, y: cloud layer bottom and top (world y)
@@ -124,11 +124,11 @@ const SHADOW_SEARCH_GAP: f32 = 12.0;
 // Limit on the receiver-plane slope, depth per uv: grazing planes stay finite.
 const SHADOW_MAX_SLOPE: f32 = 64.0;
 
-// Interleaved gradient noise, animated per frame so temporal accumulation can
-// integrate the PCF disk.
+// Interleaved gradient noise. A fixed per-pixel rotation keeps the PCF disk
+// and soft-shadow rays stable from frame to frame; temporal AA integrates
+// across pixels without the pattern itself flickering.
 fn shadow_noise() -> f32 {
-    let p = lighting_pixel + vec2<f32>(lighting_frame.features.w * 5.588238,
-        lighting_frame.features.w * 3.14159);
+    let p = lighting_pixel;
     return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
 }
 
@@ -192,11 +192,16 @@ fn lighting_rt_sun_visibility(world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
     let sun_dir = normalize(lighting_env.sun_direction.xyz);
     let origin = lighting_rt_origin(world_pos, n);
     let samples = lighting_rt_samples();
+    // Registered occluders reach the configured sun range; when cascades are
+    // published that range is also the hand-over point. Without cascades the
+    // TLAS registers out to the 2000 m maximum instead.
+    let max_t = select(2000.0, max(lighting_frame.rt_sun.y, 1.0),
+        lighting_frame.shadow.x > 0.5);
     if lighting_frame.rt_sun.x <= 0.0 || samples <= 1u {
         if dot(n, sun_dir) <= 0.0 {
             return 0.0;
         }
-        return lighting_trace_visibility(origin, sun_dir, 10000.0);
+        return lighting_trace_visibility(origin, sun_dir, max_t);
     }
     let phi = shadow_noise() * SHADOW_TAU;
     var sum = 0.0;
@@ -208,7 +213,7 @@ fn lighting_rt_sun_visibility(world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
         if dot(dir, n) <= 0.0 {
             continue;
         }
-        sum += lighting_trace_visibility(origin, dir, 10000.0);
+        sum += lighting_trace_visibility(origin, dir, max_t);
     }
     return sum / f32(samples);
 }
@@ -278,44 +283,47 @@ fn shadow_sample(c: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
             p.xy, layer, p.z);
     }
     let slope = shadow_plane_slope(c, n);
-    let texel = lighting_frame.shadow.y;
+    let texel_uv = lighting_frame.shadow.y; // one shadow texel in uv
     let taps = max(u32(lighting_frame.shadow.w + 0.5), 1u);
     let phi = shadow_noise() * SHADOW_TAU;
     var radius = lighting_frame.shadow2.x; // texels
     if filter_mode == 2u {
-        // Blocker search: a few plain depth reads over the widest penumbra the
+        // Blocker search: plain depth reads over the widest penumbra the
         // light's angular size (softness) can produce in this cascade, each
-        // against the receiver plane at its own offset. No blocker means the
-        // point is fully lit, so skip the filter.
+        // against the receiver plane at its own offset. A miss keeps the
+        // minimum 1-texel filter instead of returning fully lit, so thin
+        // blockers cannot punch holes through the penumbra.
         let dims = vec2<f32>(textureDimensions(lighting_shadow_map));
         let search = clamp(lighting_frame.shadow2.x * SHADOW_SEARCH_GAP
             / max(lighting_frame.cascade_params[c].x, 1e-6), 2.0, 24.0);
+        let search_taps = min(max(taps, 8u), 12u);
         var gap_sum = 0.0;
         var blockers = 0.0;
-        for (var i = 0u; i < 8u; i++) {
-            let o = shadow_vogel(i, 8u, phi) * search; // texels
+        for (var i = 0u; i < search_taps; i++) {
+            let o = shadow_vogel(i, search_taps, phi) * search; // texels
             let coord = clamp(vec2<i32>(floor(p.xy * dims + o)), vec2<i32>(0),
                 vec2<i32>(dims) - vec2<i32>(1));
             let d = textureLoad(lighting_shadow_map, coord, layer, 0);
-            let plane = p.z + dot(slope, o * texel);
+            let plane = p.z + dot(slope, o * texel_uv);
             if d < plane - SHADOW_BLOCKER_EPS {
                 gap_sum += plane - d;
                 blockers += 1.0;
             }
         }
-        if blockers == 0.0 {
-            return 1.0;
+        if blockers > 0.0 {
+            // Penumbra width: mean receiver-blocker gap in metres, times
+            // softness, in texels of this cascade.
+            let gap = gap_sum / blockers;
+            let penumbra = lighting_frame.shadow2.x * gap * lighting_frame.cascade_params[c].y
+                / max(lighting_frame.cascade_params[c].x, 1e-6);
+            radius = clamp(penumbra, 1.0, 32.0);
+        } else {
+            radius = 1.0;
         }
-        // Penumbra width: mean receiver-blocker gap in metres, times softness,
-        // in texels of this cascade.
-        let gap = gap_sum / blockers;
-        let penumbra = lighting_frame.shadow2.x * gap * lighting_frame.cascade_params[c].y
-            / max(lighting_frame.cascade_params[c].x, 1e-6);
-        radius = clamp(penumbra, 1.0, 32.0);
     }
     var sum = 0.0;
     for (var i = 0u; i < taps; i++) {
-        let o = shadow_vogel(i, taps, phi) * radius * texel;
+        let o = shadow_vogel(i, taps, phi) * radius * texel_uv;
         sum += textureSampleCompareLevel(lighting_shadow_map, lighting_shadow_sampler,
             p.xy + o, layer, p.z + dot(slope, o));
     }
@@ -512,7 +520,9 @@ fn lighting_gather(tex: texture_2d<f32>, rp: Reprojection, fallback: vec4<f32>) 
     let size_u = textureDimensions(tex);
     let depth_u = textureDimensions(lighting_feedback_depth);
     let ratio = vec2<f32>(depth_u) / vec2<f32>(size_u);
-    let p = rp.uv * vec2<f32>(size_u) - vec2<f32>(0.5);
+    // Chain texels sample the top-left full-resolution texel of their
+    // footprint, so their sample grid starts `0.5 / ratio` texels in.
+    let p = rp.uv * vec2<f32>(size_u) - vec2<f32>(0.5) / ratio;
     let base = floor(p);
     let f = p - base;
     let max_px = vec2<i32>(size_u) - vec2<i32>(1);
@@ -774,6 +784,26 @@ fn lighting_eval(
     world_pos: vec3<f32>,
     ao: f32,
 ) -> vec3<f32> {
+    return lighting_eval_baked(albedo, metallic, roughness, n, v, world_pos, ao,
+        vec3<f32>(0.0), 0.0);
+}
+
+// Same as lighting_eval, with an optional baked diffuse lightmap. When
+// `baked_weight > 0`, baked irradiance/pi replaces dynamic diffuse sun, sky
+// and local lights; direct sun specular, sky reflections and ambient specular
+// stay dynamic. `baked` already includes the lightmap strength.
+fn lighting_eval_baked(
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    world_pos: vec3<f32>,
+    ao: f32,
+    baked: vec3<f32>,
+    baked_weight: f32,
+) -> vec3<f32> {
+    let use_baked = baked_weight > 0.0;
     let rough = clamp(roughness, 0.02, 1.0);
     let metal = clamp(metallic, 0.0, 1.0);
     let f0 = mix(vec3<f32>(0.04, 0.04, 0.04), albedo, metal);
@@ -781,6 +811,14 @@ fn lighting_eval(
     let nov = clamp(dot(n, v), 1e-4, 1.0);
     let nol = clamp(dot(n, l), 0.0, 1.0);
 
+    // Sun visibility comes from the cascades (or RT shadows below). It must
+    // not double as a sky-visibility proxy: a sun-shadowed wall or roof still
+    // sees the open sky, and AO/GI/RT/PT provide the actual sky occlusion.
+    let shadows_on = lighting_frame.shadow.x > 0.5;
+    var cascade_vis = 1.0;
+    if shadows_on {
+        cascade_vis = shadow_visibility(world_pos, n);
+    }
     var color = vec3<f32>(0.0);
     if nol > 0.0 {
         // Half vector and its dot products are only needed for the sun term.
@@ -789,13 +827,13 @@ fn lighting_eval(
         let f = f_schlick(f0, clamp(dot(h, v), 0.0, 1.0));
         let spec = d_ggx(noh, rough) * g_smith(nov, nol, rough) * f;
         let diffuse = albedo * (vec3<f32>(1.0) - f) * (1.0 - metal) / PI;
-        var sun_vis = shadow_visibility(world_pos, n);
+        var sun_vis = cascade_vis;
         if lighting_frame.rt_shadow.x > 0.5 {
             let maxd = lighting_frame.rt_sun.y;
-            if lighting_frame.shadow.x > 0.5 && lighting_frame.rt_sun.w < 0.5 {
-                // Cascades exist and RT falls back to them: blend RT close in,
-                // cascades at the far end; skip the rays entirely once the
-                // blend weight is zero.
+            if lighting_frame.shadow.x > 0.5 {
+                // Cascades are published (even when rendered only for fog or
+                // god rays): blend RT close in, cascades at the far end; skip
+                // the rays entirely once the blend weight is zero.
                 let cam_dist = distance(world_pos, lighting_env.cam_pos.xyz);
                 let w = 1.0 - smoothstep(maxd * 0.9, maxd, cam_dist);
                 if w > 0.0 {
@@ -811,9 +849,12 @@ fn lighting_eval(
         }
         let sun_visibility = mix(1.0, sun_vis, lighting_frame.shadow2.z)
             * lighting_cloud_visibility(world_pos);
-        color += (diffuse + spec) * lighting_env.sun_color.rgb * nol * sun_visibility;
+        let sun_diffuse = select(diffuse, vec3<f32>(0.0), use_baked);
+        color += (sun_diffuse + spec) * lighting_env.sun_color.rgb * nol * sun_visibility;
     }
-    color += lighting_local_lights(albedo, metal, rough, f0, n, v, world_pos);
+    if !use_baked {
+        color += lighting_local_lights(albedo, metal, rough, f0, n, v, world_pos);
+    }
 
     // Ambient: irradiance approximated by the sky gradient at the normal;
     // specular by a roughness-blurred lookup of the reflection direction.
@@ -839,9 +880,14 @@ fn lighting_eval(
         visibility = pow(clamp(feedback.a, 0.0, 1.0), lighting_frame.features.x);
     }
     let occlusion = ao * visibility;
-    var occlusion_rgb = vec3<f32>(occlusion);
+    // Sky ambient is occluded only by AO/GI/RT/PT. Sun shadow maps say
+    // nothing about whether a point sees the sky: a wall in shadow still sees
+    // the whole sky, and a roofed interior is handled by AO/GI/PT instead of
+    // an arbitrary 12% floor.
+    let sky_occlusion = occlusion;
+    var occlusion_rgb = vec3<f32>(sky_occlusion);
     if lighting_frame.indirect.x > 0.5 {
-        occlusion_rgb = multi_bounce_ao(occlusion, albedo);
+        occlusion_rgb = multi_bounce_ao(sky_occlusion, albedo);
     }
     // The sky environment map (when valid) gives the specular lookup a sharp
     // mirror and a blurred diffuse-like lobe. The sun-driven colours are irradiance,
@@ -862,11 +908,20 @@ fn lighting_eval(
     if lighting_frame.rt_bias.z > 0.5 {
         ambient_diffuse = feedback.rgb * lighting_frame.features.y * albedo * (1.0 - metal);
     }
+    if use_baked {
+        ambient_diffuse = baked * baked_weight * albedo * (1.0 - metal);
+    }
     let ab = env_brdf(rough, nov);
     // Traced reflections (previous frame) replace the sky fallback, and its
     // specular occlusion, where their confidence is high. Zero strength leaves
     // the sky term unchanged; full confidence skips sky env lookup entirely.
-    let traced_k = clamp(traced.a * lighting_frame.features.z, 0.0, 1.0);
+    var traced_k = clamp(traced.a * lighting_frame.features.z, 0.0, 1.0);
+    // Real-time path tracing's specular deposit is the full specular estimate;
+    // never fall back to the unoccluded analytic sky when its feedback is
+    // missing (first frame, disocclusion), or dark interiors light up.
+    if lighting_frame.rt_bias.z > 0.5 {
+        traced_k = 1.0;
+    }
     var spec_light = traced.rgb;
     if traced_k < 0.999 {
         let reflect_dir = reflect(-v, n);
@@ -879,9 +934,9 @@ fn lighting_eval(
             ambient_spec = mix(sky_radiance(reflect_dir), sky_average(),
                 rough * rough * 0.8);
         }
-        var spec_occlusion = occlusion;
+        var spec_occlusion = sky_occlusion;
         if lighting_frame.indirect.y > 0.5 {
-            spec_occlusion = clamp(pow(nov + occlusion, exp2(-16.0 * rough - 1.0)) - 1.0 + occlusion,
+            spec_occlusion = clamp(pow(nov + sky_occlusion, exp2(-16.0 * rough - 1.0)) - 1.0 + sky_occlusion,
                 0.0, 1.0);
         }
         spec_light = mix(ambient_spec * spec_occlusion, traced.rgb, traced_k);

@@ -35,3 +35,11 @@ zstd = { version = "0.13", default-features = false }
 
 [build-dependencies]
 naga = { version = "27.0.3", default-features = false, features = ["wgsl-in", "spv-out"] }
+
+# zstd-sys debug C objects trigger MSVC cl.exe D8050 on this toolchain; build
+# its C code without debug records so debug tests and checks work.
+[profile.dev.package.zstd-sys]
+debug = false
+
+[profile.test.package.zstd-sys]
+debug = false

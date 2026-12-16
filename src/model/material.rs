@@ -92,6 +92,14 @@ pub struct Material {
     pub alpha_mode: AlphaMode,
     /// Cutoff used when `alpha_mode` is `Mask`.
     pub alpha_cutoff: f32,
+    /// Baked diffuse lightmap (irradiance/pi), sampled with the mesh's
+    /// lightmap UV set. When present, baked diffuse replaces dynamic diffuse
+    /// sun, sky and local light for this material; specular stays dynamic.
+    pub lightmap: Option<TextureRef>,
+    /// Runtime diffuse multiplier for [`Material::lightmap`].
+    pub lightmap_strength: f32,
+    /// Decode scale of [`Material::lightmap`] (sampled value is multiplied by it).
+    pub lightmap_scale: f32,
     /// Material extensions present that this engine cannot represent.
     pub unsupported: Vec<String>,
 }
@@ -136,6 +144,9 @@ impl Default for Material {
             roughness_factor: 1.0,
             alpha_mode: AlphaMode::Opaque,
             alpha_cutoff: 0.5,
+            lightmap: None,
+            lightmap_strength: 1.0,
+            lightmap_scale: 1.0,
             unsupported: Vec::new(),
         }
     }

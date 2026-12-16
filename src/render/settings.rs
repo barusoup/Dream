@@ -281,7 +281,10 @@ pub struct RayTracingSettings {
     /// AO and GI rays query the scene. Default `true`.
     pub ambient: bool,
     /// Radius in metres around the camera within which live instances are
-    /// placed in the ray-traced scene. Clamped to `10..=2000`. Default `150.0`.
+    /// placed in the ray-traced scene. Active ray distances (reflections,
+    /// ambient, sun shadows, path tracing) extend the effective radius when
+    /// larger, so rays do not escape past registered geometry. Clamped to
+    /// `10..=2000`. Default `150.0`.
     pub distance: f32,
     /// Longest reflection ray, in metres, clamped to `1..=2000`. Default `150.0`.
     pub reflection_distance: f32,
@@ -337,8 +340,9 @@ impl RayTracingSettings {
 /// [`crate::world::World`] or [`crate::gfx::Renderer::ray_tracing_scene_mut`]);
 /// elsewhere the cascaded sun shadows and unshadowed local lights run
 /// unchanged. Registered geometry is traced opaque, so alpha masks cast as
-/// solid triangles. Occluders are limited to the
-/// [`RayTracingSettings::distance`] registration radius.
+/// solid triangles. Occluders are registered out to at least
+/// [`RayTracingSettings::distance`], extended to [`Self::sun_max_distance`]
+/// for sun shadows and the largest shadow-casting local light range.
 ///
 /// Build from a preset ([`Self::low`], [`Self::medium`], [`Self::high`]) or
 /// [`Default::default`] (medium), and assign the fields you change. The
@@ -381,9 +385,8 @@ pub struct RtShadowSettings {
     pub distance_bias: f32,
     /// Rays per light per pixel for soft shadows, `1..=4`: the sun uses its
     /// angular radius, a local light uses its source radius. The per-pixel
-    /// pattern rotates with the frame index, which temporal AA integrates
-    /// (the same arrangement as the cascade filter noise); without temporal
-    /// accumulation the samples are still averaged within the pixel.
+    /// pattern is fixed, and temporal AA integrates it across frames; without
+    /// temporal accumulation the samples are still averaged within the pixel.
     /// Default `1`.
     pub soft_samples: u32,
     /// When ray-traced sun shadows are on and nothing else needs the cascade
@@ -513,8 +516,10 @@ pub enum PathTracingMode {
 /// It takes effect only on devices that support ray tracing and only while
 /// the scene has registered instances (see [`crate::world::World`] or
 /// [`crate::gfx::Renderer::ray_tracing_scene_mut`]); the registration radius
-/// is [`RayTracingSettings::distance`] when ray tracing is also configured,
-/// or its default when it is not. Secondary hits shade from the material
+/// is at least [`RayTracingSettings::distance`] when ray tracing is also
+/// configured, or its default when it is not, and is extended to
+/// [`Self::max_ray_distance`] so paths do not escape past registered geometry.
+/// Secondary hits shade from the material
 /// factors stored at registration (base colour, roughness, metallic,
 /// emissive), with interpolated vertex normals where the mesh registered
 /// them and flat triangle normals otherwise; textures and normal maps are
@@ -1205,6 +1210,47 @@ impl Default for ShadowSettings {
 }
 
 impl RenderSettings {
+    /// Radius in metres around the camera that the ray-tracing TLAS must
+    /// cover for this frame: the configured distance, extended to every
+    /// active ray reach (reflections, ambient, sun and local shadows, path
+    /// tracing) and to the 2000 m maximum when ray-traced sun shadows run
+    /// without published cascades.
+    pub(crate) fn rt_registration_distance(
+        &self,
+        local_lights: &[crate::lighting::LocalLight],
+    ) -> f32 {
+        let rt = self.ray_tracing.unwrap_or_default();
+        let mut max_distance = rt.distance.clamp(10.0, 2000.0);
+        if rt.reflections && self.reflections.is_some() {
+            max_distance = max_distance.max(rt.reflection_distance.clamp(1.0, 2000.0));
+        }
+        if rt.ambient && (self.ao.is_some() || self.gi.is_some()) {
+            max_distance = max_distance.max(rt.ambient_distance.clamp(0.5, 500.0));
+        }
+        if let Some(shadows) = rt.shadows.filter(|s| s.active()) {
+            if shadows.sun {
+                max_distance = max_distance.max(shadows.sun_max_distance.clamp(1.0, 2000.0));
+                let no_cascades = self.shadows.is_none()
+                    || (shadows.skip_cascades && self.fog.is_none() && self.god_rays.is_none());
+                if no_cascades {
+                    max_distance = max_distance.max(2000.0);
+                }
+            }
+            if shadows.local_lights {
+                let max_range = local_lights
+                    .iter()
+                    .filter(|light| light.shadows)
+                    .map(|light| light.range.clamp(0.05, 1000.0))
+                    .fold(0.0f32, f32::max);
+                max_distance = max_distance.max(max_range);
+            }
+        }
+        if let Some(pt) = self.path_tracing {
+            max_distance = max_distance.max(pt.max_ray_distance.clamp(1.0, 2000.0));
+        }
+        max_distance.clamp(10.0, 2000.0)
+    }
+
     /// Copy with every nested value clamped to its documented range.
     pub(crate) fn sanitised(&self) -> Self {
         Self {

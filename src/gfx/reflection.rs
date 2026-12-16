@@ -37,7 +37,7 @@ const TEMPORAL_WEIGHT: f32 = 0.1;
 const TEMPORAL_DEPTH_TOLERANCE: f32 = 0.05;
 
 /// CPU mirror of `ReflectionParams` in the three `reflection_*.wgsl` files
-/// (352 bytes). Every block is a `vec4` or `mat4`, so there is no padding.
+/// (368 bytes). Every block is a `vec4` or `mat4`, so there is no padding.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct ReflectionParams {
@@ -57,7 +57,8 @@ pub(crate) struct ReflectionParams {
     pub surface: [f32; 4],
     /// x: frame index mod 64 (0 unless noise animates), y: history reset, z/w: unused.
     pub frame: [f32; 4],
-    /// x: current weight, y: relative depth tolerance, z/w: unused.
+    /// x: current weight, y: relative depth tolerance, z/w: current minus
+    /// previous jitter, in render texels.
     pub temporal: [f32; 4],
     /// World-from-view transform, used by the hardware ray-query path.
     pub world_from_view: [[f32; 4]; 4],
@@ -67,6 +68,8 @@ pub(crate) struct ReflectionParams {
     pub sky_horizon: [f32; 4],
     pub sky_ground: [f32; 4],
     pub env_valid: [f32; 4],
+    /// xy: this frame's camera jitter in render texels; zw unused.
+    pub jitter: [f32; 4],
 }
 
 /// Everything the camera and settings contribute to one frame's reflections.
@@ -83,6 +86,10 @@ pub(crate) struct ReflectionFrameSetup {
     pub animated: bool,
     pub frame: u32,
     pub reset: bool,
+    /// This frame's jitter minus the previous frame's, in render texels.
+    pub jitter_delta: [f32; 2],
+    /// This frame's camera jitter in render texels.
+    pub jitter: [f32; 2],
     pub env: crate::lighting::LightingEnv,
     pub env_valid: bool,
 }
@@ -124,8 +131,8 @@ impl ReflectionParams {
                     0.0
                 },
                 if setup.reset { 1.0 } else { 0.0 },
-                0.0,
-                0.0,
+                setup.jitter_delta[0],
+                setup.jitter_delta[1],
             ],
             temporal: [TEMPORAL_WEIGHT, TEMPORAL_DEPTH_TOLERANCE, 0.0, 0.0],
             world_from_view: setup.view.inverse().to_cols_array_2d(),
@@ -135,6 +142,7 @@ impl ReflectionParams {
             sky_horizon: setup.env.sky_horizon,
             sky_ground: setup.env.sky_ground,
             env_valid: [if setup.env_valid { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            jitter: [setup.jitter[0], setup.jitter[1], 0.0, 0.0],
         }
     }
 }
@@ -318,6 +326,9 @@ impl Reflection {
                     BindKind::Sampled,
                     BindKind::Sampler,
                     BindKind::StorageBuffer,
+                    BindKind::StorageBuffer,
+                    BindKind::StorageBuffer,
+                    BindKind::StorageBuffer,
                 ];
                 self.rt_trace = Some(PostPass::new(
                     &self.ctx,
@@ -338,6 +349,9 @@ impl Reflection {
             trace.bind_sampled(slot, 7, rt.env_view);
             trace.bind_sampler(slot, 8, rt.env_sampler);
             trace.bind_storage_buffer(slot, 9, inputs.lights.unwrap_or(&self.dummy_lights));
+            trace.bind_storage_buffer(slot, 10, rt.normals);
+            trace.bind_storage_buffer(slot, 11, rt.prim_indices);
+            trace.bind_storage_buffer(slot, 12, rt.mesh_prims);
             trace.dispatch(cmd, slot, ww, wh);
         } else {
             self.trace.bind_uniform(slot, 0, block, size);
@@ -461,7 +475,7 @@ mod tests {
     #[test]
     fn reflection_params_block_matches_wgsl_layout() {
         // Mirrors `ReflectionParams` in the three reflection_*.wgsl files.
-        assert_eq!(std::mem::size_of::<ReflectionParams>(), 352);
+        assert_eq!(std::mem::size_of::<ReflectionParams>(), 368);
         assert_eq!(std::mem::offset_of!(ReflectionParams, depth), 32);
         assert_eq!(std::mem::offset_of!(ReflectionParams, proj), 48);
         assert_eq!(std::mem::offset_of!(ReflectionParams, view_from_world), 64);
@@ -469,6 +483,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ReflectionParams, surface), 144);
         assert_eq!(std::mem::offset_of!(ReflectionParams, frame), 160);
         assert_eq!(std::mem::offset_of!(ReflectionParams, temporal), 176);
+        assert_eq!(std::mem::offset_of!(ReflectionParams, jitter), 352);
     }
 
     fn setup(settings: ReflectionSettings, animated: bool) -> ReflectionFrameSetup {
@@ -483,6 +498,8 @@ mod tests {
             animated,
             frame: 65 + 3,
             reset: false,
+            jitter_delta: [0.0, 0.0],
+            jitter: [0.0, 0.0],
             env: crate::lighting::LightingEnv::default(),
             env_valid: false,
         }

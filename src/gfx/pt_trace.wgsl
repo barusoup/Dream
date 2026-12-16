@@ -24,7 +24,7 @@ struct PtParams {
     sun_direction: vec4<f32>, sun_color: vec4<f32>, sky_zenith: vec4<f32>,
     sky_horizon: vec4<f32>, sky_ground: vec4<f32>, env_valid: vec4<f32>,
     trace: vec4<f32>, opt: vec4<f32>, denoise: vec4<f32>, misc: vec4<f32>,
-    cam_pos: vec4<f32>, sky_extra: vec4<f32>,
+    cam_pos: vec4<f32>, sky_extra: vec4<f32>, jitter: vec4<f32>,
 };
 struct RtMaterial { base: vec4<f32>, emissive: vec4<f32>, params: vec4<f32> };
 struct LightRecord {
@@ -277,7 +277,7 @@ fn nee(hit_pos: vec3<f32>, n: vec3<f32>, wo: vec3<f32>, base: vec3<f32>, rough: 
     let origin = hit_pos + n * 0.03;
     let sun_dir = normalize(P.sun_direction.xyz);
     if dot(n, sun_dir) > 0.0 {
-        let vis = visibility(origin, sun_dir, 10000.0);
+        let vis = visibility(origin, sun_dir, max(P.env_valid.w, 1.0));
         sum += brdf_cos(base, rough, metal, n, wo, sun_dir) * P.sun_color.rgb * vis;
     }
     let count = u32(P.misc.x + 0.5);
@@ -418,9 +418,11 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     if any(q >= vec2<i32>(P.size.xy)) {
         return;
     }
-    let pixel = clamp(vec2<i32>((vec2<f32>(gid.xy) + vec2<f32>(0.5)) * P.full.xy / P.size.xy), vec2<i32>(0), vec2<i32>(P.full.xy) - vec2<i32>(1));
+    // Top-left full-resolution texel of this working texel, matching the
+    // indirect and reflection chains' sample-location convention.
+    let pixel = clamp(vec2<i32>(vec2<f32>(gid.xy) * P.full.xy / P.size.xy), vec2<i32>(0), vec2<i32>(P.full.xy) - vec2<i32>(1));
     let depth_size = vec2<i32>(textureDimensions(linear_depth));
-    let dp = clamp(vec2<i32>((vec2<f32>(gid.xy) + vec2<f32>(0.5)) * P.depth.xy / P.size.xy), vec2<i32>(0), depth_size - vec2<i32>(1));
+    let dp = clamp(vec2<i32>(vec2<f32>(gid.xy) * P.depth.xy / P.size.xy), vec2<i32>(0), depth_size - vec2<i32>(1));
     let d = textureLoad(linear_depth, dp, 0).r;
     let surf = textureLoad(surface_tex, pixel, 0);
     if d >= SKY_DEPTH || surf.a <= 0.1 {
@@ -428,7 +430,7 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(specular_out, q, vec4<f32>(0.0));
         return;
     }
-    let ndc = (vec2<f32>(pixel) + vec2<f32>(0.5)) / P.full.xy * 2.0 - vec2<f32>(1.0);
+    let ndc = (vec2<f32>(pixel) + vec2<f32>(0.5) + P.jitter.xy) / P.full.xy * 2.0 - vec2<f32>(1.0);
     let view_pos = vec3<f32>(ndc.x * P.proj.z * P.proj.w * d, ndc.y * P.proj.z * d, -d);
     let world_pos = (P.world_from_view * vec4<f32>(view_pos, 1.0)).xyz;
     let n = decode_normal(surf);

@@ -68,6 +68,9 @@ pub(super) struct FrameRecord {
     pub(super) dt: f32,
     pub(super) reset: bool,
     pub(super) curr_view_projection: glam::Mat4,
+    /// The jittered view-projection the scene pass rendered with; the next
+    /// frame's feedback reprojection must use it to land on the same sample.
+    pub(super) jittered_view_projection: glam::Mat4,
     pub(super) mark: Instant,
     pub(super) occlusion_data: Option<Arc<crate::cull::OcclusionBuffer>>,
     pub(super) occlusion_meta: Option<(u64, crate::cull::OcclusionMeta)>,

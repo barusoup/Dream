@@ -46,11 +46,14 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let full_max = vec2<i32>(P.full.xy) - vec2<i32>(1);
-    let uv = (vec2<f32>(q) + vec2<f32>(0.5)) * P.size.zw;
-    // The full-resolution texel at the working texel's centre.
-    let fq = clamp(vec2<i32>(floor(uv * P.full.xy)), vec2<i32>(0), full_max);
+    // The full-resolution texel at the working texel's top-left; the trace
+    // reconstructs that texel's centre, so the history UV must use it too.
+    let fq = clamp(vec2<i32>(vec2<f32>(q) * P.full.xy * P.size.zw), vec2<i32>(0), full_max);
+    let uv = (vec2<f32>(fq) + vec2<f32>(0.5)) * P.full.zw;
     let vel = textureLoad(velocity, fq, 0).xy;
-    let prev_uv = uv + vel;
+    // The history is stored at jittered sample positions, so the reprojection
+    // also carries the current-minus-previous jitter offset.
+    let prev_uv = uv + vel + P.temporal.zw * P.full.zw;
 
     // Weight of the current frame: 1 starts a fresh history.
     var weight = 1.0;
@@ -58,9 +61,11 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pq = clamp(vec2<i32>(floor(prev_uv * depth_size)), vec2<i32>(0), dmax);
         let dp = textureLoad(depth_prev, pq, 0).r;
         if dp < SKY_DEPTH * 0.5 && abs(dp - dc) <= P.temporal.y * dc + 0.02 {
-            weight = P.temporal.x;
-            // Fast screen motion: weight the fresh frame more so trails stay short.
+            // Static pixels keep a longer history; moving ones take the new
+            // frame sooner so trails stay short.
             let motion_texels = length(vel * P.size.xy);
+            let static_weight = P.temporal.x * 0.5;
+            weight = mix(static_weight, P.temporal.x, smoothstep(0.0, 1.0, motion_texels));
             weight = max(weight, clamp(motion_texels * 0.0625, 0.0, 0.6));
         }
     }
@@ -88,7 +93,7 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let centre = 0.5 * (mn + mx);
-    let half_range = max(0.5 * (mx - mn) * 1.25, vec4<f32>(0.02, 0.02, 0.02, 0.03));
+    let half_range = max(0.5 * (mx - mn) * 2.0, vec4<f32>(0.04, 0.04, 0.04, 0.05));
     let hist = clamp(textureSampleLevel(history, history_sampler, prev_uv, 0.0), centre - half_range, centre + half_range);
     let out = mix(hist, cur, weight);
     textureStore(out_tex, q, out);

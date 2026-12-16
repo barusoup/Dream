@@ -454,6 +454,8 @@ pub struct Renderer {
     /// When set, used instead of the jitter sequence for test captures.
     jitter_override: Option<[f32; 2]>,
     prev_view_projection: glam::Mat4,
+    prev_jittered_view_projection: glam::Mat4,
+    prev_jitter: [f32; 2],
     history_valid: bool,
     temporal: bool,
     /// Draw the centred plus crosshair in the present pass. Off by default.

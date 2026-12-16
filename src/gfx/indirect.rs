@@ -59,7 +59,7 @@ const TEMPORAL_WEIGHT: f32 = 0.1;
 /// Relative depth difference beyond which reprojected history is rejected.
 const TEMPORAL_DEPTH_TOLERANCE: f32 = 0.05;
 
-/// CPU mirror of `IndirectParams` in the three `indirect_*.wgsl` files (336 bytes).
+/// CPU mirror of `IndirectParams` in the three `indirect_*.wgsl` files (352 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct IndirectParams {
@@ -77,7 +77,8 @@ pub(crate) struct IndirectParams {
     pub gi: [f32; 4],
     /// x: frame index, y: history reset, z/w: depth texels per working texel.
     pub march: [f32; 4],
-    /// x: weight of this frame, y: relative depth tolerance, z/w: unused.
+    /// x: weight of this frame, y: relative depth tolerance, z/w: current
+    /// minus previous jitter, in render texels.
     pub temporal: [f32; 4],
     pub world_from_view: [[f32; 4]; 4],
     pub sun_direction: [f32; 4],
@@ -86,6 +87,8 @@ pub(crate) struct IndirectParams {
     pub sky_horizon: [f32; 4],
     pub sky_ground: [f32; 4],
     pub env_valid: [f32; 4],
+    /// xy: this frame's camera jitter in render texels; zw unused.
+    pub jitter: [f32; 4],
 }
 
 /// Everything the camera and settings contribute to one frame's chain.
@@ -101,6 +104,10 @@ pub(crate) struct IndirectFrameSetup<'a> {
     pub quality: IndirectQuality,
     pub frame: u32,
     pub reset: bool,
+    /// This frame's jitter minus the previous frame's, in render texels.
+    pub jitter_delta: [f32; 2],
+    /// This frame's camera jitter in render texels.
+    pub jitter: [f32; 2],
     pub env: crate::lighting::LightingEnv,
     pub env_valid: bool,
 }
@@ -143,7 +150,12 @@ impl IndirectParams {
                 dw / ww,
                 dh / wh,
             ],
-            temporal: [TEMPORAL_WEIGHT, TEMPORAL_DEPTH_TOLERANCE, 0.0, 0.0],
+            temporal: [
+                TEMPORAL_WEIGHT,
+                TEMPORAL_DEPTH_TOLERANCE,
+                setup.jitter_delta[0],
+                setup.jitter_delta[1],
+            ],
             world_from_view: setup.view.inverse().to_cols_array_2d(),
             sun_direction: setup.env.sun_direction,
             sun_color: setup.env.sun_color,
@@ -151,6 +163,7 @@ impl IndirectParams {
             sky_horizon: setup.env.sky_horizon,
             sky_ground: setup.env.sky_ground,
             env_valid: [if setup.env_valid { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            jitter: [setup.jitter[0], setup.jitter[1], 0.0, 0.0],
         }
     }
 }
@@ -346,6 +359,9 @@ impl Indirect {
                     BindKind::Sampled,
                     BindKind::Sampler,
                     BindKind::StorageBuffer,
+                    BindKind::StorageBuffer,
+                    BindKind::StorageBuffer,
+                    BindKind::StorageBuffer,
                 ];
                 self.rt_horizon = Some(PostPass::new(
                     &self.ctx,
@@ -365,6 +381,9 @@ impl Indirect {
             pass.bind_sampled(slot, 6, rt.env_view);
             pass.bind_sampler(slot, 7, rt.env_sampler);
             pass.bind_storage_buffer(slot, 8, inputs.lights.unwrap_or(&self.dummy_lights));
+            pass.bind_storage_buffer(slot, 9, rt.normals);
+            pass.bind_storage_buffer(slot, 10, rt.prim_indices);
+            pass.bind_storage_buffer(slot, 11, rt.mesh_prims);
             pass.dispatch(cmd, slot, ww, wh);
         } else {
             self.horizon.bind_uniform(slot, 0, block, size);
@@ -500,7 +519,7 @@ mod tests {
     fn indirect_params_block_matches_wgsl_layout() {
         // The original indirect WGSL passes read the 176-byte prefix; the RT
         // pass appends world-space and environment data after that prefix.
-        assert_eq!(std::mem::size_of::<IndirectParams>(), 336);
+        assert_eq!(std::mem::size_of::<IndirectParams>(), 352);
         assert_eq!(std::mem::offset_of!(IndirectParams, full), 16);
         assert_eq!(std::mem::offset_of!(IndirectParams, proj), 32);
         assert_eq!(std::mem::offset_of!(IndirectParams, view_from_world), 48);
@@ -508,6 +527,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(IndirectParams, gi), 128);
         assert_eq!(std::mem::offset_of!(IndirectParams, march), 144);
         assert_eq!(std::mem::offset_of!(IndirectParams, temporal), 160);
+        assert_eq!(std::mem::offset_of!(IndirectParams, jitter), 336);
     }
 
     #[test]
@@ -605,6 +625,8 @@ mod tests {
             quality: IndirectQuality::low(),
             frame: 70000,
             reset: true,
+            jitter_delta: [0.0, 0.0],
+            jitter: [0.0, 0.0],
             env: crate::lighting::LightingEnv::default(),
             env_valid: false,
         };

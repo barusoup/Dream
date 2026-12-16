@@ -749,6 +749,7 @@ fn read_mesh(
         normals,
         uvs,
         uvs1,
+        uvs_lightmap: Vec::new(),
         tangents,
         joints,
         weights,
@@ -864,6 +865,9 @@ fn read_material(source: &MMaterial, textures: &[DecodedTexture]) -> Result<Mate
             other => return Err(format!("d3m: unknown alpha mode '{other}'")),
         },
         alpha_cutoff: source.alpha_cutoff,
+        lightmap: None,
+        lightmap_strength: 1.0,
+        lightmap_scale: 1.0,
         unsupported: source.unsupported.clone(),
     })
 }

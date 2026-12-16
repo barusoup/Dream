@@ -12,7 +12,7 @@ struct PtParams {
     sun_direction: vec4<f32>, sun_color: vec4<f32>, sky_zenith: vec4<f32>,
     sky_horizon: vec4<f32>, sky_ground: vec4<f32>, env_valid: vec4<f32>,
     trace: vec4<f32>, opt: vec4<f32>, denoise: vec4<f32>, misc: vec4<f32>,
-    cam_pos: vec4<f32>,
+    cam_pos: vec4<f32>, sky_extra: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> P: PtParams;
 @group(0) @binding(1) var diffuse_cur: texture_2d<f32>;
@@ -34,7 +34,9 @@ fn depth_load_full(q: vec2<i32>) -> f32 {
 }
 fn depth_at(tex: texture_2d<f32>, q: vec2<i32>) -> f32 {
     let dims = vec2<i32>(textureDimensions(tex));
-    let dq = clamp(vec2<i32>((vec2<f32>(q) + vec2<f32>(0.5)) * P.depth.xy / P.size.xy), vec2<i32>(0), dims - vec2<i32>(1));
+    // The trace reads the top-left full-resolution texel of the working
+    // texel's footprint, so the depth lookup uses the same texel.
+    let dq = clamp(vec2<i32>(vec2<f32>(q) * P.depth.xy / P.size.xy), vec2<i32>(0), dims - vec2<i32>(1));
     return textureLoad(tex, dq, 0).r;
 }
 // Motion vector of the render texel in this working texel's footprint whose
@@ -119,8 +121,14 @@ fn accumulate_pt(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let vel = nearest_velocity(q, dc);
-    let uv = (vec2<f32>(q) + vec2<f32>(0.5)) * P.size.zw;
-    let prev_uv = uv + vel;
+    let full_max = vec2<i32>(P.full.xy) - vec2<i32>(1);
+    // The full-resolution texel at the working texel's top-left; the trace
+    // reconstructs that texel's centre, so the history UV must use it too.
+    let fq = clamp(vec2<i32>(vec2<f32>(q) * P.full.xy / P.size.xy), vec2<i32>(0), full_max);
+    let uv = (vec2<f32>(fq) + vec2<f32>(0.5)) * P.full.zw;
+    // The history is stored at jittered sample positions, so the reprojection
+    // also carries the current-minus-previous jitter offset.
+    let prev_uv = uv + vel + P.sky_extra.zw * P.full.zw;
     let speed = length(vel * P.size.xy);
     var weight = 1.0;
     if P.denoise.y < 0.5 && all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv <= vec2<f32>(1.0)) {
@@ -129,7 +137,8 @@ fn accumulate_pt(@builtin(global_invocation_id) gid: vec3<u32>) {
         if dp < SKY_DEPTH * 0.5 && abs(dp - dc) <= DEPTH_TOLERANCE * dc + 0.02 {
             // Moving surfaces take more of the current sample; static ones
             // keep the long accumulation that removes path-tracing noise.
-            weight = mix(P.denoise.x, 0.4, smoothstep(2.0, 24.0, speed));
+            let static_weight = P.denoise.x * 0.5;
+            weight = mix(static_weight, 0.4, smoothstep(2.0, 24.0, speed));
         }
     }
     if weight >= 1.0 {
@@ -140,7 +149,7 @@ fn accumulate_pt(@builtin(global_invocation_id) gid: vec3<u32>) {
     let stats = neighbourhood(q, dc, cur_d, cur_s);
     // YCoCg variance clipping with a generous sigma so a 1-spp frame does not
     // repeatedly clip the converged history (which is what reads as flicker).
-    let half_d = max(stats.sigma_d * 2.0, vec3<f32>(0.015));
+    let half_d = max(stats.sigma_d * 2.5, vec3<f32>(0.03));
     let hist_raw_d = textureSampleLevel(diffuse_hist, hist_sampler, prev_uv, 0.0).rgb;
     let hist_ycc = clip_to_box(rgb_to_ycocg(hist_raw_d), rgb_to_ycocg(stats.mean_d), rgb_to_ycocg(half_d));
     let hist_d = ycocg_to_rgb(hist_ycc);
@@ -150,7 +159,7 @@ fn accumulate_pt(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(specular_out, q, cur_s);
         return;
     }
-    let half_s = max(stats.sigma_s * 1.75, vec3<f32>(0.012));
+    let half_s = max(stats.sigma_s * 2.0, vec3<f32>(0.02));
     let hist_raw_s = textureSampleLevel(specular_hist, hist_sampler, prev_uv, 0.0).rgb;
     let hist_sycc = clip_to_box(rgb_to_ycocg(hist_raw_s), rgb_to_ycocg(stats.mean_s), rgb_to_ycocg(half_s));
     let hist_s = ycocg_to_rgb(hist_sycc);

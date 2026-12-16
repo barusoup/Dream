@@ -35,6 +35,16 @@ impl Renderer {
         let render_size = record.render_size;
         let jp = record.jp;
         let reset = record.reset;
+        // Current minus previous jitter: chain texels hold samples at
+        // `q + 0.5 + jitter`, so a fixed world point moves by that delta.
+        let jitter_delta = if reset {
+            [0.0, 0.0]
+        } else {
+            [jp[0] - self.prev_jitter[0], jp[1] - self.prev_jitter[1]]
+        };
+        let rt_registration = self
+            .render_settings
+            .rt_registration_distance(&self.local_lights);
         let scene_enabled = record.scene_enabled;
         let scene_pass_begun = record.scene_pass_begun;
         let scene_viewport = record.scene_viewport;
@@ -311,6 +321,8 @@ impl Renderer {
                     quality,
                     frame: self.frame_id as u32,
                     reset,
+                    jitter_delta,
+                    jitter: jp,
                     env: scene.map_or_else(crate::lighting::LightingEnv::default, |s| s.env),
                     env_valid: self.atmosphere.as_ref().is_some_and(|a| a.has_env_map()),
                 };
@@ -341,6 +353,8 @@ impl Renderer {
                     params.gi[0] = params.gi[0].min(limit);
                 }
                 params.env_valid[1] = light_count;
+                params.env_valid[2] = (crate::render::SKY_ENV_MIPS - 1) as f32;
+                params.env_valid[3] = rt_registration;
                 inputs.rt = rt_binds;
                 chain.record(cmd, frame, &inputs, views, &params, quality.denoise);
             }
@@ -384,6 +398,8 @@ impl Renderer {
                     animated: refl_animated || settings.denoise,
                     frame: self.frame_id as u32,
                     reset,
+                    jitter_delta,
+                    jitter: jp,
                     env: scene.map_or_else(crate::lighting::LightingEnv::default, |s| s.env),
                     env_valid: self.atmosphere.as_ref().is_some_and(|a| a.has_env_map()),
                 };
@@ -412,6 +428,8 @@ impl Renderer {
                     };
                 }
                 params.env_valid[1] = light_count;
+                params.env_valid[2] = (crate::render::SKY_ENV_MIPS - 1) as f32;
+                params.env_valid[3] = rt_registration;
                 inputs.rt = rt_binds;
                 chain.record(cmd, frame, &inputs, views, &params, settings.denoise);
             }
@@ -479,6 +497,8 @@ impl Renderer {
                             settings: pt_settings,
                             frame: self.frame_id as u32,
                             reset,
+                            jitter_delta,
+                            jitter: jp,
                             env: scene
                                 .map_or_else(crate::lighting::LightingEnv::default, |s| s.env),
                             env_valid: self.atmosphere.as_ref().is_some_and(|a| a.has_env_map()),
@@ -496,6 +516,7 @@ impl Renderer {
                             } else {
                                 0
                             },
+                            rt_distance: rt_registration,
                         };
                         // DRR reconstructs from the traced estimates, so extra
                         // samples per pixel in the trace buy a big drop in
@@ -601,6 +622,7 @@ impl Renderer {
             self.pass_timer.mark(&device, cmd, frame, "TAA");
 
             // --- Native temporal anti-aliasing (resolve, then sharpen) ---
+            let clouds = self.render_settings.clouds.is_some();
             if self.taa_active()
                 && !self.pt_reference_active()
                 && let Some(taa) = self.taa.as_mut()
@@ -611,7 +633,7 @@ impl Renderer {
                     velocity: self.targets.velocity.view,
                 };
                 let settings = self.render_settings.taa.clone();
-                taa.record(cmd, frame, &inputs, &settings, jp, reset);
+                taa.record(cmd, frame, &inputs, &settings, jp, reset, clouds);
             }
         }
 

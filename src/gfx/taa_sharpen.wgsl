@@ -6,7 +6,9 @@
 // headroom (min against 1 - max, and against the local minimum), so it cannot
 // push a channel below zero, above one, or past the local range, which keeps
 // it from ringing. The shaping follows the contrast-adaptive sharpening idea,
-// written here from scratch.
+// written here from scratch. Sky pixels (depth at the far plane) are copied
+// through: there are no edges to sharpen, and sharpening the smooth gradient
+// only amplifies temporal quantisation noise.
 
 struct TaaParams {
     size: vec4<f32>,    // render width, height, 1/width, 1/height
@@ -17,7 +19,8 @@ struct TaaParams {
 
 @group(0) @binding(0) var<uniform> taa: TaaParams;
 @group(0) @binding(1) var history: texture_2d<f32>;
-@group(0) @binding(2) var sharpened: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var sharpened: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(3) var scene_depth: texture_depth_2d;
 
 fn tone(c: vec3<f32>) -> vec3<f32> {
     let m = max(max(c.r, c.g), c.b);
@@ -39,6 +42,12 @@ fn sharpen(@builtin(global_invocation_id) gid: vec3<u32>) {
     let max_px = vec2<i32>(size) - vec2<i32>(1);
 
     let centre = textureLoad(history, px, 0);
+    // Sky (depth at the far plane) is a smooth gradient with no edges to
+    // sharpen; sharpening it only amplifies temporal quantisation noise.
+    if textureLoad(scene_depth, px, 0) >= 1.0 {
+        textureStore(sharpened, px, vec4<f32>(centre.rgb, 1.0));
+        return;
+    }
     let n = tone(textureLoad(history, clamp(px + vec2<i32>(0, -1), vec2<i32>(0), max_px), 0).rgb);
     let s = tone(textureLoad(history, clamp(px + vec2<i32>(0, 1), vec2<i32>(0), max_px), 0).rgb);
     let e = tone(textureLoad(history, clamp(px + vec2<i32>(1, 0), vec2<i32>(0), max_px), 0).rgb);

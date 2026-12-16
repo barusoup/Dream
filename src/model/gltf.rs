@@ -109,6 +109,9 @@ impl Model {
                     gltf::material::AlphaMode::Blend => AlphaMode::Blend,
                 },
                 alpha_cutoff: material.alpha_cutoff().unwrap_or(0.5),
+                lightmap: None,
+                lightmap_strength: 1.0,
+                lightmap_scale: 1.0,
                 unsupported,
             });
         }
@@ -157,6 +160,7 @@ impl Model {
                     normals,
                     uvs,
                     uvs1,
+                    uvs_lightmap: Vec::new(),
                     tangents,
                     joints,
                     weights,

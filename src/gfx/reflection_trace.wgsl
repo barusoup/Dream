@@ -20,7 +20,7 @@ struct ReflectionParams {
     view_from_world: mat4x4<f32>,
     trace: vec4<f32>,        // max distance (m), thickness (m), steps, refinement steps
     surface: vec4<f32>,      // max roughness, edge fade, intensity, samples
-    frame: vec4<f32>,        // frame index (0 unless animated), history reset, unused
+    frame: vec4<f32>,        // frame index (0 unless animated), reset, jitter delta
     temporal: vec4<f32>,     // current weight, relative depth tolerance, unused
 };
 
@@ -53,9 +53,10 @@ fn decode_world_normal(s: vec4<f32>) -> vec3<f32> {
     return normalize(vec3<f32>(o.x, ny, o.y));
 }
 
-// View-space position of working texel centre `q` (float index) at linear depth `d`.
+// View-space position of working-texel-space point `q` (texel q covers
+// [q, q+1)) at linear depth `d`.
 fn view_at(q: vec2<f32>, d: f32) -> vec3<f32> {
-    let ndc = (q + vec2<f32>(0.5)) * P.size.zw * 2.0 - vec2<f32>(1.0);
+    let ndc = q * P.size.zw * 2.0 - vec2<f32>(1.0);
     return vec3<f32>(ndc.x * P.proj.z * P.proj.w * d, ndc.y * P.proj.z * d, -d);
 }
 
@@ -288,15 +289,18 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dmax = vec2<i32>(round(P.depth.xy)) - vec2<i32>(1);
     let full_scale = P.full.xy * P.size.zw;
     let full_max = vec2<i32>(P.full.xy) - vec2<i32>(1);
-    let d = depth_at_scaled(qf, depth_scale, dmax);
-    let surf = textureLoad(surface_tex, clamp(vec2<i32>(floor(qf * full_scale)), vec2<i32>(0), full_max), 0);
+    // Top-left full-resolution texel of this working texel: depth, surface
+    // and the reconstructed view point all describe that texel.
+    let sample_q = vec2<f32>(q) + vec2<f32>(0.5) / full_scale;
+    let d = depth_at_scaled(sample_q, depth_scale, dmax);
+    let surf = textureLoad(surface_tex, clamp(vec2<i32>(floor(sample_q * full_scale)), vec2<i32>(0), full_max), 0);
     let rough = surf.b;
     let max_rough = P.surface.x;
     if d >= SKY_DEPTH * 0.5 || surf.a <= 0.1 || rough >= max_rough {
         textureStore(out_tex, q, vec4<f32>(0.0));
         return;
     }
-    let pv = view_at(qf, d);
+    let pv = view_at(sample_q, d);
     let view_dir = normalize(-pv);
     var n = world_to_view_normal(decode_world_normal(surf));
     if dot(n, view_dir) < 0.0 {
