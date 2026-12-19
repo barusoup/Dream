@@ -123,6 +123,9 @@ pub struct AppOptions {
     pub size: (f32, f32),
     /// Smallest logical inner size the user may resize to. Default `None`.
     pub min_size: Option<(f32, f32)>,
+    /// Whether the window has OS decorations (title bar and frame). Default
+    /// `true`. Set to `false` when drawing custom in-app window controls.
+    pub decorations: bool,
     /// Whether the user may resize the window. Default `true`.
     pub resizable: bool,
     /// The colour palette. Default [`ThemeMode::System`], which follows the
@@ -147,7 +150,8 @@ pub struct AppOptions {
     /// The colour space the UI blends in. Default [`UiBlend::default`].
     pub ui_blend: UiBlend,
     /// Return the process working set to the OS while the app is quiet and
-    /// when it is hidden. Default `true`. See [`crate::memory::IdleTrim`].
+    /// when it is hidden. Default `false` to avoid page-fault jitter when
+    /// resuming animations from idle. See [`crate::memory::IdleTrim`].
     pub idle_trim: bool,
     /// GPU adapter preference for the created [`Renderer`]. Default
     /// [`GpuPreference::HighPerformance`]; UI-only apps on hybrid laptops can
@@ -166,12 +170,13 @@ impl Default for AppOptions {
             title: String::from("Dream app"),
             size: (960.0, 640.0),
             min_size: None,
+            decorations: true,
             resizable: true,
             theme: ThemeMode::System,
             present_mode: PresentMode::Fifo,
             animation_hz_cap: Some(120.0),
             ui_blend: UiBlend::default(),
-            idle_trim: true,
+            idle_trim: false,
             gpu_preference: GpuPreference::HighPerformance,
             app_id: None,
         }
@@ -190,6 +195,18 @@ impl AppOptions {
     /// Set the logical inner size.
     pub fn size(mut self, width: f32, height: f32) -> Self {
         self.size = (width, height);
+        self
+    }
+
+    /// Show or hide OS window decorations (title bar and border).
+    pub fn decorations(mut self, decorations: bool) -> Self {
+        self.decorations = decorations;
+        self
+    }
+
+    /// Enable or disable trimming the process working set while idle/hidden.
+    pub fn idle_trim(mut self, idle_trim: bool) -> Self {
+        self.idle_trim = idle_trim;
         self
     }
 
@@ -307,6 +324,7 @@ pub struct AppContext<'a> {
     scale: f32,
     exit: bool,
     frame: bool,
+    animate: bool,
 }
 
 impl AppContext<'_> {
@@ -336,6 +354,13 @@ impl AppContext<'_> {
     /// your own state changed and the UI must show it.
     pub fn request_frame(&mut self) {
         self.frame = true;
+    }
+
+    /// Schedule the next frame on the paced animation cadence
+    /// ([`AppOptions::animation_hz_cap`]) rather than immediately redrawing
+    /// unpaced. Use it for app-driven springs, fades, and smooth transitions.
+    pub fn request_animation_frame(&mut self) {
+        self.animate = true;
     }
 
     /// A handle that wakes the app from any thread, for data that arrives
@@ -518,6 +543,8 @@ struct Runner<A> {
     last_frame: Option<Instant>,
     /// The last frame's animations are still moving.
     animating: bool,
+    /// App-driven animations requested via [`AppContext::request_animation_frame`].
+    app_animating: bool,
     /// Phase-locked frame pacing grid (prevents timer jitter from slipping fps).
     pacing: FramePacing,
     /// Cached monitor refresh rate in Hz and when it was read.
@@ -582,6 +609,7 @@ impl<A: UiApp> Runner<A> {
             dirty: true,
             last_frame: None,
             animating: false,
+            app_animating: false,
             pacing,
             refresh_cache: None,
             ui_wake: None,
@@ -618,11 +646,13 @@ impl<A: UiApp> Runner<A> {
             scale,
             exit: false,
             frame: false,
+            animate: false,
         };
         let out = callback(&mut self.app, &mut live.ui, &mut cx);
-        let (exit, frame) = (cx.exit, cx.frame);
+        let (exit, frame, animate) = (cx.exit, cx.frame, cx.animate);
         self.exit_requested |= exit;
         self.dirty |= frame;
+        self.app_animating |= animate;
         Some(out)
     }
 
@@ -683,6 +713,7 @@ impl<A: UiApp> Runner<A> {
         input.preedit = self.preedit.clone();
         self.keys.apply(&mut input);
         self.dirty = false;
+        self.app_animating = false;
 
         let scale = self.scale;
         let Some(live) = self.live.as_mut() else {
@@ -724,7 +755,7 @@ impl<A: UiApp> Runner<A> {
                 live.window.set_cursor(cursor);
                 self.last_cursor = Some(cursor);
             }
-            self.animating = live.ui.animating();
+            self.animating = live.ui.animating() || self.app_animating;
             (frame, live.ui.next_wake_in())
         };
         // An app with a 3D scene draws it with this UI frame in one submission;
@@ -898,6 +929,7 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
         let mut attributes = Window::default_attributes()
             .with_title(self.options.title.as_str())
             .with_inner_size(LogicalSize::new(f64::from(width), f64::from(height)))
+            .with_decorations(self.options.decorations)
             .with_resizable(self.options.resizable)
             .with_visible(true);
         if let Some((width, height)) = self.options.min_size {
