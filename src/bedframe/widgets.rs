@@ -1387,6 +1387,26 @@ impl Ui {
         !self.surface_covers(self.draw.layer(), self.input.mouse)
     }
 
+    /// Public hit test respecting the current clip rect, any host
+    /// [`Self::set_input_rect`], and higher-layer popups/modals declared via
+    /// [`Self::declare_input_surface`]. Use this for custom clickable rects so
+    /// clicks never pass through an open popup or modal.
+    pub fn hit_rect(&self, rect: Rect) -> bool {
+        self.hit(rect)
+    }
+
+    /// Whether the pointer at its current position is blocked at the current
+    /// draw layer by a host [`Self::set_input_rect`] or a higher-layer
+    /// popup/modal surface.
+    pub fn pointer_blocked(&self) -> bool {
+        if let Some(card) = self.blocked
+            && !card.contains(self.input.mouse)
+        {
+            return true;
+        }
+        self.surface_covers(self.draw.layer(), self.input.mouse)
+    }
+
     /// Whether a higher-layer interactive surface covers `point` from a
     /// widget at `layer`: a modal at a higher layer covers everywhere,
     /// anything else covers only its own rect. Both the surfaces drawn so
