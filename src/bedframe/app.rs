@@ -571,6 +571,44 @@ struct Runner<A> {
     startup_trace_done: bool,
     /// The handle [`AppContext::waker`] clones from.
     waker: AppWaker,
+    /// Raises OS timer resolution to 1 ms while animating on Windows so
+    /// high-refresh `ControlFlow::WaitUntil` slots do not quantize to 15.6 ms.
+    timer_guard: TimerPeriodGuard,
+}
+
+#[derive(Default)]
+struct TimerPeriodGuard {
+    active: bool,
+}
+
+impl TimerPeriodGuard {
+    fn set_active(&mut self, active: bool) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        #[cfg(windows)]
+        {
+            #[link(name = "winmm")]
+            unsafe extern "C" {
+                fn timeBeginPeriod(period_ms: u32) -> u32;
+                fn timeEndPeriod(period_ms: u32) -> u32;
+            }
+            unsafe {
+                if active {
+                    timeBeginPeriod(1);
+                } else {
+                    timeEndPeriod(1);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for TimerPeriodGuard {
+    fn drop(&mut self) {
+        self.set_active(false);
+    }
 }
 
 impl<A: UiApp> Runner<A> {
@@ -624,6 +662,7 @@ impl<A: UiApp> Runner<A> {
             last_window_poll: None,
             window_minimised: false,
             startup_trace_done: false,
+            timer_guard: TimerPeriodGuard::default(),
         }
     }
 
@@ -1186,6 +1225,8 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
         } else {
             self.next_anim_due(now)
         };
+        let want_hires = self.animating && !throttled && !self.hidden;
+        self.timer_guard.set_active(want_hires);
         let decision = schedule(ScheduleInput {
             now,
             hidden: self.hidden,

@@ -23,11 +23,21 @@ impl FramePacing {
     }
 
     /// The rate frames are paced to: the display, the cap, or the lower one.
+    ///
+    /// When no explicit `cap_hz` is set on a high-refresh display (> 60 Hz),
+    /// pace 3 Hz below the display rate (e.g. 357 fps on 360 Hz) to minimise
+    /// latency and avoid hitting the vsync/VRR ceiling.
     pub fn target_hz(&self) -> Option<f32> {
         let valid = |hz: Option<f32>, min: f32| hz.filter(|hz| hz.is_finite() && *hz > min);
         match (valid(self.display_hz, 1.0), valid(self.cap_hz, 0.0)) {
             (Some(display), Some(cap)) => Some(display.min(cap)),
-            (Some(display), None) => Some(display),
+            (Some(display), None) => {
+                if display > 60.5 {
+                    Some((display - 3.0).max(60.0))
+                } else {
+                    Some(display)
+                }
+            }
             (None, Some(cap)) => Some(cap),
             (None, None) => None,
         }
@@ -144,8 +154,8 @@ mod tests {
             }
         }
         assert!(
-            (frames as f32 - 360.0).abs() < 8.0,
-            "paced {frames} frames in a second on a 360 Hz display"
+            (frames as f32 - 357.0).abs() < 8.0,
+            "paced {frames} frames in a second on a 360 Hz display (3 Hz headroom)"
         );
         assert!(
             arrival_frames < frames - 15,
@@ -267,7 +277,9 @@ mod tests {
         };
         assert_eq!(with(Some(357.0), Some(60.0)).target_hz(), Some(60.0));
         assert_eq!(with(Some(60.0), Some(357.0)).target_hz(), Some(60.0));
-        assert_eq!(with(Some(144.0), None).target_hz(), Some(144.0));
+        assert_eq!(with(Some(360.0), None).target_hz(), Some(357.0));
+        assert_eq!(with(Some(144.0), None).target_hz(), Some(141.0));
+        assert_eq!(with(Some(60.0), None).target_hz(), Some(60.0));
         assert_eq!(with(None, Some(30.0)).target_hz(), Some(30.0));
         assert_eq!(with(None, None).target_hz(), None);
         let fast = with(None, Some(1.0e6)).period().expect("a capped rate");
