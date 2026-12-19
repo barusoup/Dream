@@ -566,8 +566,7 @@ impl Theme {
         }
     }
 
-    /// Themed text input style: a recessed fill with no resting border and an
-    /// accent ring only while focused.
+    /// Themed text input style: a recessed fill with no border highlight.
     pub fn text_field(&self, font: super::font::FontId) -> super::widgets::TextFieldStyle {
         super::widgets::TextFieldStyle {
             font,
@@ -580,12 +579,12 @@ impl Theme {
             corner_radius: self
                 .tokens
                 .radius(self.tokens.control(ControlSize::Md).radius),
-            border_width: self.metrics.border.max(1.0),
+            border_width: 0.0,
             caret: self.muted,
             caret_width: 1.0,
-            caret_inset: 7.0,
+            caret_inset: 6.0,
             caret_blink: 1.06,
-            selection_alpha: 75,
+            selection_alpha: 64,
             selection_inset: 5.0,
             text_inset: 10.0,
             fade_out: 0.09,

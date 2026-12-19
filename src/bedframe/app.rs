@@ -963,7 +963,7 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
         let mut ui = Ui::new(Fonts::bundled(), AtlasConfig::default());
         crate::startup_trace::mark("ui + fonts");
         ui.set_scale(self.scale);
-        ui.set_focus_rings(true);
+        ui.set_focus_rings(false);
         let theme = resolve_theme(self.options.theme, self.system_dark);
         self.live = Some(Live {
             ui,

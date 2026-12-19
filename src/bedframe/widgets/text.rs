@@ -310,16 +310,19 @@ impl Ui {
             self.request_wake(until_next);
         }
         let shown_x = rect.x + style.text_inset - scroll;
+        let sel_h = (style.size * 1.35)
+            .min((rect.h - style.selection_inset * 2.0).max(1.0))
+            .max(style.size.min(rect.h));
+        let sel_y = rect.y + (rect.h - sel_h) * 0.5;
+        let caret_h = (style.size * 1.25)
+            .min((rect.h - style.caret_inset * 2.0).max(1.0))
+            .max(style.size.min(rect.h));
+        let caret_y = rect.y + (rect.h - caret_h) * 0.5;
         if sa > 0.002 && (sx2 - sx1).abs() > 0.5 {
-            // Selection sits `selection_inset` inside the field, so its
-            // radius is the concentric inner of the field's corner.
+            // Selection matches the text line height and centres vertically
+            // inside taller fields instead of stretching to the full box height.
             self.draw.round_rect(
-                Rect::new(
-                    shown_x + sx1,
-                    rect.y + style.selection_inset,
-                    sx2 - sx1,
-                    rect.h - style.selection_inset * 2.0,
-                ),
+                Rect::new(shown_x + sx1, sel_y, sx2 - sx1, sel_h),
                 crate::ui::tokens::Radius::inner(style.corner_radius, style.selection_inset),
                 Color::rgba(
                     style.accent.r,
@@ -330,12 +333,7 @@ impl Ui {
             );
         }
         if focused {
-            let caret_rect = Rect::new(
-                shown_x + caret_px,
-                rect.y + style.caret_inset,
-                style.caret_width,
-                rect.h - style.caret_inset * 2.0,
-            );
+            let caret_rect = Rect::new(shown_x + caret_px, caret_y, style.caret_width, caret_h);
             if show_caret {
                 self.draw.rect(caret_rect, style.caret);
             }
@@ -349,12 +347,7 @@ impl Ui {
         // same fade-out the selection highlight gets.
         if !focused && cfade > 0.002 {
             self.draw.rect(
-                Rect::new(
-                    shown_x + caret_last_x,
-                    rect.y + style.caret_inset,
-                    style.caret_width,
-                    rect.h - style.caret_inset * 2.0,
-                ),
+                Rect::new(shown_x + caret_last_x, caret_y, style.caret_width, caret_h),
                 Color::rgba(
                     style.caret.r,
                     style.caret.g,
