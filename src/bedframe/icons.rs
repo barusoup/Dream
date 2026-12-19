@@ -84,11 +84,19 @@ pub enum Icon {
     Download,
     /// `external-link`
     ExternalLink,
+    /// `panel-left`
+    PanelLeft,
+    /// `folder`
+    Folder,
+    /// `paperclip`
+    Paperclip,
+    /// `arrow-up`
+    ArrowUp,
 }
 
 impl Icon {
     /// Every icon; apps register the whole set once at startup.
-    pub const ALL: [Icon; 26] = [
+    pub const ALL: [Icon; 30] = [
         Icon::Undo,
         Icon::Redo,
         Icon::Box,
@@ -115,6 +123,10 @@ impl Icon {
         Icon::FolderOpen,
         Icon::Download,
         Icon::ExternalLink,
+        Icon::PanelLeft,
+        Icon::Folder,
+        Icon::Paperclip,
+        Icon::ArrowUp,
     ];
 
     /// Stable name (atlas key / diagnostics).
@@ -146,6 +158,10 @@ impl Icon {
             Icon::FolderOpen => "folder-open",
             Icon::Download => "download",
             Icon::ExternalLink => "external-link",
+            Icon::PanelLeft => "panel-left",
+            Icon::Folder => "folder",
+            Icon::Paperclip => "paperclip",
+            Icon::ArrowUp => "arrow-up",
         }
     }
 
@@ -178,6 +194,10 @@ impl Icon {
             Icon::FolderOpen => "folder-open",
             Icon::Download => "download",
             Icon::ExternalLink => "external-link",
+            Icon::PanelLeft => "panel-left",
+            Icon::Folder => "folder",
+            Icon::Paperclip => "paperclip",
+            Icon::ArrowUp => "arrow-up",
         }
     }
 
@@ -353,6 +373,23 @@ impl Icon {
                 El::Path("M10 14 21 3"),
                 El::Path("M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"),
             ],
+            Icon::PanelLeft => &[
+                El::Rect {
+                    x: 3.0,
+                    y: 3.0,
+                    w: 18.0,
+                    h: 18.0,
+                    rx: 2.0,
+                },
+                El::Path("M9 3v18"),
+            ],
+            Icon::Folder => &[El::Path(
+                "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z",
+            )],
+            Icon::Paperclip => &[El::Path(
+                "m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551",
+            )],
+            Icon::ArrowUp => &[El::Path("m5 12 7-7 7 7"), El::Path("M12 19V5")],
         }
     }
 }
