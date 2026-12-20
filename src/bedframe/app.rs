@@ -112,7 +112,53 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorIcon, Theme as WinitTheme, Window, WindowId};
+use winit::window::{CursorIcon, Icon as WinitIcon, Theme as WinitTheme, Window, WindowId};
+
+/// Window and taskbar icon supplied at startup (straight RGBA8 pixels).
+///
+/// Works identically for `cargo run` / dev builds and packaged release
+/// binaries without requiring an OS-specific executable resource compiler.
+#[derive(Clone, Debug)]
+pub struct AppIcon {
+    /// Straight RGBA8 pixel data (`width * height * 4` bytes).
+    pub rgba: Vec<u8>,
+    /// Icon width in pixels.
+    pub width: u32,
+    /// Icon height in pixels.
+    pub height: u32,
+}
+
+impl AppIcon {
+    /// Construct an icon from straight RGBA8 pixel data.
+    pub fn from_rgba(rgba: Vec<u8>, width: u32, height: u32) -> Result<Self, String> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| String::from("icon dimensions overflow"))?;
+        if rgba.len() != expected {
+            return Err(format!(
+                "icon buffer length mismatch: got {}, expected {expected}",
+                rgba.len()
+            ));
+        }
+        Ok(Self {
+            rgba,
+            width,
+            height,
+        })
+    }
+
+    /// Decode an icon from encoded image bytes (for example PNG via `include_bytes!`).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let decoded =
+            crate::texture::decode_rgba8(bytes).map_err(|err| format!("decode icon: {err}"))?;
+        Ok(Self {
+            rgba: decoded.pixels,
+            width: decoded.width,
+            height: decoded.height,
+        })
+    }
+}
 
 /// Window, renderer and UI settings for [`run`].
 #[derive(Clone, Debug)]
@@ -162,6 +208,10 @@ pub struct AppOptions {
     /// launcher grouping, `StartupWMClass`). Default `None`, which leaves the
     /// compositor's fallback. Ignored on other platforms.
     pub app_id: Option<String>,
+    /// Runtime window and taskbar icon. Default `None`. Setting this applies
+    /// the icon even when running via `cargo run` / dev builds where an
+    /// embedded executable icon may not be picked up by the shell.
+    pub icon: Option<AppIcon>,
 }
 
 impl Default for AppOptions {
@@ -179,6 +229,7 @@ impl Default for AppOptions {
             idle_trim: false,
             gpu_preference: GpuPreference::HighPerformance,
             app_id: None,
+            icon: None,
         }
     }
 }
@@ -226,6 +277,12 @@ impl AppOptions {
     /// Set the Linux application ID (Wayland `app_id` / X11 `WM_CLASS`).
     pub fn app_id(mut self, app_id: impl Into<String>) -> Self {
         self.app_id = Some(app_id.into());
+        self
+    }
+
+    /// Set the runtime window and taskbar icon.
+    pub fn icon(mut self, icon: AppIcon) -> Self {
+        self.icon = Some(icon);
         self
     }
 
@@ -975,6 +1032,17 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
             attributes = attributes
                 .with_min_inner_size(LogicalSize::new(f64::from(width), f64::from(height)));
         }
+        if let Some(icon) = self.options.icon.as_ref() {
+            if let Ok(winit_icon) = WinitIcon::from_rgba(icon.rgba.clone(), icon.width, icon.height)
+            {
+                attributes = attributes.with_window_icon(Some(winit_icon.clone()));
+                #[cfg(windows)]
+                {
+                    use winit::platform::windows::WindowAttributesExtWindows;
+                    attributes = attributes.with_taskbar_icon(Some(winit_icon));
+                }
+            }
+        }
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(err) => {
@@ -1513,6 +1581,14 @@ mod tests {
             named.animation_hz_cap(Some(60.0)).animation_hz_cap,
             Some(60.0)
         );
+    }
+
+    #[test]
+    fn app_icon_validates_and_sets_option() {
+        assert!(AppOptions::default().icon.is_none());
+        let icon = AppIcon::from_rgba(vec![255; 2 * 2 * 4], 2, 2).expect("valid icon");
+        assert!(AppOptions::new("Icon").icon(icon).icon.is_some());
+        assert!(AppIcon::from_rgba(vec![0; 3], 2, 2).is_err());
     }
 
     #[test]
