@@ -580,6 +580,7 @@ struct Runner<A> {
     mouse: (f32, f32),
     left_down: bool,
     right_down: bool,
+    middle_down: bool,
     preedit: Option<Composition>,
     /// Paths the OS dropped on the window since the last frame that forwarded
     /// them to [`UiApp::files_dropped`]. A multi-file drop coalesces here.
@@ -695,6 +696,7 @@ impl<A: UiApp> Runner<A> {
             mouse: (-1.0, -1.0),
             left_down: false,
             right_down: false,
+            middle_down: false,
             preedit: None,
             drops: Vec::new(),
             scale: 1.0,
@@ -806,6 +808,7 @@ impl<A: UiApp> Runner<A> {
         input.mouse = self.mouse;
         input.mouse_down = self.left_down;
         input.mouse_right_down = self.right_down;
+        input.mouse_middle_down = self.middle_down;
         input.preedit = self.preedit.clone();
         self.keys.apply(&mut input);
         self.dirty = false;
@@ -1176,6 +1179,7 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
                     self.pending = UiInput::default();
                     self.left_down = false;
                     self.right_down = false;
+                    self.middle_down = false;
                     self.keys.modifiers(false, false, false);
                     self.preedit = None;
                 }
@@ -1207,6 +1211,14 @@ impl<A: UiApp> ApplicationHandler<WakeEvent> for Runner<A> {
                             self.pending.mouse_right_pressed = true;
                         }
                         self.right_down = pressed;
+                    }
+                    MouseButton::Middle => {
+                        if pressed {
+                            self.pending.mouse_middle_pressed = true;
+                        } else {
+                            self.pending.mouse_middle_released = true;
+                        }
+                        self.middle_down = pressed;
                     }
                     _ => return,
                 }

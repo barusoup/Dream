@@ -84,10 +84,115 @@ pub struct UiInput {
     /// Right button: `_pressed` is the click edge, `_down` the held state.
     pub mouse_right_pressed: bool,
     pub mouse_right_down: bool,
+    /// Middle button (scroll wheel click): `_pressed`/`_released` are edge
+    /// states, `_down` the held state.
+    pub mouse_middle_pressed: bool,
+    pub mouse_middle_released: bool,
+    pub mouse_middle_down: bool,
     /// Paste text offered to the focused field this frame (host clipboard).
     pub paste: Option<String>,
     /// IME composition shown (but not committed) this frame.
     pub preedit: Option<Composition>,
+}
+
+/// Reusable middle-mouse-button (MMB) autoscroll controller.
+///
+/// Supports both modern interactions:
+/// - **Click MMB** to latch autoscroll on (move away from the anchor to scroll;
+///   click any mouse button or press Escape to exit).
+/// - **Hold MMB and drag** past the drag threshold to scroll while held, then
+///   exit automatically on release.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AutoScroll {
+    origin: Option<(f32, f32)>,
+    dragged: bool,
+}
+
+impl AutoScroll {
+    /// Whether autoscroll is currently active.
+    pub fn is_active(&self) -> bool {
+        self.origin.is_some()
+    }
+
+    /// The anchor position `(x, y)` when active.
+    pub fn origin(&self) -> Option<(f32, f32)> {
+        self.origin
+    }
+
+    /// Cancel autoscroll immediately.
+    pub fn stop(&mut self) {
+        self.origin = None;
+        self.dragged = false;
+    }
+
+    /// Advance the autoscroll state for one frame against `bounds`.
+    ///
+    /// Returns the vertical scroll delta in pixels for this frame (positive =
+    /// scroll down toward later content, negative = scroll up).
+    pub fn update(&mut self, input: &UiInput, bounds: Rect, enabled: bool) -> f32 {
+        if !enabled {
+            self.stop();
+            return 0.0;
+        }
+        let (mx, my) = input.mouse;
+        if let Some((ox, oy)) = self.origin {
+            if input.nav.cancel || input.mouse_pressed || input.mouse_right_pressed {
+                self.stop();
+                return 0.0;
+            }
+            if input.mouse_middle_pressed {
+                self.stop();
+                return 0.0;
+            }
+            let dy = my - oy;
+            let dx = mx - ox;
+            if input.mouse_middle_down && (dx * dx + dy * dy) > 36.0 {
+                self.dragged = true;
+            }
+            if input.mouse_middle_released && self.dragged {
+                self.stop();
+                return 0.0;
+            }
+            let deadzone = 10.0;
+            let abs_dy = dy.abs();
+            if abs_dy <= deadzone {
+                return 0.0;
+            }
+            let norm = (abs_dy - deadzone) / 48.0;
+            let speed = norm.powf(1.45).min(18.0) * 380.0;
+            dy.signum() * speed * input.dt.clamp(0.0, 0.05)
+        } else {
+            if input.mouse_middle_pressed
+                && mx >= bounds.x
+                && mx <= bounds.x + bounds.w
+                && my >= bounds.y
+                && my <= bounds.y + bounds.h
+            {
+                self.origin = Some((mx, my));
+                self.dragged = false;
+            }
+            0.0
+        }
+    }
+
+    /// Draw a minimal circular autoscroll anchor indicator at the origin.
+    pub fn draw_indicator(&self, dl: &mut DrawList) {
+        let Some((ox, oy)) = self.origin else {
+            return;
+        };
+        let r = 13.0;
+        dl.fill_circle((ox, oy), r, Color::rgba(28, 28, 28, 232));
+        dl.stroke_circle((ox, oy), r, 1.0, Color::rgba(110, 110, 110, 220));
+        let fg = Color::rgba(225, 225, 225, 230);
+        // Center dot
+        dl.fill_circle((ox, oy), 1.8, fg);
+        // Up arrow
+        dl.line((ox - 3.5, oy - 4.5), (ox, oy - 7.8), 1.3, fg);
+        dl.line((ox, oy - 7.8), (ox + 3.5, oy - 4.5), 1.3, fg);
+        // Down arrow
+        dl.line((ox - 3.5, oy + 4.5), (ox, oy + 7.8), 1.3, fg);
+        dl.line((ox, oy + 7.8), (ox + 3.5, oy + 4.5), 1.3, fg);
+    }
 }
 
 /// An in-progress IME composition: the preview text and the composition
