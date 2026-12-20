@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! Prints the raw mouse totals every 100 ms for five seconds. No window is
 //! needed: the reader runs on its own thread.
 //!

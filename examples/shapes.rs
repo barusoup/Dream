@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! Shapes on `dream::ui::app`: solid discs, rings, an animated arc, pills, a
 //! bordered disc and an avatar.
 //!

@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! Showcase stills of the renderer's recent systems: ambient occlusion,
 //! one-bounce global illumination, screen-space reflections, the atmosphere,
 //! volumetric fog with shadowed light shafts, and volumetric clouds.

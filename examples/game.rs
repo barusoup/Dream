@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! A small 3D scene in a Dream app: the 3D counterpart of `examples/hello.rs`.
 //!
 //! ```text

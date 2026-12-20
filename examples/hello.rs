@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! A complete Dream app in one file: a counter, a toggle, a slider, a text
 //! field and a row of status dots.
 //!

@@ -74,6 +74,13 @@
 //!   fields, splitters and sliders) and [`run`] forwards it to the window;
 //!   custom code can override it via [`Ui::set_cursor`].
 //!
+//! - **No stray terminal on Windows.** A console-subsystem binary launched
+//!   without a terminal would otherwise keep a console window of its own
+//!   next to the app window. [`run`] detaches the console before opening
+//!   the window unless [`AppOptions::attach_console`] is set, so released
+//!   binaries behave like GUI apps by default. Binaries built with
+//!   `#![windows_subsystem = "windows"]` never get a console at all (and
+//!   never flash one); the examples do this.
 //! - **Linux desktop integration.** [`AppOptions::app_id`] sets the Wayland
 //!   `app_id` and X11 `WM_CLASS`, so the window matches its `.desktop` entry
 //!   for its icon and launcher grouping.
@@ -212,6 +219,14 @@ pub struct AppOptions {
     /// the icon even when running via `cargo run` / dev builds where an
     /// embedded executable icon may not be picked up by the shell.
     pub icon: Option<AppIcon>,
+    /// Whether to keep the terminal attached on Windows. Default `false`:
+    /// [`run`] detaches the console (`FreeConsole`) before opening the
+    /// window, so a released binary never leaves a stray terminal window
+    /// behind it. Set `true` for apps that want stdout/stderr logging from
+    /// a terminal, or when debugging a `cargo run` session. Has no effect
+    /// on other platforms, or on binaries already built with the Windows
+    /// GUI subsystem (which never get a console).
+    pub attach_console: bool,
 }
 
 impl Default for AppOptions {
@@ -230,6 +245,7 @@ impl Default for AppOptions {
             gpu_preference: GpuPreference::HighPerformance,
             app_id: None,
             icon: None,
+            attach_console: false,
         }
     }
 }
@@ -277,6 +293,13 @@ impl AppOptions {
     /// Set the Linux application ID (Wayland `app_id` / X11 `WM_CLASS`).
     pub fn app_id(mut self, app_id: impl Into<String>) -> Self {
         self.app_id = Some(app_id.into());
+        self
+    }
+
+    /// Keep the terminal attached on Windows instead of detaching the
+    /// console at startup. See [`AppOptions::attach_console`].
+    pub fn attach_console(mut self, attach: bool) -> Self {
+        self.attach_console = attach;
         self
     }
 
@@ -522,6 +545,16 @@ impl std::error::Error for RunError {}
 /// module docs), so a still screen costs nothing.
 pub fn run<A: UiApp + 'static>(options: AppOptions, app: A) -> Result<(), RunError> {
     crate::startup_trace::mark("app run");
+    // A released Dream binary is a GUI app, not a terminal program. On
+    // Windows a console-subsystem binary launched outside a terminal gets
+    // a console window of its own, which lingers next to the app window;
+    // detach it by default so built binaries never show a stray terminal.
+    // Binaries built with the Windows GUI subsystem have no console to
+    // detach, and `attach_console` opts back in for terminal logging.
+    #[cfg(windows)]
+    if !options.attach_console {
+        detach_console();
+    }
     // Build the Vulkan instance and device on a background thread while
     // the event loop and window are created below; the renderer claims
     // the result when it is built. Windows only, no-op elsewhere.
@@ -555,6 +588,20 @@ pub fn run<A: UiApp + 'static>(options: AppOptions, app: A) -> Result<(), RunErr
         drop(window);
     }
     Ok(())
+}
+
+/// Detach this process from its console on Windows (`FreeConsole`). The
+/// launching terminal keeps its own console; only this process stops being
+/// attached to one. Harmless when there is no console to detach (GUI
+/// subsystem binaries and detached launches): the call simply fails.
+#[cfg(windows)]
+fn detach_console() {
+    unsafe extern "system" {
+        fn FreeConsole() -> i32;
+    }
+    unsafe {
+        FreeConsole();
+    }
 }
 
 /// The window, renderer and UI that exist once the window does. Fields drop
@@ -1583,6 +1630,10 @@ mod tests {
         assert!(matches!(options.theme, ThemeMode::System));
         assert_eq!(options.present_mode, PresentMode::Fifo);
         assert_eq!(options.ui_blend, UiBlend::default());
+        assert!(
+            !options.attach_console,
+            "released binaries detach the Windows console by default"
+        );
         assert!(options.idle_trim);
         let named = AppOptions::new("Notes").size(800.0, 500.0);
         assert_eq!(named.title, "Notes");
