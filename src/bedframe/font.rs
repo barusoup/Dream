@@ -1270,7 +1270,7 @@ pub fn layout(
         }
         let width = max_w.max(pen_x);
         let line_count = line_idx + 1;
-        stops.push((width, text.len()));
+        stops.push((pen_x, text.len()));
         return TextLayout {
             glyphs,
             width,
@@ -1404,6 +1404,7 @@ pub fn layout(
         line_advance,
     };
 
+    let mut last_line_end = 0.0f32;
     for (index, &(start, end)) in line_ranges.iter().enumerate() {
         let line = &chars[start..end];
         let width: f32 = line
@@ -1443,8 +1444,9 @@ pub fn layout(
             }
             pen_x += advance + kern;
         }
+        last_line_end = pen_x;
     }
-    out.stops.push((out.width, text.len()));
+    out.stops.push((last_line_end, text.len()));
     out
 }
 
@@ -2181,5 +2183,69 @@ mod tests {
         assert_eq!(rgba.len(), metrics.width * metrics.height * 4);
         // A plain Roboto letter is not a colour glyph.
         assert!(fonts.get(FontId(0)).rasterize_color('a', 32.0).is_none());
+    }
+
+    #[test]
+    fn final_stop_tracks_last_line_not_widest_line() {
+        let fonts = test_font();
+        let mut cache = cache();
+        let a = layout(&fonts, &mut cache, FontId(0), 16.0, "a", Default::default());
+        let long = layout(
+            &fonts,
+            &mut cache,
+            FontId(0),
+            16.0,
+            "abcdefghij",
+            Default::default(),
+        );
+
+        // Unwrapped ASCII fast path with explicit newline.
+        let unwrapped = layout(
+            &fonts,
+            &mut cache,
+            FontId(0),
+            16.0,
+            "abcdefghij\na",
+            Default::default(),
+        );
+        assert_eq!(unwrapped.line_count, 2);
+        assert!((unwrapped.stops.last().unwrap().0 - a.width).abs() < 0.01);
+        assert!((unwrapped.width - long.width).abs() < 0.01);
+
+        // Trailing newline ends at x = 0 on the new empty line.
+        let trailing = layout(
+            &fonts,
+            &mut cache,
+            FontId(0),
+            16.0,
+            "abcdefghij\n",
+            Default::default(),
+        );
+        assert_eq!(trailing.line_count, 2);
+        assert!(trailing.stops.last().unwrap().0.abs() < 0.01);
+
+        // Wrapped path: second line is shorter than the first.
+        let long_sp = layout(
+            &fonts,
+            &mut cache,
+            FontId(0),
+            16.0,
+            "abcdefghij ",
+            Default::default(),
+        );
+        let wrapped = layout(
+            &fonts,
+            &mut cache,
+            FontId(0),
+            16.0,
+            "abcdefghij a",
+            LayoutOptions {
+                wrap_width: Some(long_sp.width + 0.5),
+                ..Default::default()
+            },
+        );
+        assert_eq!(wrapped.line_count, 2);
+        assert!((wrapped.stops.last().unwrap().0 - a.width).abs() < 0.01);
+        assert!((wrapped.width - long.width).abs() < 0.01);
     }
 }

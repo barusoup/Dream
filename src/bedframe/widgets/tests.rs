@@ -2893,6 +2893,39 @@ fn wrapped_and_ellipsized_labels_share_the_cache() {
 }
 
 #[test]
+fn wrapped_caret_tracks_last_line_and_trailing_newline() {
+    let mut u = ui();
+    let adv = u.wrapped_line_advance(FontId(0), 13.0, 1.2);
+    let a_w = u.measure("a", FontId(0), 13.0).0;
+    let long_w = u.measure("abcdefghij", FontId(0), 13.0).0;
+
+    // Trailing newline lands on line 1 (not double-advanced to line 2) at x = 0.
+    let (x, y, line) = u.wrapped_caret("abcdefghij\n", 11, FontId(0), 13.0, long_w + 4.0, 1.2);
+    assert_eq!(line, 1);
+    assert!(x.abs() < 0.01, "expected x=0 after newline, got {x}");
+    assert!((y - adv).abs() < 0.01, "expected y={adv}, got {y}");
+
+    // Short second line after explicit newline places caret at the end of line 2, not line 1.
+    let (x, y, line) = u.wrapped_caret("abcdefghij\na", 12, FontId(0), 13.0, long_w + 4.0, 1.2);
+    assert_eq!(line, 1);
+    assert!(
+        (x - a_w).abs() < 0.05,
+        "expected x={a_w} on second line, got {x}"
+    );
+    assert!((y - adv).abs() < 0.01);
+
+    // Short second line after soft wrap places caret at the end of line 2, not line 1.
+    let long_sp_w = u.measure("abcdefghij ", FontId(0), 13.0).0;
+    let (x, y, line) = u.wrapped_caret("abcdefghij a", 12, FontId(0), 13.0, long_sp_w + 0.5, 1.2);
+    assert_eq!(line, 1);
+    assert!(
+        (x - a_w).abs() < 0.05,
+        "expected x={a_w} after soft wrap, got {x}"
+    );
+    assert!((y - adv).abs() < 0.01);
+}
+
+#[test]
 fn two_virtual_lists_dont_collide() {
     let mut u = ui();
     let rect = Rect::new(0.0, 0.0, 100.0, 50.0);

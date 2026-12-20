@@ -196,21 +196,12 @@ impl Ui {
             ..Default::default()
         };
         let prefix_layout = self.cached_layout(prefix, font, size * scale, options);
-        let trailing_break = prefix.ends_with('\n');
-        let line = if trailing_break {
-            prefix_layout.line_count
-        } else {
-            prefix_layout.line_count.saturating_sub(1)
-        };
-        let x = if trailing_break {
-            0.0
-        } else {
-            prefix_layout
-                .stops
-                .last()
-                .map(|(x, _)| x / scale)
-                .unwrap_or(0.0)
-        };
+        let line = prefix_layout.line_count.saturating_sub(1);
+        let x = prefix_layout
+            .stops
+            .last()
+            .map(|(x, _)| x / scale)
+            .unwrap_or(0.0);
         (x, line as f32 * advance, line)
     }
 
